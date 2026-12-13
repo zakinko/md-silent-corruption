@@ -1,0 +1,38 @@
+From 2a7900bcff8fb56232dd3bb152f2f01eacf9a8d7 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 16:08:43 +0900
+Subject: [PATCH 5/5] Documentation: md: describe lost_stripe_readonly and
+ stripe_lost
+
+Add the two raid4/5/6 attributes added by the previous patches to the
+list of personality specific attributes, including how to let a
+recovery that was frozen by them run again.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 5387433ec729..64ae3071e836 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -821,3 +821,15 @@ These currently include:
+ 
+   ppl_write_hint
+       NVMe stream ID to be set for each PPL write request.
++
++  lost_stripe_readonly (currently raid4/5/6 only)
++      If set to 1, ``stripe_lost`` is set as soon as a stripe is found
++      with more failed members than the array can reconstruct from,
++      for instance because two members of a raid5 have bad blocks
++      recorded over it, and any recovery is frozen.  Default is 0.
++
++  stripe_lost (currently raid4/5/6 only)
++      Reads 1 while writes to the array are refused; reads are still
++      served.  Writing 0 resumes writes, writing 1 refuses them.
++      Recovery frozen by ``lost_stripe_readonly`` is resumed by
++      writing ``idle`` to ``sync_action``.
+-- 
+2.54.0 (Apple Git-157)
+

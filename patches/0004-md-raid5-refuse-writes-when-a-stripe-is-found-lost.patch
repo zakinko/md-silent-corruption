@@ -1,0 +1,72 @@
+From 09c9fb5f28914c21d0927729a38659bfe667ac3f Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 16:08:34 +0900
+Subject: [PATCH 4/5] md/raid5: refuse writes when a stripe is found lost
+
+handle_stripe() already knows when a stripe has more failed members
+than max_degraded: a member counts as failed there when it is missing,
+faulty, not yet recovered that far, or has a bad block recorded over
+the stripe.  It fails the I/O to that stripe and records bad blocks,
+but the rest of the array carries on taking writes, and a running
+recovery carries on onto a spare that can only be partly rebuilt.
+
+When 'lost_stripe_readonly' is set, set 'stripe_lost' at that point,
+so that writes to the whole array are refused, and freeze recovery.
+Interrupting it alone is not enough, as md_check_recovery() would
+start it again straight away.  A spare that was being rebuilt keeps
+its recovery_offset and is not made active, as for any interrupted
+recovery.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid5.c | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 9f08d0532e81..20281a846d31 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -3624,6 +3624,31 @@ static void stripe_set_idx(sector_t stripe, struct r5conf *conf, int previous,
+ 			     &dd_idx, sh);
+ }
+ 
++/*
++ * More members of this stripe have failed or carry bad blocks than the
++ * array can reconstruct from.  If asked to, stop writes to the array
++ * and stop any recovery, so that neither builds on the lost stripe.
++ * Recovery is frozen rather than only interrupted, as it would
++ * otherwise be restarted at once; writing "idle" to sync_action lets
++ * it run again.
++ */
++static void handle_lost_stripe(struct r5conf *conf, struct stripe_head *sh)
++{
++	struct mddev *mddev = conf->mddev;
++
++	if (!READ_ONCE(conf->lost_stripe_readonly) ||
++	    READ_ONCE(conf->stripe_lost))
++		return;
++
++	WRITE_ONCE(conf->stripe_lost, true);
++	pr_crit("md/raid:%s: stripe at sector %llu lost, refusing writes\n",
++		mdname(mddev), (unsigned long long)sh->sector);
++	set_bit(MD_RECOVERY_FROZEN, &mddev->recovery);
++	if (test_bit(MD_RECOVERY_RUNNING, &mddev->recovery))
++		set_bit(MD_RECOVERY_INTR, &mddev->recovery);
++	md_wakeup_thread(mddev->thread);
++}
++
+ static void
+ handle_failed_stripe(struct r5conf *conf, struct stripe_head *sh,
+ 		     struct stripe_head_state *s, int disks)
+@@ -5119,6 +5144,8 @@ static void handle_stripe(struct stripe_head *sh)
+ 		sh->check_state = 0;
+ 		sh->reconstruct_state = 0;
+ 		break_stripe_batch_list(sh, 0);
++		if (s.failed > conf->max_degraded)
++			handle_lost_stripe(conf, sh);
+ 		if (s.to_read+s.to_write+s.written)
+ 			handle_failed_stripe(conf, sh, &s, disks);
+ 		if (s.syncing + s.replacing)
+-- 
+2.54.0 (Apple Git-157)
+
