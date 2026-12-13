@@ -30,10 +30,10 @@ jobs:
             patches: '*'
             expect_fail: ''
           # without the repair patch, repair copies from the bad first
-          # member; the test has to catch that
+          # member; the test has to catch that (and readfrom is refused)
           - name: without-repair-fix
             patches: '0001-*'
-            expect_fail: four-way-first-bad-repair
+            expect_fail: four-way-first-bad-repair four-way-read-from
           # without the read pinning patch, readfrom is refused
           - name: without-read-from
             patches: '000[12]-*'
