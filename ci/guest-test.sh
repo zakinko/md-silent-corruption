@@ -66,6 +66,27 @@ member_sum() {	# md member-name: md5 of the 16 MiB written, read from the member
 	dd if=/dev/$2 bs=512 skip=$off count=32768 2>/dev/null | md5sum | cut -d" " -f1
 }
 
+# Before Linux 6.5, where dm-flakey started to corrupt a copy of the
+# write, corrupt_bio_byte on writes changes the caller's pages in place.  raid1
+# sends the same pages to every mirror, so every copy gets the corrupted
+# byte and nothing differs.  On those kernels write the same byte the
+# flakey table would have (byte 22 of each 64 KiB write set to 0x40)
+# straight onto the bad member, under md.
+POKE=
+case $(uname -r) in [1-5].*|6.[0-4].*) POKE=yes ;; esac
+
+poke_bad() {	# md member-name
+	off=$(cat /sys/block/$1/md/dev-$2/offset)
+	i=0
+	while [ $i -lt 256 ]; do
+		printf '\100' | dd of=/dev/vdd bs=1 count=1 conv=notrunc \
+			seek=$((off * 512 + i * 65536 + 22)) 2>/dev/null
+		i=$((i + 1))
+	done
+	sync
+	echo 3 > /proc/sys/vm/drop_caches
+}
+
 wipe() {
 	for d in "$@"; do
 		dd if=/dev/zero of=$d bs=1M count=8 2>/dev/null
@@ -87,10 +108,16 @@ run_case() {	# name ndisks corrupt(yes|no)
 		--metadata=1.2 --bitmap=none --assume-clean $members || {
 		expect "$name: create array" 1; dmsetup remove --noudevsync bad; return; }
 
-	[ "$corrupt" = yes ] && dm_set bad /dev/vdd bad
-	dd if=/dev/zero of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
-	sync
-	[ "$corrupt" = yes ] && dm_set bad /dev/vdd good
+	if [ "$corrupt" = yes ] && [ -n "$POKE" ]; then
+		dd if=/dev/zero of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
+		sync
+		poke_bad md0 $bad
+	else
+		[ "$corrupt" = yes ] && dm_set bad /dev/vdd bad
+		dd if=/dev/zero of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
+		sync
+		[ "$corrupt" = yes ] && dm_set bad /dev/vdd good
+	fi
 	# the per-device warning is rate limited (printk's default, 10 per 5 s
 	# per call site); let the previous case's burst run out first
 	sleep 6
