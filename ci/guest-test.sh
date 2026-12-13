@@ -95,12 +95,15 @@ run_case() {	# name ndisks corrupt(yes|no)
 	# per call site); let the previous case's burst run out first
 	sleep 6
 
-	if [ "$name" = four-way-one-bad ]; then
+	if [ "$name" = four-way-one-bad ] || [ "$name" = two-way-one-bad ]; then
 		# slow the check so that Monitor, polling every second, sees it
-		# start and finish
+		# start and finish; the policy asks it to fail a member that the
+		# check singles out
 		echo 4000 > /sys/block/md0/md/sync_speed_max
 		rm -f /run/events
-		mdadm --monitor --program=/ev.sh --delay=1 /dev/md0 >/dev/null 2>&1 &
+		printf 'POLICY mismatch=fail\n' > /etc/mdadm.conf
+		mdadm --monitor --config=/etc/mdadm.conf --program=/ev.sh \
+			--delay=1 /dev/md0 >/run/monitor.log 2>&1 &
 		monpid=$!
 		sleep 2
 	fi
@@ -149,12 +152,26 @@ run_case() {	# name ndisks corrupt(yes|no)
 				$(grep -q "^DeviceMismatch /dev/md0 /dev/$bad\$" /run/events; echo $?)
 			expect "$name: Monitor does not blame a good member" \
 				$([ "$(grep -c '^DeviceMismatch' /run/events)" -eq 1 ]; echo $?)
+			echo "--- monitor log"
+			cat /run/monitor.log
+			expect "$name: mismatch=fail fails the bad member" \
+				$(grep -q faulty /sys/block/md0/md/dev-$bad/state; echo $?)
+			expect "$name: mismatch=fail leaves the good members" \
+				$([ "$(grep -l faulty /sys/block/md0/md/dev-*/state | wc -l)" -eq 1 ]; echo $?)
 			;;
 		two-way-one-bad)
 			expect "$name: bad member is charged" $([ "$badcnt" -gt 0 ]; echo $?)
 			expect "$name: the other member is charged too" $([ "$others" -gt 0 ]; echo $?)
 			expect "$name: log says it cannot tell" \
 				$(dmesg | grep -q "cannot tell which copy is correct"; echo $?)
+			sleep 3
+			kill $monpid 2>/dev/null
+			echo "--- monitor events"
+			cat /run/events 2>/dev/null
+			expect "$name: Monitor names both members" \
+				$([ "$(grep -c '^DeviceMismatch' /run/events)" -eq 2 ]; echo $?)
+			expect "$name: mismatch=fail fails neither, as it cannot tell" \
+				$(! grep -q faulty /sys/block/md0/md/dev-*/state; echo $?)
 			;;
 		four-way-clean)
 			expect "$name: array count is zero" $([ "$total" -eq 0 ]; echo $?)
