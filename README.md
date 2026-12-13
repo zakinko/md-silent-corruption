@@ -26,3 +26,16 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+- events (patches 0003-0005), each checked by waiting on the sysfs file
+  with `ci/sysfs-wait.c`, since busybox cannot poll for sysfs events:
+  - a read error on a RAID1 member (dm-dust) that md corrects raises an
+    event on `dev-*/errors`, and the block trace names the device and
+    sector; a clean read raises none.
+  - a write error on a member with 1.2 metadata records a bad block and
+    raises an event on `dev-*/bad_blocks`; a good write raises none.
+  - `last_sync_result` reads `completed` after a check, `interrupted`
+    after a check frozen half way, `completed,replacement` after
+    `want_replacement`, and `completed` after a rebuild onto a spare.
+
+The `without-repair-fix` and `without-events` jobs leave patches out and
+require the corresponding checks to fail.

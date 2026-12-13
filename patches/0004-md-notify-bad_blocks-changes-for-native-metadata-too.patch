@@ -1,0 +1,62 @@
+From cf0aaa02917b3aead0f32d1988e946a334c5aa36 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 16:08:34 +0900
+Subject: [PATCH 4/5] md: notify bad_blocks changes for native metadata too
+
+rdev_set_badblocks() raises an event on unacknowledged_bad_blocks and
+on state, and rdev_clear_badblocks() on bad_blocks, but the latter only
+when bad blocks are managed externally.  With md's own metadata a new
+bad block is recorded and written out without any event on the file
+that lists it.  The event on state is not a substitute: state reads
+"faulty,blocked" only until the superblock is written, which a monitor
+woken late will miss, and it fires for every other state change too.
+
+Raise the event on bad_blocks whenever the list gains or loses an
+entry, whatever the metadata.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst | 4 ++++
+ drivers/md/md.c                  | 4 ++--
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index d335bb360fe6..99ce00d00a04 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -646,6 +646,10 @@ Each directory contains:
+ 	``sector length`` to this file adds new acknowledged (i.e.
+ 	recorded to disk safely) bad blocks.
+ 
++	This file responds to select/poll.  An event is raised when md
++	records a new bad block or clears one, whatever metadata the
++	array uses.
++
+       unacknowledged_bad_blocks
+ 	This gives the list of known-but-not-yet-saved-to-disk bad
+ 	blocks in the same form of ``bad_blocks``. If output is too big
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index d616e9839658..ccd0235e5886 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -10733,6 +10733,7 @@ bool rdev_set_badblocks(struct md_rdev *rdev, sector_t s, sector_t sectors,
+ 	/* Make sure they get written out promptly */
+ 	if (test_bit(ExternalBbl, &rdev->flags))
+ 		sysfs_notify_dirent_safe(rdev->sysfs_unack_badblocks);
++	sysfs_notify_dirent_safe(rdev->sysfs_badblocks);
+ 	sysfs_notify_dirent_safe(rdev->sysfs_state);
+ 	set_mask_bits(&mddev->sb_flags, 0,
+ 		      BIT(MD_SB_CHANGE_CLEAN) | BIT(MD_SB_CHANGE_PENDING));
+@@ -10752,8 +10753,7 @@ void rdev_clear_badblocks(struct md_rdev *rdev, sector_t s, sector_t sectors,
+ 	if (!badblocks_clear(&rdev->badblocks, s, sectors))
+ 		return;
+ 
+-	if (test_bit(ExternalBbl, &rdev->flags))
+-		sysfs_notify_dirent_safe(rdev->sysfs_badblocks);
++	sysfs_notify_dirent_safe(rdev->sysfs_badblocks);
+ }
+ EXPORT_SYMBOL_GPL(rdev_clear_badblocks);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

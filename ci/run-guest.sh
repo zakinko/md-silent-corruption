@@ -20,15 +20,25 @@ timeout 900 qemu-system-x86_64 -machine q35,accel=$accel -cpu max -smp 2 -m 1024
 	$drives | tee "$log"
 grep -q '^GUEST-DONE' "$log" || { echo "guest did not finish"; exit 1; }
 
-# EXPECT_FAIL names a case that must fail: a run with a patch left out
-# shows that the test can tell the old behaviour from the new.
+# EXPECT_FAIL names the cases that must fail: a run with patches left out
+# shows that the test can tell the old behaviour from the new.  A case in
+# EXPECT_NO_PASS must fail every one of its checks, not just one.
 if [ -z "${EXPECT_FAIL:-}" ]; then
 	grep -q '^RESULT: ALL PASS' "$log"
 else
-	grep -q "^FAIL: $EXPECT_FAIL:" "$log" ||
-		{ echo "expected $EXPECT_FAIL to fail, it did not"; exit 1; }
-	if grep '^FAIL: ' "$log" | grep -v "^FAIL: $EXPECT_FAIL:"; then
-		echo "unexpected failures above"; exit 1
+	other=$(grep '^FAIL: ' "$log")
+	for c in $EXPECT_FAIL; do
+		grep -q "^FAIL: $c:" "$log" ||
+			{ echo "expected $c to fail, it did not"; exit 1; }
+		other=$(printf '%s\n' "$other" | grep -v "^FAIL: $c:" || true)
+	done
+	for c in ${EXPECT_NO_PASS:-}; do
+		if grep "^PASS: $c:" "$log"; then
+			echo "$c passed the checks above without its patches"; exit 1
+		fi
+	done
+	if [ -n "$other" ]; then
+		printf '%s\n' "$other"; echo "unexpected failures above"; exit 1
 	fi
 	echo "$EXPECT_FAIL failed as expected"
 fi

@@ -1,0 +1,166 @@
+From 8d9a1cc7753616f10199e5223de9935cb52a7e2a Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 16:09:13 +0900
+Subject: [PATCH 5/5] md: report how the last sync operation ended
+
+last_sync_action says which sync operation ran last, but not whether
+it finished.  A check that was frozen half way, or a recovery cut short
+by a failing disk, reads the same afterwards as one that completed, and
+the only place the difference is recorded is the "interrupted"/"done"
+line in the kernel log.  A recovery onto a replacement device requested
+through want_replacement is also reported as "recover", the same as a
+rebuild onto a spare after a failure, although the two mean different
+things to whoever watches the array.
+
+Add a read-only last_sync_result that says "completed", "interrupted",
+"running", or "none" before any operation has started, with
+",replacement" appended when the recovery rebuilt a replacement device,
+following the comma-separated flags of the per-device state file.
+last_sync_action keeps its values, so existing readers are unaffected,
+and the existing event on sync_action going idle tells userspace when
+to read the new file.
+
+Also document last_sync_action, which had no entry.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst | 16 ++++++++++++++
+ drivers/md/md.c                  | 37 ++++++++++++++++++++++++++++++++
+ drivers/md/md.h                  | 11 ++++++++++
+ 3 files changed, 64 insertions(+)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 99ce00d00a04..aeae854e9458 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -727,6 +727,22 @@ also have
+       achieved. In that case, the transition to ``recover`` isn't
+       notified, but the transition away is.
+ 
++   last_sync_action
++      The sync operation that was last started, using the names that
++      ``sync_action`` uses.  It keeps its value after the operation
++      ends or is stopped.
++
++   last_sync_result
++      How the operation named in ``last_sync_action`` ended:
++      ``completed``, ``interrupted`` (stopped by writing ``frozen`` or
++      ``idle`` to ``sync_action``, by a device failure or by stopping
++      the array), ``running``, or ``none`` if nothing has been started
++      since the array was assembled.  When the operation was a
++      ``recover`` that rebuilt a replacement device (see
++      ``want_replacement``) rather than only a spare, ``,replacement``
++      is appended.  Read it once ``sync_action`` has gone back to
++      ``idle``, which raises a select/poll event.
++
+    degraded
+       This contains a count of the number of devices by which the
+       arrays is degraded.  So an optimal array will show ``0``.  A
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index ccd0235e5886..eef7292917e0 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -5412,6 +5412,23 @@ last_sync_action_show(struct mddev *mddev, char *page)
+ 
+ static struct md_sysfs_entry md_last_scan_mode = __ATTR_RO(last_sync_action);
+ 
++static const char * const sync_result_name[] = {
++	[SYNC_RESULT_NONE]		= "none",
++	[SYNC_RESULT_RUNNING]		= "running",
++	[SYNC_RESULT_COMPLETED]		= "completed",
++	[SYNC_RESULT_INTERRUPTED]	= "interrupted",
++};
++
++static ssize_t
++last_sync_result_show(struct mddev *mddev, char *page)
++{
++	return sprintf(page, "%s%s\n",
++		       sync_result_name[READ_ONCE(mddev->last_sync_result)],
++		       READ_ONCE(mddev->last_sync_replace) ? ",replacement" : "");
++}
++
++static struct md_sysfs_entry md_last_sync_result = __ATTR_RO(last_sync_result);
++
+ static ssize_t
+ mismatch_cnt_show(struct mddev *mddev, char *page)
+ {
+@@ -6122,6 +6139,7 @@ ATTRIBUTE_GROUPS(md_default);
+ static struct attribute *md_redundancy_attrs[] = {
+ 	&md_scan_mode.attr,
+ 	&md_last_scan_mode.attr,
++	&md_last_sync_result.attr,
+ 	&md_mismatches.attr,
+ 	&md_sync_min.attr,
+ 	&md_sync_max.attr,
+@@ -9785,6 +9803,8 @@ void md_do_sync(struct md_thread *thread)
+ 	enum sync_action action;
+ 	const char *desc;
+ 	struct blk_plug plug;
++	struct md_rdev *rdev;
++	bool started = false;
+ 	int ret;
+ 
+ 	/* just incase thread restarts... */
+@@ -9822,6 +9842,19 @@ void md_do_sync(struct md_thread *thread)
+ 
+ 	desc = md_sync_action_name(action);
+ 	mddev->last_sync_action = action;
++	mddev->last_sync_replace = false;
++	if (action == ACTION_RECOVER) {
++		rcu_read_lock();
++		rdev_for_each_rcu(rdev, mddev)
++			if (test_bit(Replacement, &rdev->flags) &&
++			    !test_bit(Faulty, &rdev->flags) &&
++			    !test_bit(In_sync, &rdev->flags) &&
++			    rdev->raid_disk >= 0)
++				mddev->last_sync_replace = true;
++		rcu_read_unlock();
++	}
++	mddev->last_sync_result = SYNC_RESULT_RUNNING;
++	started = true;
+ 
+ 	/*
+ 	 * Before starting a resync we must have set curr_resync to
+@@ -10084,6 +10117,10 @@ update:
+ 	 * raid */
+ 	set_mask_bits(&mddev->sb_flags, 0,
+ 		      BIT(MD_SB_CHANGE_PENDING) | BIT(MD_SB_CHANGE_DEVS));
++	if (started)
++		mddev->last_sync_result =
++			test_bit(MD_RECOVERY_INTR, &mddev->recovery) ?
++			SYNC_RESULT_INTERRUPTED : SYNC_RESULT_COMPLETED;
+ 	spin_lock(&mddev->lock);
+ 	if (!test_bit(MD_RECOVERY_INTR, &mddev->recovery)) {
+ 		/* We completed so min/max setting can be forgotten if used. */
+diff --git a/drivers/md/md.h b/drivers/md/md.h
+index 3c2c95c7824c..69fa3433f0c6 100644
+--- a/drivers/md/md.h
++++ b/drivers/md/md.h
+@@ -120,6 +120,14 @@ enum sync_action {
+ 	NR_SYNC_ACTIONS,
+ };
+ 
++/* How the sync operation named by last_sync_action ended. */
++enum sync_result {
++	SYNC_RESULT_NONE,		/* none started yet */
++	SYNC_RESULT_RUNNING,
++	SYNC_RESULT_COMPLETED,
++	SYNC_RESULT_INTERRUPTED,	/* frozen, stopped or failed */
++};
++
+ /*
+  * The struct embedded in rdev is used to serialize IO.
+  */
+@@ -484,6 +492,9 @@ struct mddev {
+ 	 * or finished). It is overwritten when a new sync operation is begun.
+ 	 */
+ 	enum sync_action		last_sync_action;
++	enum sync_result		last_sync_result;
++	/* the last recover rebuilt a replacement, not (only) a spare */
++	bool				last_sync_replace;
+ 	sector_t			curr_resync;	/* last block scheduled */
+ 	/* As resync requests can complete out of order, we cannot easily track
+ 	 * how much resync has been completed.  So we occasionally pause until
+-- 
+2.54.0 (Apple Git-157)
+

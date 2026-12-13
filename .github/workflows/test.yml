@@ -33,7 +33,13 @@ jobs:
           # member; the test has to catch that
           - name: without-repair-fix
             patches: '0001-*'
-            expect_fail: four-way-first-bad-repair
+            expect_fail: four-way-first-bad-repair events
+          # without the event patches, nothing that userspace could wait
+          # on fires; every events: check has to fail
+          - name: without-events
+            patches: '000[12]-*'
+            expect_fail: events
+            expect_no_pass: events
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -84,6 +90,7 @@ jobs:
       - name: Run tests in QEMU
         env:
           EXPECT_FAIL: ${{ matrix.expect_fail }}
+          EXPECT_NO_PASS: ${{ matrix.expect_no_pass }}
         run: sh ci/run-guest.sh linux/arch/x86/boot/bzImage initramfs.cpio.gz guest.log
 
       - uses: actions/upload-artifact@v4

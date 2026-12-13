@@ -1,0 +1,155 @@
+From 3ba0b930abc23ab8c325f63d6777988d5989b702 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 16:08:25 +0900
+Subject: [PATCH 3/5] md: notify userspace when a read error is corrected
+
+When raid1, raid10 or raid5 corrects a read error by rewriting the
+sector from redundancy, the only trace is a kernel log line and the
+member's 'errors' count going up.  The count cannot be waited on, as
+md keeps no kernfs handle for it, so a monitor has to poll it or scrape
+the log to learn that a drive has started losing sectors.
+
+Keep a handle for 'errors' and raise a sysfs event on it whenever a
+correction is counted, and record the device and sector in the block
+trace of the array, as md already does for its other notable events,
+so that a tracer can follow corrections without parsing printk text.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst |  5 +++++
+ drivers/md/md.c                  |  3 +++
+ drivers/md/md.h                  | 17 +++++++++++++++++
+ drivers/md/raid1.c               |  6 ++++--
+ drivers/md/raid10.c              |  4 +++-
+ drivers/md/raid5.c               |  3 ++-
+ 6 files changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 5387433ec729..d335bb360fe6 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -585,6 +585,11 @@ Each directory contains:
+ 	providing an ongoing count for arrays with metadata managed by
+ 	userspace.
+ 
++	This file responds to select/poll.  An event is raised each time
++	a read error is corrected by rewriting the data; the device and
++	sector are recorded in the block trace of the array as
++	``md read error corrected <device> <sector>+<count>``.
++
+       mismatch_cnt
+ 	The number of sectors, during the last ``check`` or ``repair``
+ 	of a RAID1 array, in which this device disagreed with the other
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index a6b5c32c4554..d616e9839658 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -2645,6 +2645,7 @@ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
+ 		sysfs_get_dirent_safe(rdev->kobj.sd, "unacknowledged_bad_blocks");
+ 	rdev->sysfs_badblocks =
+ 		sysfs_get_dirent_safe(rdev->kobj.sd, "bad_blocks");
++	rdev->sysfs_errors = sysfs_get_dirent_safe(rdev->kobj.sd, "errors");
+ 
+ 	list_add_rcu(&rdev->same_set, &mddev->disks);
+ 	bd_link_disk_holder(rdev->bdev, mddev->gendisk);
+@@ -2689,9 +2690,11 @@ static void md_kick_rdev_from_array(struct md_rdev *rdev)
+ 	sysfs_put(rdev->sysfs_state);
+ 	sysfs_put(rdev->sysfs_unack_badblocks);
+ 	sysfs_put(rdev->sysfs_badblocks);
++	sysfs_put(rdev->sysfs_errors);
+ 	rdev->sysfs_state = NULL;
+ 	rdev->sysfs_unack_badblocks = NULL;
+ 	rdev->sysfs_badblocks = NULL;
++	rdev->sysfs_errors = NULL;
+ 	rdev->badblocks.count = 0;
+ 
+ 	synchronize_rcu();
+diff --git a/drivers/md/md.h b/drivers/md/md.h
+index 324ed441d856..3c2c95c7824c 100644
+--- a/drivers/md/md.h
++++ b/drivers/md/md.h
+@@ -219,6 +219,8 @@ struct md_rdev {
+ 	struct kernfs_node *sysfs_unack_badblocks;
+ 	/* handle for 'bad_blocks' sysfs dentry */
+ 	struct kernfs_node *sysfs_badblocks;
++	/* handle for 'errors' sysfs dentry */
++	struct kernfs_node *sysfs_errors;
+ 	struct badblocks badblocks;
+ 
+ 	struct {
+@@ -1118,4 +1120,19 @@ do {									\
+ 		blk_add_trace_msg((mddev)->gendisk->queue, fmt, ##args); \
+ } while (0)
+ 
++/*
++ * A read error on @rdev was corrected by rewriting @sectors sectors at
++ * @sector, counted from the start of the member device.  Count it, wake
++ * up anyone polling 'errors', and leave the location in the block trace
++ * so that it need not be scraped from the kernel log.
++ */
++static inline void md_read_error_corrected(struct md_rdev *rdev,
++					   sector_t sector, int sectors)
++{
++	atomic_add(sectors, &rdev->corrected_errors);
++	sysfs_notify_dirent_safe(rdev->sysfs_errors);
++	mddev_add_trace_msg(rdev->mddev, "md read error corrected %pg %llu+%d",
++			    rdev->bdev, (unsigned long long)sector, sectors);
++}
++
+ #endif /* _MD_MD_H */
+diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
+index 7b8b58f6b0c5..eef9a7c9e732 100644
+--- a/drivers/md/raid1.c
++++ b/drivers/md/raid1.c
+@@ -2189,7 +2189,8 @@ static int fix_sync_read_error(struct r1bio *r1_bio)
+ 			if (r1_sync_page_io(rdev, sect, s,
+ 					    pages[idx],
+ 					    REQ_OP_READ) != 0)
+-				atomic_add(s, &rdev->corrected_errors);
++				md_read_error_corrected(rdev,
++						sect + rdev->data_offset, s);
+ 		}
+ 		sectors -= s;
+ 		sect += s;
+@@ -2536,7 +2537,8 @@ static void fix_read_error(struct r1conf *conf, struct r1bio *r1_bio)
+ 				atomic_inc(&rdev->nr_pending);
+ 				if (r1_sync_page_io(rdev, sect, s,
+ 						conf->tmppage, REQ_OP_READ)) {
+-					atomic_add(s, &rdev->corrected_errors);
++					md_read_error_corrected(rdev,
++						sect + rdev->data_offset, s);
+ 					pr_info("md/raid1:%s: read error corrected (%d sectors at %llu on %pg)\n",
+ 						mdname(mddev), s,
+ 						(unsigned long long)(sect +
+diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
+index 066c43154497..d7c72be9af0c 100644
+--- a/drivers/md/raid10.c
++++ b/drivers/md/raid10.c
+@@ -2717,7 +2717,9 @@ static void fix_read_error(struct r10conf *conf, struct mddev *mddev, struct r10
+ 					       sect +
+ 					       choose_data_offset(r10_bio, rdev)),
+ 				       rdev->bdev);
+-				atomic_add(s, &rdev->corrected_errors);
++				md_read_error_corrected(rdev,
++					sect + choose_data_offset(r10_bio, rdev),
++					s);
+ 			}
+ 
+ 			rdev_dec_pending(rdev, mddev);
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index d52adf81065a..df17f65d4382 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -2797,7 +2797,8 @@ static void raid5_end_read_request(struct bio * bi)
+ 				mdname(conf->mddev), RAID5_STRIPE_SECTORS(conf),
+ 				(unsigned long long)s,
+ 				rdev->bdev);
+-			atomic_add(RAID5_STRIPE_SECTORS(conf), &rdev->corrected_errors);
++			md_read_error_corrected(rdev, s,
++						RAID5_STRIPE_SECTORS(conf));
+ 			clear_bit(R5_ReadError, &sh->dev[i].flags);
+ 			clear_bit(R5_ReWrite, &sh->dev[i].flags);
+ 		} else if (test_bit(R5_ReadNoMerge, &sh->dev[i].flags))
+-- 
+2.54.0 (Apple Git-157)
+

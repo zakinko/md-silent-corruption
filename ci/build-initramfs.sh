@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build an initramfs with busybox, mdadm, dmsetup and the guest test.
+# Build an initramfs with busybox, mdadm, dmsetup, sysfs-wait and the guest
+# test.
 # Usage: build-initramfs.sh <output.cpio.gz>
 set -eu
 out=$(realpath -m "$1")
@@ -22,6 +23,9 @@ for b in "$(command -v mdadm)" "$(command -v dmsetup)"; do
 		cp -L "$lib" "$root$lib"
 	done
 done
+
+# busybox cannot wait for a sysfs event; build a small static helper
+gcc -static -O2 -Wall -o "$root/bin/sysfs-wait" "$here/sysfs-wait.c"
 
 cp "$here/guest-test.sh" "$root/guest-test.sh"
 cat > "$root/init" <<'EOF'

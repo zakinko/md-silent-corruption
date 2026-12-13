@@ -161,6 +161,191 @@ run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
 
+# ---- events: what userspace can wait on
+#
+# Checks named "events:" need the event patches; "events-control:" ones are
+# negative controls that must hold with or without them.
+
+arm() {	# file timeout out: start sysfs-wait in the background
+	: > "$3"
+	sysfs-wait "$1" "$2" > "$3" &
+	waitpid=$!
+	n=0
+	until grep -q ARMED "$3"; do
+		n=$((n + 1)); [ $n -gt 50 ] && break
+		sleep 0.1
+	done
+}
+
+fired() {	# out: 0 if the event arrived
+	wait $waitpid
+	cat "$1" | sed 's/^/    sysfs-wait: /'
+	grep -q '^EVENT' "$1"
+}
+
+ev=/run/ev.out
+
+events_read_error() {
+	echo "=== events: corrected read error"
+	dmsetup create --noudevsync dust --table "0 $SECTORS dust /dev/vdb 0 512"
+	dust=$(dm_node dust)
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/$dust || {
+		expect "events: create read-error array" 1; return; }
+	# keep reads away from vda so that they reach the dust device
+	echo writemostly > /sys/block/md0/md/dev-vda/state
+	dd if=/dev/zero of=/dev/md0 bs=64k count=64 oflag=direct 2>/dev/null
+	off=$(cat /sys/block/md0/md/dev-$dust/offset)
+	bad=$((off + 1024))
+
+	mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null
+	echo blk > /sys/kernel/tracing/current_tracer
+	echo 1 > /sys/block/md0/trace/enable
+
+	# control: a clean read raises nothing
+	arm /sys/block/md0/md/dev-$dust/errors 3 $ev
+	dd if=/dev/md0 of=/dev/null bs=4k count=1 skip=64 iflag=direct 2>/dev/null
+	fired $ev; rc=$?
+	expect "events-control: clean read raises no errors event" $([ $rc -ne 0 ]; echo $?)
+
+	dmsetup message --noudevsync dust 0 addbadblock $bad
+	dmsetup message --noudevsync dust 0 enable
+	arm /sys/block/md0/md/dev-$dust/errors 10 $ev
+	dd if=/dev/md0 of=/dev/null bs=4k count=1 skip=128 iflag=direct 2>/dev/null
+	fired $ev; rc=$?
+	expect "events: errors is notified when a read error is corrected" $rc
+	errs=$(cat /sys/block/md0/md/dev-$dust/errors)
+	echo "  errors=$errs, bad sector $bad on $dust"
+	expect "events-control: errors counts the correction" \
+		$([ "$errs" -gt 0 ]; echo $?)
+	expect "events-control: log reports the correction" \
+		$(dmesg | grep -q "md/raid1:md0: read error corrected"; echo $?)
+	echo 0 > /sys/block/md0/trace/enable
+	grep 'read error corrected' /sys/kernel/tracing/trace | sed 's/^/  trace: /'
+	expect "events: block trace names the device and sector" \
+		$(grep -q "md read error corrected $dust $bad+" \
+			/sys/kernel/tracing/trace; echo $?)
+	echo nop > /sys/kernel/tracing/current_tracer
+	expect "events-control: the member stays in the array" \
+		$(grep -qv faulty /sys/block/md0/md/dev-$dust/state; echo $?)
+
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync dust
+	wipe /dev/vda /dev/vdb
+	dmesg -c >/dev/null
+}
+
+events_bad_block() {
+	echo "=== events: new bad block, native metadata"
+	dmsetup create --noudevsync werr --table "0 $SECTORS linear /dev/vdb 0"
+	werr=$(dm_node werr)
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/$werr || {
+		expect "events: create bad-block array" 1; return; }
+	off=$(cat /sys/block/md0/md/dev-$werr/offset)
+	a=$((off + 2048))
+	printf '0 %d linear /dev/vdb 0\n%d 64 error\n%d %d linear /dev/vdb %d\n' \
+		$a $a $((a + 64)) $((SECTORS - a - 64)) $((a + 64)) |
+		dmsetup reload --noudevsync werr && dmsetup resume --noudevsync werr
+
+	# control: a write that succeeds raises nothing
+	arm /sys/block/md0/md/dev-$werr/bad_blocks 3 $ev
+	dd if=/dev/zero of=/dev/md0 bs=4k count=1 seek=64 oflag=direct 2>/dev/null
+	fired $ev; rc=$?
+	expect "events-control: good write raises no bad_blocks event" $([ $rc -ne 0 ]; echo $?)
+
+	arm /sys/block/md0/md/dev-$werr/bad_blocks 10 $ev
+	dd if=/dev/zero of=/dev/md0 bs=4k count=1 seek=256 oflag=direct 2>/dev/null
+	fired $ev; rc=$?
+	expect "events: bad_blocks is notified when a bad block is recorded" $rc
+	echo "  bad_blocks: $(cat /sys/block/md0/md/dev-$werr/bad_blocks | tr '\n' ' ')"
+	expect "events-control: the bad block is listed" \
+		$([ -n "$(cat /sys/block/md0/md/dev-$werr/bad_blocks)" ]; echo $?)
+
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync werr
+	wipe /dev/vda /dev/vdb
+	dmesg -c >/dev/null
+}
+
+result() {	# md
+	cat /sys/block/$1/md/last_sync_result 2>/dev/null || echo "(no last_sync_result)"
+}
+
+wait_recover() {	# md member: until member is in sync and nothing runs
+	n=0
+	while :; do
+		n=$((n + 1)); [ $n -gt 120 ] && { echo "TIMEOUT waiting for recover"; return 1; }
+		sleep 1
+		[ "$(cat /sys/block/$1/md/sync_action)" = idle ] || continue
+		st=$(cat /sys/block/$1/md/dev-$2/state)
+		case $st in *replacement*) continue ;; *in_sync*) return 0 ;; esac
+	done
+}
+
+events_sync_result() {
+	echo "=== events: how the last sync ended"
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
+		expect "events: create sync array" 1; return; }
+	md=/sys/block/md0/md
+	echo "  before any sync: $(result md0)"
+
+	# a check that runs to the end
+	check_array md0 check
+	r=$(result md0); echo "  check: $r"
+	expect "events: a finished check reports completed" \
+		$([ "$r" = completed ]; echo $?)
+
+	# a check frozen half way
+	echo 1 > $md/sync_speed_min
+	echo 1000 > $md/sync_speed_max
+	echo check > $md/sync_action
+	sleep 2
+	echo frozen > $md/sync_action
+	n=0
+	while grep -q running $md/last_sync_result 2>/dev/null || [ "$(cat $md/sync_completed)" != none ]; do
+		n=$((n + 1)); [ $n -gt 30 ] && break
+		sleep 1
+	done
+	r=$(result md0); echo "  frozen check: $r, last_sync_action=$(cat $md/last_sync_action)"
+	expect "events: a frozen check reports interrupted" \
+		$([ "$r" = interrupted ]; echo $?)
+	echo idle > $md/sync_action
+	echo system > $md/sync_speed_min
+	echo system > $md/sync_speed_max
+
+	# replacement of vdb by vdc
+	mdadm /dev/md0 --add /dev/vdc >/dev/null
+	echo want_replacement > $md/dev-vdb/state
+	wait_recover md0 vdc
+	r=$(result md0); echo "  want_replacement: $r, last_sync_action=$(cat $md/last_sync_action)"
+	expect "events-control: replacement is reported as recover" \
+		$([ "$(cat $md/last_sync_action)" = recover ]; echo $?)
+	expect "events: replacement reports completed,replacement" \
+		$([ "$r" = completed,replacement ]; echo $?)
+
+	# rebuild onto a spare after a failure: not a replacement
+	sleep 2
+	mdadm /dev/md0 --fail /dev/vdc >/dev/null 2>&1
+	sleep 1
+	mdadm /dev/md0 --remove /dev/vdc >/dev/null 2>&1
+	mdadm /dev/md0 --add /dev/vdd >/dev/null
+	wait_recover md0 vdd
+	r=$(result md0); echo "  rebuild onto spare: $r"
+	expect "events: rebuild onto a spare reports completed alone" \
+		$([ "$r" = completed ]; echo $?)
+	echo "  members: $(cat $md/dev-*/state | tr '\n' ' ')"
+
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	dmesg -c >/dev/null
+}
+
+events_read_error
+events_bad_block
+events_sync_result
+
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
 else
