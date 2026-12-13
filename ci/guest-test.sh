@@ -95,6 +95,16 @@ run_case() {	# name ndisks corrupt(yes|no)
 	# per call site); let the previous case's burst run out first
 	sleep 6
 
+	if [ "$name" = four-way-one-bad ]; then
+		# slow the check so that Monitor, polling every second, sees it
+		# start and finish
+		echo 4000 > /sys/block/md0/md/sync_speed_max
+		rm -f /run/events
+		mdadm --monitor --program=/ev.sh --delay=1 /dev/md0 >/dev/null 2>&1 &
+		monpid=$!
+		sleep 2
+	fi
+
 	if [ "$name" = four-way-first-bad-repair ]; then
 		zero=$(dd if=/dev/zero bs=512 count=32768 2>/dev/null | md5sum | cut -d" " -f1)
 		if check_array md0 repair && check_array md0 check; then
@@ -131,6 +141,14 @@ run_case() {	# name ndisks corrupt(yes|no)
 			expect "$name: good members are not charged" $([ "$others" -eq 0 ]; echo $?)
 			expect "$name: log names the bad member" \
 				$(dmesg | grep -q "md/raid1:md0: $bad: mismatch at sector"; echo $?)
+			sleep 3
+			kill $monpid 2>/dev/null
+			echo "--- monitor events"
+			cat /run/events 2>/dev/null
+			expect "$name: Monitor reports DeviceMismatch for the bad member" \
+				$(grep -q "^DeviceMismatch /dev/md0 /dev/$bad\$" /run/events; echo $?)
+			expect "$name: Monitor does not blame a good member" \
+				$([ "$(grep -c '^DeviceMismatch' /run/events)" -eq 1 ]; echo $?)
 			;;
 		two-way-one-bad)
 			expect "$name: bad member is charged" $([ "$badcnt" -gt 0 ]; echo $?)

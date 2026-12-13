@@ -1,0 +1,150 @@
+From e05836f70131d9f2bcb44921b40976c3f4a04ba4 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 15:42:01 +0900
+Subject: [PATCH] Monitor: report which member a check found mismatched
+
+When a check or repair finishes with mismatches, Monitor reports the
+array-wide count and nothing else.  A member which returns wrong data
+without an I/O error is then known to exist but not which one it is.
+
+Kernels that count mismatches per member expose them as
+dev-*/mismatch_cnt.  Read them together with the array count and raise
+a DeviceMismatch event for each member with a non-zero count.  It is
+mailed and logged at critical priority, like Fail.  On kernels without
+the per-member file nothing changes.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ mdadm.8.in  | 12 ++++++++++++
+ mdadm.h     |  1 +
+ mdmonitor.c | 27 ++++++++++++++++++++++++++-
+ sysfs.c     |  6 ++++++
+ 4 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/mdadm.8.in b/mdadm.8.in
+index fa13a8a4..e1e77a3a 100644
+--- a/mdadm.8.in
++++ b/mdadm.8.in
+@@ -2571,6 +2571,17 @@ notices a drive failure which causes degradation, but only when
+ notices that an array is degraded when it first sees the array.
+ (syslog priority: Critical)
+ 
++.TP
++.B DeviceMismatch
++A check or repair has just finished with mismatches, and the kernel
++counted them against this member: its data differed from the other
++copies, and where the copies had a majority, from the majority.
++A member which returns wrong data without reporting an error shows up
++only this way.  Needs a kernel which provides
++.B mismatch_cnt
++for each member device.
++(syslog priority: Critical)
++
+ .TP
+ .B MoveSpare
+ A spare drive has been moved from one array in a
+@@ -2605,6 +2616,7 @@ Only
+ .B Fail,
+ .B FailSpare,
+ .B DegradedArray,
++.B DeviceMismatch,
+ .B SparesMissing
+ and
+ .B TestMessage
+diff --git a/mdadm.h b/mdadm.h
+index e61f65e5..1e6c9e01 100644
+--- a/mdadm.h
++++ b/mdadm.h
+@@ -696,6 +696,7 @@ enum sysfs_read_flags {
+ 	GET_ARRAY_STATE = (1 << 25),
+ 	GET_CONSISTENCY_POLICY	= (1 << 26),
+ 	GET_DEVS_ALL	= (1 << 27),
++	GET_DEV_MISMATCH = (1 << 28),
+ };
+ 
+ #define SYSFS_MAX_BUF_SIZE 64
+diff --git a/mdmonitor.c b/mdmonitor.c
+index 4a709862..f5c7dc72 100644
+--- a/mdmonitor.c
++++ b/mdmonitor.c
+@@ -90,6 +90,7 @@ enum event {
+ 	EVENT_FAIL,
+ 	EVENT_FAIL_SPARE,
+ 	EVENT_DEGRADED_ARRAY,
++	EVENT_DEVICE_MISMATCH,
+ 	EVENT_UNKNOWN
+ };
+ 
+@@ -106,6 +107,7 @@ mapping_t events_map[] = {
+ 	{"Fail", EVENT_FAIL},
+ 	{"FailSpare", EVENT_FAIL_SPARE},
+ 	{"DegradedArray", EVENT_DEGRADED_ARRAY},
++	{"DeviceMismatch", EVENT_DEVICE_MISMATCH},
+ 	{NULL, EVENT_UNKNOWN}
+ };
+ 
+@@ -611,6 +613,7 @@ static bool is_email_event(const enum event event_enum)
+ 	EVENT_FAIL,
+ 	EVENT_FAIL_SPARE,
+ 	EVENT_DEGRADED_ARRAY,
++	EVENT_DEVICE_MISMATCH,
+ 	EVENT_SPARES_MISSING,
+ 	EVENT_TEST_MESSAGE
+ 	};
+@@ -865,13 +868,35 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+ 		 * we should report that.
+ 		 */
+ 		if (!is_container && map_name(pers, mse->level) > 0)
+-			sra = sysfs_read(-1, st->devnm, GET_MISMATCH);
++			sra = sysfs_read(-1, st->devnm, GET_MISMATCH |
++					 GET_DEVS | GET_DEV_MISMATCH);
+ 		if (sra && sra->mismatch_cnt > 0) {
++			struct mdinfo *d;
+ 			char cnt[80];
++
+ 			snprintf(cnt, sizeof(cnt),
+ 				 " mismatches found: %d (on raid level %d)",
+ 				 sra->mismatch_cnt, array.level);
+ 			alert(EVENT_REBUILD_FINISHED, NULL, 0, dev, cnt);
++
++			/*
++			 * The kernel may also say which members disagreed.
++			 * A member that returns wrong data without an I/O
++			 * error is otherwise invisible.
++			 */
++			for (d = sra->devs; d; d = d->next) {
++				char disc[PATH_MAX];
++
++				if (d->mismatch_cnt <= 0 ||
++				    strncmp(d->sys_name, "dev-", 4) != 0)
++					continue;
++				snprintf(disc, sizeof(disc), "/dev/%s",
++					 d->sys_name + 4);
++				snprintf(cnt, sizeof(cnt),
++					 " %d sectors differ from the other copies",
++					 d->mismatch_cnt);
++				alert(EVENT_DEVICE_MISMATCH, cnt, 0, dev, disc);
++			}
+ 		} else
+ 			alert(EVENT_REBUILD_FINISHED, NULL, 0, dev, NULL);
+ 		if (sra)
+diff --git a/sysfs.c b/sysfs.c
+index eaf956ee..6b241067 100644
+--- a/sysfs.c
++++ b/sysfs.c
+@@ -409,6 +409,12 @@ static int sysfs_read_rdev(struct mdinfo *dev, char *fname, char *dbase,
+ 			return rc;
+ 		dev->errors = strtoul(buf, NULL, 0);
+ 	}
++	if (options & GET_DEV_MISMATCH) {
++		/* Kernels which do not count per device have no such file. */
++		strcpy(dbase, "mismatch_cnt");
++		if (load_sys(fname, buf, sizeof(buf)) == 0)
++			dev->mismatch_cnt = strtoul(buf, NULL, 0);
++	}
+ 
+ 	return 0;
+ }
+-- 
+2.54.0 (Apple Git-157)
+
