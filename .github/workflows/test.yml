@@ -33,7 +33,16 @@ jobs:
           # member; the test has to catch that
           - name: without-repair-fix
             patches: '0001-*'
-            expect_fail: four-way-first-bad-repair
+            expect_fail: >-
+              four-way-first-bad-repair wv-two-way-clean wv-two-way-one-bad
+              wv-sampled-two-way-one-bad wv-write-behind-one-bad
+          # without write_verify, a bad member of a two-way mirror is not
+          # charged as it is written
+          - name: without-write-verify
+            patches: '000[12]-*'
+            expect_fail: >-
+              wv-two-way-clean wv-two-way-one-bad
+              wv-sampled-two-way-one-bad wv-write-behind-one-bad
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

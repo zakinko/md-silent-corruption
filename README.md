@@ -26,3 +26,13 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+- four-way mirror, first member corrupting writes, then `repair`: every
+  member ends up with the correct data.
+- `md/write_verify` (patches 3 and 4) on a two-way mirror: with it off,
+  nothing is charged; with it on and no corruption, nothing is charged;
+  with it on (every write, and 1 in 4) and one member corrupting writes,
+  that member alone is charged as the data is written, without a check;
+  the same with the corrupting member write-mostly under write-behind.
+
+The kernel is built with KASAN, and a case fails if the kernel log shows
+a KASAN report, a BUG or a WARNING.

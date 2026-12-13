@@ -146,12 +146,68 @@ run_case() {	# name ndisks corrupt(yes|no)
 	else
 		expect "$name: check completes" 1
 	fi
+	end_case
+}
+
+# the kernel itself must not have complained (KASAN, sleeping in atomic)
+end_case() {
 	echo "--- md/raid1 log (last 3, and suppression notes)"
 	dmesg | grep -E "md/raid1:md0|callbacks suppressed" | tail -3
 	mdadm --stop /dev/md0 >/dev/null 2>&1
 	dmsetup remove --noudevsync bad
 	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	if dmesg | grep -qE "BUG:|WARNING:|KASAN"; then
+		dmesg | grep -E -A20 "BUG:|WARNING:|KASAN" | head -60
+		expect "$name: kernel log is clean" 1
+	fi
 	dmesg -c >/dev/null
+}
+
+# write_verify: the bad member must be charged as the data is written,
+# with no check, including on a two-way mirror where check cannot tell.
+run_wv_case() {	# name verify corrupt(yes|no) behind(yes|no)
+	name=$1 verify=$2 corrupt=$3 behind=$4
+	echo "=== $name"
+	dmsetup create --noudevsync bad --table "$(dm_table bad /dev/vdd good)"
+	bad=$(dm_node bad)
+	if [ "$behind" = yes ]; then
+		opts="--bitmap=internal --write-behind=256"
+		members="/dev/vda --write-mostly /dev/$bad"
+	else
+		opts="--bitmap=none"
+		members="/dev/vda /dev/$bad"
+	fi
+	# shellcheck disable=SC2086
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 $opts --assume-clean $members || {
+		expect "$name: create array" 1; dmsetup remove --noudevsync bad; return; }
+	# a kernel without the attribute behaves as 0
+	echo $verify > /sys/block/md0/md/write_verify 2>/dev/null ||
+		[ "$verify" = 0 ] || expect "$name: set write_verify" 1
+	echo "write_verify=$(cat /sys/block/md0/md/write_verify 2>&1)" \
+		"stable_writes=$(cat /sys/block/md0/queue/stable_writes)"
+
+	[ "$corrupt" = yes ] && dm_set bad /dev/vdd bad
+	dd if=/dev/zero of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
+	sync
+	[ "$corrupt" = yes ] && dm_set bad /dev/vdd good
+	# write-behind returns before the write-mostly member is done
+	[ "$behind" = yes ] && sleep 2
+	sleep 6
+
+	badcnt=$(dev_cnt md0 $bad)
+	others=$(dev_cnt md0 vda)
+	echo "  dev-$bad mismatch_cnt=$badcnt  dev-vda mismatch_cnt=$others"
+	if [ "$corrupt" = yes ] && [ "$verify" != 0 ]; then
+		expect "$name: bad member is charged on write" $([ "$badcnt" -gt 0 ]; echo $?)
+		expect "$name: good member is not charged" $([ "$others" -eq 0 ]; echo $?)
+		expect "$name: log names the bad member" \
+			$(dmesg | grep -q "md/raid1:md0: $bad: data read back after write differs"; echo $?)
+	else
+		expect "$name: no member is charged" $([ "$((badcnt + others))" -eq 0 ]; echo $?)
+	fi
+	echo 0 > /sys/block/md0/md/write_verify 2>/dev/null
+	end_case
 }
 
 dmesg -c >/dev/null
@@ -160,6 +216,13 @@ run_case four-way-clean 4 no
 run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
+# write_verify: off with a bad member, and on with no bad member, must
+# charge nothing; on with a bad member must charge it right away
+run_wv_case wv-off-two-way-one-bad 0 yes no
+run_wv_case wv-two-way-clean 1 no no
+run_wv_case wv-two-way-one-bad 1 yes no
+run_wv_case wv-sampled-two-way-one-bad 4 yes no
+run_wv_case wv-write-behind-one-bad 1 yes yes
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"

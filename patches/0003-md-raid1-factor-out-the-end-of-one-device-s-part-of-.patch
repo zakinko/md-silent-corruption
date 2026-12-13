@@ -1,0 +1,134 @@
+From f56f70a899a40603d267d68a9ca9c1618ce449d3 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 15:48:28 +0900
+Subject: [PATCH 3/4] md/raid1: factor out the end of one device's part of a
+ write
+
+raid1_end_write_request() handles the completion of the write to one
+device and then, in the same function, does the bookkeeping that ends
+that device's part of the request: write-behind accounting and early
+return of the master bio, releasing the serialization range, dropping
+the device reference and the r1bio reference.
+
+Move that bookkeeping into raid1_write_leg_done(), so that it can be
+run later than the bio completion.  No functional change.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid1.c | 86 +++++++++++++++++++++++++---------------------
+ 1 file changed, 47 insertions(+), 39 deletions(-)
+
+diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
+index 7b8b58f6b0c5..0478e6407691 100644
+--- a/drivers/md/raid1.c
++++ b/drivers/md/raid1.c
+@@ -466,16 +466,59 @@ static void r1_bio_write_done(struct r1bio *r1_bio)
+ 	}
+ }
+ 
++/*
++ * One device has finished its part of a write.
++ */
++static void raid1_write_leg_done(struct r1bio *r1_bio, struct md_rdev *rdev,
++				 bool dec_pending)
++{
++	sector_t lo = r1_bio->sector;
++	sector_t hi = r1_bio->sector + r1_bio->sectors - 1;
++
++	if (test_bit(R1BIO_BehindIO, &r1_bio->state)) {
++		if (test_bit(CollisionCheck, &rdev->flags))
++			remove_serial(rdev, lo, hi);
++		if (test_bit(WriteMostly, &rdev->flags))
++			atomic_dec(&r1_bio->behind_remaining);
++
++		/*
++		 * In behind mode, we ACK the master bio once the I/O
++		 * has safely reached all non-writemostly
++		 * disks. Setting the Returned bit ensures that this
++		 * gets done only once -- we don't ever want to return
++		 * -EIO here, instead we'll wait
++		 */
++		if (atomic_read(&r1_bio->behind_remaining) >= (atomic_read(&r1_bio->remaining)-1) &&
++		    test_bit(R1BIO_Uptodate, &r1_bio->state)) {
++			/* Maybe we can return now */
++			if (!test_and_set_bit(R1BIO_Returned, &r1_bio->state)) {
++				struct bio *mbio = r1_bio->master_bio;
++				pr_debug("raid1: behind end write sectors"
++					 " %llu-%llu\n",
++					 (unsigned long long) mbio->bi_iter.bi_sector,
++					 (unsigned long long) bio_end_sector(mbio) - 1);
++				call_bio_endio(r1_bio);
++			}
++		}
++	} else if (test_bit(MD_SERIALIZE_POLICY, &rdev->mddev->flags))
++		remove_serial(rdev, lo, hi);
++	if (dec_pending)
++		rdev_dec_pending(rdev, r1_bio->mddev);
++
++	/*
++	 * Let's see if all mirrored write operations have finished
++	 * already.
++	 */
++	r1_bio_write_done(r1_bio);
++}
++
+ static void raid1_end_write_request(struct bio *bio)
+ {
+ 	struct r1bio *r1_bio = bio->bi_private;
+-	int behind = test_bit(R1BIO_BehindIO, &r1_bio->state);
+ 	struct r1conf *conf = r1_bio->mddev->private;
+ 	struct bio *to_put = NULL;
+ 	int mirror = find_bio_disk(r1_bio, bio);
+ 	struct md_rdev *rdev = conf->mirrors[mirror].rdev;
+-	sector_t lo = r1_bio->sector;
+-	sector_t hi = r1_bio->sector + r1_bio->sectors - 1;
+ 	bool ignore_error = !raid1_should_handle_error(bio) ||
+ 		(bio->bi_status && bio_op(bio) == REQ_OP_DISCARD);
+ 
+@@ -536,42 +579,7 @@ static void raid1_end_write_request(struct bio *bio)
+ 		}
+ 	}
+ 
+-	if (behind) {
+-		if (test_bit(CollisionCheck, &rdev->flags))
+-			remove_serial(rdev, lo, hi);
+-		if (test_bit(WriteMostly, &rdev->flags))
+-			atomic_dec(&r1_bio->behind_remaining);
+-
+-		/*
+-		 * In behind mode, we ACK the master bio once the I/O
+-		 * has safely reached all non-writemostly
+-		 * disks. Setting the Returned bit ensures that this
+-		 * gets done only once -- we don't ever want to return
+-		 * -EIO here, instead we'll wait
+-		 */
+-		if (atomic_read(&r1_bio->behind_remaining) >= (atomic_read(&r1_bio->remaining)-1) &&
+-		    test_bit(R1BIO_Uptodate, &r1_bio->state)) {
+-			/* Maybe we can return now */
+-			if (!test_and_set_bit(R1BIO_Returned, &r1_bio->state)) {
+-				struct bio *mbio = r1_bio->master_bio;
+-				pr_debug("raid1: behind end write sectors"
+-					 " %llu-%llu\n",
+-					 (unsigned long long) mbio->bi_iter.bi_sector,
+-					 (unsigned long long) bio_end_sector(mbio) - 1);
+-				call_bio_endio(r1_bio);
+-			}
+-		}
+-	} else if (test_bit(MD_SERIALIZE_POLICY, &rdev->mddev->flags))
+-		remove_serial(rdev, lo, hi);
+-	if (r1_bio->bios[mirror] == NULL)
+-		rdev_dec_pending(rdev, conf->mddev);
+-
+-	/*
+-	 * Let's see if all mirrored write operations have finished
+-	 * already.
+-	 */
+-	r1_bio_write_done(r1_bio);
+-
++	raid1_write_leg_done(r1_bio, rdev, r1_bio->bios[mirror] == NULL);
+ 	if (to_put)
+ 		bio_put(to_put);
+ }
+-- 
+2.54.0 (Apple Git-157)
+
