@@ -32,8 +32,19 @@ jobs:
           # without the repair patch, repair copies from the bad first
           # member; the test has to catch that
           - name: without-repair-fix
-            patches: '0001-*'
+            patches: '000[134]-*'
             expect_fail: four-way-first-bad-repair
+          # without the read error fix, a read error on a degraded RAID5
+          # loops instead of failing; the first RAID5 case hangs and the
+          # rest cannot run
+          - name: without-read-error-fix
+            patches: '000[12]-*'
+            expect_fail: raid5-bbl raid5-nobbl raid5-nobbl-rescue
+          # without the rescue patch, the member is failed and the
+          # array loses what it could still have read
+          - name: without-rescue
+            patches: '000[123]-*'
+            expect_fail: raid5-nobbl-rescue
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

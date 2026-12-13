@@ -1,0 +1,50 @@
+From 4a3f3765eb4be46371569a74fcebe8357db9160f Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 15:49:59 +0900
+Subject: [PATCH 3/4] md/raid5: fail the member again when a read error cannot
+ be handled
+
+Commit fd4d44c14ff6 ("md: mark rdev Faulty when badblocks setting
+fails") moved the md_error() for a failed rdev_set_badblocks() into that
+function, and in raid5_end_read_request() the condition around it was
+inverted on the way. Before, a read error that could not be corrected
+recorded a bad block when the array was at the limit of its redundancy,
+and failed the member in every other case. Now the bad block is recorded
+only in the other cases, and at the limit nothing happens at all.
+
+At the limit the block is then neither up to date nor known bad, the
+member is still In_sync, and handle_stripe() reads it again. The read
+fails the same way, and the stripe loops on it: a degraded RAID5 whose
+remaining member has one unreadable sector hangs the reader instead of
+returning an error. In the other cases a replacement that cannot be
+read, or a member past the read error limit, gets a bad block and is
+kept although the log says it is being failed.
+
+Restore the original choice.
+
+Fixes: fd4d44c14ff6 ("md: mark rdev Faulty when badblocks setting fails")
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid5.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index d52adf81065a..25395a9c996a 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -2866,9 +2866,11 @@ static void raid5_end_read_request(struct bio * bi)
+ 		else {
+ 			clear_bit(R5_ReadError, &sh->dev[i].flags);
+ 			clear_bit(R5_ReWrite, &sh->dev[i].flags);
+-			if (!(set_bad && test_bit(In_sync, &rdev->flags)))
++			if (set_bad && test_bit(In_sync, &rdev->flags))
+ 				rdev_set_badblocks(rdev, sh->sector,
+ 						   RAID5_STRIPE_SECTORS(conf), 0);
++			else
++				md_error(conf->mddev, rdev);
+ 		}
+ 	}
+ 	rdev_dec_pending(rdev, conf->mddev);
+-- 
+2.54.0 (Apple Git-157)
+
