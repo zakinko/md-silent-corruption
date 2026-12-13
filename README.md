@@ -26,3 +26,7 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+- RAID6 on four members, no corruption: every counter stays at zero.
+- RAID6 on four members, one member corrupting writes: every mismatched
+  stripe is charged to that member, whether it held data, P or Q in that
+  stripe, and the others stay at zero.

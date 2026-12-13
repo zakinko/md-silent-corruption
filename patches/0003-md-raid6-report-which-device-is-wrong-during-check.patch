@@ -1,0 +1,207 @@
+From 8f787b2550da99567a236ffc42993875602cb800 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 16:08:18 +0900
+Subject: [PATCH] md/raid6: report which device is wrong during check
+
+A check of a RAID6 array verifies P and Q and adds to mismatch_cnt when
+either is wrong, but does not say which device is at fault, although
+with two syndromes a single bad block can be located: an error E in
+data block z changes P by E and Q by g^z * E, an error in P changes only
+P, and an error in Q only Q.
+
+When the check of a stripe with every block readable finds P or Q
+wrong during a requested check or repair, recompute the syndrome from
+the data and classify every differing byte this way.  If they all point
+to the same block, charge its device's mismatch_cnt and log it, rate
+limited; otherwise log that the device cannot be told, and charge
+nobody.  Charging every member instead would raise all the per-device
+counts alike and point at none of them.
+
+This is done in handle_parity_checks6() on check_state_check_result.
+At that point every block is in memory and uptodate, the zero-sum
+check of P and Q has left both intact, and repair has not yet
+recomputed them.  It is done synchronously, as it only runs on a stripe
+already found inconsistent.  When only P or only Q could be checked, a
+block was missing and nothing is located.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst |   5 +-
+ drivers/md/raid5.c               | 138 +++++++++++++++++++++++++++++++
+ 2 files changed, 142 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 5387433ec729..afc7b2fcae87 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -591,7 +591,10 @@ Each directory contains:
+ 	copies.  When one set of identical copies outnumbers every other,
+ 	only the devices outside it are counted; with two copies, or a
+ 	tie, every device that took part is counted, as there is no way
+-	to tell which copy is correct.  A device which keeps returning
++	to tell which copy is correct.  For RAID6, a stripe whose P or
++	Q is wrong is counted against the one device whose block
++	explains the error, and against none when no single block
++	does.  A device which keeps returning
+ 	wrong data without reporting an error shows up here while the
+ 	others stay at zero.  The value is reset at the start of each
+ 	``check``, ``repair`` or ``resync`` and is not stored in the
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index d52adf81065a..7a109172fd56 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -4475,6 +4475,136 @@ static void handle_parity_checks5(struct r5conf *conf, struct stripe_head *sh,
+ 	}
+ }
+ 
++/* Multiply by the generator {02} of the RAID-6 field, as lib/raid does. */
++static u8 raid6_mul2(u8 x)
++{
++	return (x << 1) ^ ((x & 0x80) ? 0x1d : 0);
++}
++
++/*
++ * Find the syndrome slot of the one block that explains a P/Q mismatch.
++ *
++ * With P' and Q' recomputed from the data, an error E in data slot z
++ * leaves P ^ P' = E and Q ^ Q' = g^z * E in every byte it touches, an
++ * error in P only the former and an error in Q only the latter.  Each
++ * byte is classified this way; the stripe is blamed on a slot only if
++ * every differing byte points to the same one.
++ *
++ * Returns the slot (syndrome_disks for P, syndrome_disks + 1 for Q), or
++ * -1 if the bytes point to more than one block or to none, or if memory
++ * for the recomputed syndrome could not be had.
++ */
++static int raid6_find_bad_slot(struct r5conf *conf, struct stripe_head *sh,
++			       int syndrome_disks)
++{
++	unsigned int size = RAID5_STRIPE_SIZE(conf);
++	int disks = sh->disks;
++	int d0_idx = raid6_d0(sh);
++	int count = 0, bad = -1;
++	u8 *p, *q, *buf;
++	void **ptrs;
++	unsigned int b;
++	int i, slot;
++
++	ptrs = kmalloc_array(syndrome_disks + 2, sizeof(*ptrs), GFP_NOIO);
++	buf = kmalloc(2 * size, GFP_NOIO);
++	if (!ptrs || !buf)
++		goto out;
++
++	/* empty slots of the DDF layout count as zero, as in async_tx */
++	for (i = 0; i < syndrome_disks; i++)
++		ptrs[i] = page_address(ZERO_PAGE(0));
++	i = d0_idx;
++	do {
++		slot = raid6_idx_to_slot(i, sh, &count, syndrome_disks);
++		if (slot < syndrome_disks)
++			ptrs[slot] = page_address(sh->dev[i].page) +
++				     sh->dev[i].offset;
++		i = raid6_next_disk(i, disks);
++	} while (i != d0_idx);
++	ptrs[syndrome_disks] = buf;
++	ptrs[syndrome_disks + 1] = buf + size;
++	raid6_gen_syndrome(syndrome_disks + 2, size, ptrs);
++
++	p = page_address(sh->dev[sh->pd_idx].page) + sh->dev[sh->pd_idx].offset;
++	q = page_address(sh->dev[sh->qd_idx].page) + sh->dev[sh->qd_idx].offset;
++	for (b = 0; b < size; b++) {
++		u8 pd = p[b] ^ buf[b];
++		u8 qd = q[b] ^ buf[size + b];
++
++		if (!pd && !qd)
++			continue;
++		if (!qd) {
++			slot = syndrome_disks;
++		} else if (!pd) {
++			slot = syndrome_disks + 1;
++		} else {
++			for (slot = 0; slot < syndrome_disks; slot++) {
++				if (pd == qd)
++					break;
++				pd = raid6_mul2(pd);
++			}
++			if (slot == syndrome_disks) {
++				bad = -1;
++				break;
++			}
++		}
++		if (bad >= 0 && slot != bad) {
++			bad = -1;
++			break;
++		}
++		bad = slot;
++	}
++out:
++	kfree(buf);
++	kfree(ptrs);
++	return bad;
++}
++
++/*
++ * A check found P and/or Q wrong on a stripe with every block readable.
++ * Charge the member whose block explains the mismatch, so that a device
++ * which returns wrong data without an I/O error can be found.  When the
++ * stripe cannot be explained by a single bad block, charge nobody: the
++ * array-wide count still has it, and spreading it over every member
++ * would make the per-device counts say nothing.
++ */
++static void raid6_account_mismatch(struct r5conf *conf, struct stripe_head *sh)
++{
++	struct mddev *mddev = conf->mddev;
++	int disks = sh->disks;
++	int syndrome_disks = sh->ddf_layout ? disks : disks - 2;
++	int d0_idx = raid6_d0(sh);
++	int count = 0, bad, i;
++	struct md_rdev *rdev;
++
++	bad = raid6_find_bad_slot(conf, sh, syndrome_disks);
++	/* an empty slot of the DDF layout matches no device */
++	i = d0_idx;
++	while (bad >= 0 &&
++	       raid6_idx_to_slot(i, sh, &count, syndrome_disks) != bad) {
++		i = raid6_next_disk(i, disks);
++		if (i == d0_idx)
++			bad = -1;
++	}
++	if (bad < 0) {
++		pr_warn_ratelimited("md/raid:%s: mismatch at sector %llu, cannot tell which device is wrong\n",
++				    mdname(mddev),
++				    (unsigned long long)sh->sector);
++		return;
++	}
++
++	rdev = READ_ONCE(conf->disks[i].rdev);
++	if (rdev) {
++		atomic64_add(RAID5_STRIPE_SECTORS(conf), &rdev->mismatches);
++		pr_warn_ratelimited("md/raid:%s: %pg: mismatch at sector %llu (%s)\n",
++				    mdname(mddev), rdev->bdev,
++				    (unsigned long long)sh->sector,
++				    i == sh->pd_idx ? "P" :
++				    i == sh->qd_idx ? "Q" : "data");
++	}
++}
++
+ static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
+ 				  struct stripe_head_state *s,
+ 				  int disks)
+@@ -4609,6 +4739,14 @@ static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
+ 			}
+ 		} else {
+ 			atomic64_add(RAID5_STRIPE_SECTORS(conf), &conf->mddev->resync_mismatches);
++			/*
++			 * Every block was read and the check left P and Q
++			 * intact, so the culprit can be located here, before
++			 * repair recomputes P or Q.
++			 */
++			if (!s->failed &&
++			    test_bit(MD_RECOVERY_REQUESTED, &conf->mddev->recovery))
++				raid6_account_mismatch(conf, sh);
+ 			if (test_bit(MD_RECOVERY_CHECK, &conf->mddev->recovery)) {
+ 				/* don't try to repair!! */
+ 				set_bit(STRIPE_INSYNC, &sh->state);
+-- 
+2.54.0 (Apple Git-157)
+

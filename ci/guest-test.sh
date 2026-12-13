@@ -78,17 +78,24 @@ run_case() {	# name ndisks corrupt(yes|no)
 	echo "=== $name"
 	dmsetup create --noudevsync bad --table "$(dm_table bad /dev/vdd good)"
 	bad=$(dm_node bad)
+	level=1 opts= bs=64k count=256
 	case $ndisks in
+	r6)
+		# 64 KiB chunks, written in full stripes of two data chunks, so
+		# that no block is read back to compute P and Q: parity computed
+		# from data the bad member already corrupted would match it.
+		members="/dev/vda /dev/vdb /dev/vdc /dev/$bad"; ndisks=4
+		level=6 opts=--chunk=64 bs=128k count=128 ;;
 	4f) members="/dev/$bad /dev/vda /dev/vdb /dev/vdc"; ndisks=4 ;;
 	4) members="/dev/vda /dev/vdb /dev/vdc /dev/$bad" ;;
 	2) members="/dev/vda /dev/$bad" ;;
 	esac
-	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=$ndisks \
+	mdadm --create /dev/md0 --run --quiet --level=$level --raid-devices=$ndisks $opts \
 		--metadata=1.2 --bitmap=none --assume-clean $members || {
 		expect "$name: create array" 1; dmsetup remove --noudevsync bad; return; }
 
 	[ "$corrupt" = yes ] && dm_set bad /dev/vdd bad
-	dd if=/dev/zero of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
+	dd if=/dev/zero of=/dev/md0 bs=$bs count=$count oflag=direct 2>/dev/null
 	sync
 	[ "$corrupt" = yes ] && dm_set bad /dev/vdd good
 	# the per-device warning is rate limited (printk's default, 10 per 5 s
@@ -138,7 +145,19 @@ run_case() {	# name ndisks corrupt(yes|no)
 			expect "$name: log says it cannot tell" \
 				$(dmesg | grep -q "cannot tell which copy is correct"; echo $?)
 			;;
-		four-way-clean)
+		raid6-one-bad)
+			# P and Q rotate, so the bad member holds data in some
+			# stripes and P or Q in others; with zeroed data every
+			# stripe it wrote is wrong, and each one must land on it
+			expect "$name: array count is non-zero" $([ "$total" -gt 0 ]; echo $?)
+			expect "$name: bad member is charged for every stripe" $([ "$badcnt" -eq "$total" ]; echo $?)
+			expect "$name: good members are not charged" $([ "$others" -eq 0 ]; echo $?)
+			expect "$name: log names the bad member" \
+				$(dmesg | grep -q "md/raid:md0: $bad: mismatch at sector"; echo $?)
+			expect "$name: log never says it cannot tell" \
+				$(! dmesg | grep -q "cannot tell which device"; echo $?)
+			;;
+		four-way-clean|raid6-clean)
 			expect "$name: array count is zero" $([ "$total" -eq 0 ]; echo $?)
 			expect "$name: no member is charged" $([ "$((badcnt + others))" -eq 0 ]; echo $?)
 			;;
@@ -146,8 +165,8 @@ run_case() {	# name ndisks corrupt(yes|no)
 	else
 		expect "$name: check completes" 1
 	fi
-	echo "--- md/raid1 log (last 3, and suppression notes)"
-	dmesg | grep -E "md/raid1:md0|callbacks suppressed" | tail -3
+	echo "--- md log (last 3, and suppression notes)"
+	dmesg | grep -E "md/raid1?:md0|callbacks suppressed" | tail -3
 	mdadm --stop /dev/md0 >/dev/null 2>&1
 	dmsetup remove --noudevsync bad
 	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
@@ -160,6 +179,8 @@ run_case four-way-clean 4 no
 run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
+run_case raid6-clean r6 no
+run_case raid6-one-bad r6 yes
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
