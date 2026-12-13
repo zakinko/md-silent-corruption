@@ -1,0 +1,107 @@
+From dbef5b8ae2f77f46dbec91763f08758a8a619323 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 15:06:16 +0900
+Subject: [PATCH 2/2] md/raid1: repair from the majority copy
+
+Repair takes the first readable copy as the primary, copies it over
+every copy that differs, and does not write the primary itself.  When
+that first copy is the one that is wrong, repair overwrites the good
+copies with it and leaves the bad one as it was.
+
+When the copies have a strict majority, use a member of it as the
+primary for repair.  Without a majority nothing changes: with two
+copies, or a tie, there is no way to tell which one is correct.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid1.c | 36 +++++++++++++++++++++++++-----------
+ 1 file changed, 25 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
+index c3066d57bf37..7b8b58f6b0c5 100644
+--- a/drivers/md/raid1.c
++++ b/drivers/md/raid1.c
+@@ -2250,13 +2250,15 @@ static int r1_sync_agree(struct r1bio *r1_bio, int i, int vcnt)
+  * there is no way to tell which is right, so every readable device is
+  * charged.  Copies that failed to read are left to the read error
+  * accounting.
++ *
++ * Returns a device holding the majority copy, or -1 if there is none.
+  */
+-static void account_check_mismatches(struct r1bio *r1_bio, int vcnt)
++static int account_check_mismatches(struct r1bio *r1_bio, int vcnt)
+ {
+ 	struct mddev *mddev = r1_bio->mddev;
+ 	struct r1conf *conf = mddev->private;
+ 	int disks = conf->raid_disks * 2;
+-	int i, agree, best = 0, nbest = 0;
++	int i, agree, best = 0, nbest = 0, source = -1;
+ 	bool majority;
+ 
+ 	for (i = 0; i < disks; i++) {
+@@ -2278,8 +2280,11 @@ static void account_check_mismatches(struct r1bio *r1_bio, int vcnt)
+ 
+ 		if (!r1_sync_bio_readable(r1_bio, i))
+ 			continue;
+-		if (majority && r1_sync_agree(r1_bio, i, vcnt) == best)
++		if (majority && r1_sync_agree(r1_bio, i, vcnt) == best) {
++			if (source < 0)
++				source = i;
+ 			continue;
++		}
+ 		atomic64_add(r1_bio->sectors, &rdev->mismatches);
+ 		pr_warn_ratelimited("md/raid1:%s: %pg: mismatch at sector %llu (%d sectors)%s\n",
+ 				    mdname(mddev), rdev->bdev,
+@@ -2287,6 +2292,7 @@ static void account_check_mismatches(struct r1bio *r1_bio, int vcnt)
+ 				    r1_bio->sectors,
+ 				    majority ? "" : ", cannot tell which copy is correct");
+ 	}
++	return source;
+ }
+ 
+ static void process_checks(struct r1bio *r1_bio)
+@@ -2301,6 +2307,7 @@ static void process_checks(struct r1bio *r1_bio)
+ 	struct mddev *mddev = r1_bio->mddev;
+ 	struct r1conf *conf = mddev->private;
+ 	int primary;
++	int source = -1;
+ 	int i;
+ 	int vcnt;
+ 
+@@ -2335,18 +2342,25 @@ static void process_checks(struct r1bio *r1_bio)
+ 				first = i;
+ 			} else if (!r1_sync_bios_equal(r1_bio->bios[first],
+ 						       r1_bio->bios[i], vcnt)) {
+-				account_check_mismatches(r1_bio, vcnt);
++				source = account_check_mismatches(r1_bio, vcnt);
+ 				break;
+ 			}
+ 		}
+ 	}
+-	for (primary = 0; primary < conf->raid_disks * 2; primary++)
+-		if (r1_bio->bios[primary]->bi_end_io == end_sync_read &&
+-		    !r1_bio->bios[primary]->bi_status) {
+-			r1_bio->bios[primary]->bi_end_io = NULL;
+-			rdev_dec_pending(conf->mirrors[primary].rdev, mddev);
+-			break;
+-		}
++	/*
++	 * Repair copies the primary over every copy that differs from it.
++	 * Take it from the majority when there is one: the first readable
++	 * copy may be the bad one, and would then overwrite the good copies
++	 * while being left alone itself.
++	 */
++	if (source >= 0 && !test_bit(MD_RECOVERY_CHECK, &mddev->recovery))
++		primary = source;
++	else
++		for (primary = 0; primary < conf->raid_disks * 2; primary++)
++			if (r1_sync_bio_readable(r1_bio, primary))
++				break;
++	r1_bio->bios[primary]->bi_end_io = NULL;
++	rdev_dec_pending(conf->mirrors[primary].rdev, mddev);
+ 	r1_bio->read_disk = primary;
+ 	for (i = 0; i < conf->raid_disks * 2; i++) {
+ 		int j = 0;
+-- 
+2.54.0 (Apple Git-157)
+

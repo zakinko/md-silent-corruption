@@ -1,7 +1,7 @@
-From 1900afff57342c22dc8541e6c285f9cc1476605f Mon Sep 17 00:00:00 2001
+From 57ef4a259ed2f2944de7fc7c12226e5ec89053fa Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 14:58:34 +0900
-Subject: [PATCH] md/raid1: report which device disagrees during check
+Subject: [PATCH 1/2] md/raid1: report which device disagrees during check
 
 A check of a RAID1 array compares every readable copy with the first
 one and adds to the array-wide mismatch_cnt when they differ.  It does
@@ -25,10 +25,10 @@ accounting.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Documentation/admin-guide/md.rst |  12 ++++
- drivers/md/md.c                  |  17 ++++++
+ drivers/md/md.c                  |  17 +++++
  drivers/md/md.h                  |   4 ++
- drivers/md/raid1.c               | 102 +++++++++++++++++++++++++++++++
- 4 files changed, 135 insertions(+)
+ drivers/md/raid1.c               | 104 +++++++++++++++++++++++++++++++
+ 4 files changed, 137 insertions(+)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index 003fd34f73bc..5387433ec729 100644
@@ -123,10 +123,10 @@ index 6440da292105..324ed441d856 100644
  	struct serial_in_rdev *serial;  /* used for raid1 io serialization */
  
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 894efb50c6d5..980be089b146 100644
+index 894efb50c6d5..c3066d57bf37 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
-@@ -2200,6 +2200,96 @@ static int fix_sync_read_error(struct r1bio *r1_bio)
+@@ -2200,6 +2200,95 @@ static int fix_sync_read_error(struct r1bio *r1_bio)
  	return 1;
  }
  
@@ -149,43 +149,50 @@ index 894efb50c6d5..980be089b146 100644
 +	return true;
 +}
 +
-+static bool r1_sync_bio_readable(struct r1bio *r1_bio, int i, int primary)
++static bool r1_sync_bio_readable(struct r1bio *r1_bio, int i)
 +{
 +	struct bio *b = r1_bio->bios[i];
 +
-+	return (i == primary || b->bi_end_io == end_sync_read) &&
-+		!b->bi_status;
++	return b->bi_end_io == end_sync_read && !b->bi_status;
++}
++
++/* Number of readable copies, @i included, identical to copy @i. */
++static int r1_sync_agree(struct r1bio *r1_bio, int i, int vcnt)
++{
++	struct r1conf *conf = r1_bio->mddev->private;
++	int k, agree = 0;
++
++	for (k = 0; k < conf->raid_disks * 2; k++)
++		if (r1_sync_bio_readable(r1_bio, k) &&
++		    (k == i || r1_sync_bios_equal(r1_bio->bios[i],
++						  r1_bio->bios[k], vcnt)))
++			agree++;
++	return agree;
 +}
 +
 +/*
-+ * Some copy differs from the primary.  The array-wide mismatch_cnt says
++ * The readable copies do not all match.  The array-wide mismatch_cnt says
 + * only that; charge the disagreement to the devices responsible so that
 + * a member which returns wrong data without an I/O error can be found.
 + *
-+ * Each readable copy is compared with every other.  When one group of
-+ * identical copies is strictly larger than any other, only the devices
-+ * outside it are charged.  With two copies, or a tie, there is no way to
-+ * tell which is right, so every readable device is charged.  Copies that
-+ * failed to read are left to the read error accounting.
++ * When one group of identical copies is strictly larger than any other,
++ * only the devices outside it are charged.  With two copies, or a tie,
++ * there is no way to tell which is right, so every readable device is
++ * charged.  Copies that failed to read are left to the read error
++ * accounting.
 + */
-+static void account_check_mismatches(struct r1bio *r1_bio, int primary,
-+				     int vcnt)
++static void account_check_mismatches(struct r1bio *r1_bio, int vcnt)
 +{
 +	struct mddev *mddev = r1_bio->mddev;
 +	struct r1conf *conf = mddev->private;
 +	int disks = conf->raid_disks * 2;
-+	int i, k, agree, best = 0, nbest = 0;
++	int i, agree, best = 0, nbest = 0;
++	bool majority;
 +
 +	for (i = 0; i < disks; i++) {
-+		if (!r1_sync_bio_readable(r1_bio, i, primary))
++		if (!r1_sync_bio_readable(r1_bio, i))
 +			continue;
-+		agree = 0;
-+		for (k = 0; k < disks; k++)
-+			if (r1_sync_bio_readable(r1_bio, k, primary) &&
-+			    (k == i || r1_sync_bios_equal(r1_bio->bios[i],
-+							  r1_bio->bios[k],
-+							  vcnt)))
-+				agree++;
++		agree = r1_sync_agree(r1_bio, i, vcnt);
 +		if (agree > best) {
 +			best = agree;
 +			nbest = 1;
@@ -193,55 +200,50 @@ index 894efb50c6d5..980be089b146 100644
 +			nbest++;
 +		}
 +	}
++	/* the copies agreeing with the most others form a single group */
++	majority = nbest == best;
 +
 +	for (i = 0; i < disks; i++) {
 +		struct md_rdev *rdev = conf->mirrors[i].rdev;
 +
-+		if (!r1_sync_bio_readable(r1_bio, i, primary))
++		if (!r1_sync_bio_readable(r1_bio, i))
 +			continue;
-+		if (nbest == best) {
-+			/* a unique largest group exists */
-+			agree = 0;
-+			for (k = 0; k < disks; k++)
-+				if (r1_sync_bio_readable(r1_bio, k, primary) &&
-+				    (k == i ||
-+				     r1_sync_bios_equal(r1_bio->bios[i],
-+							r1_bio->bios[k], vcnt)))
-+					agree++;
-+			if (agree == best)
-+				continue;
-+		}
++		if (majority && r1_sync_agree(r1_bio, i, vcnt) == best)
++			continue;
 +		atomic64_add(r1_bio->sectors, &rdev->mismatches);
 +		pr_warn_ratelimited("md/raid1:%s: %pg: mismatch at sector %llu (%d sectors)%s\n",
 +				    mdname(mddev), rdev->bdev,
 +				    (unsigned long long)r1_bio->sector,
 +				    r1_bio->sectors,
-+				    nbest == best ? "" : ", cannot tell which copy is correct");
++				    majority ? "" : ", cannot tell which copy is correct");
 +	}
 +}
 +
  static void process_checks(struct r1bio *r1_bio)
  {
  	/* We have read all readable devices.  If we haven't
-@@ -2244,6 +2334,18 @@ static void process_checks(struct r1bio *r1_bio)
- 			break;
- 		}
- 	r1_bio->read_disk = primary;
+@@ -2236,6 +2325,21 @@ static void process_checks(struct r1bio *r1_bio)
+ 		/* initialize bvec table again */
+ 		md_bio_reset_resync_pages(b, rp, r1_bio->sectors << 9);
+ 	}
 +	if (test_bit(MD_RECOVERY_REQUESTED, &mddev->recovery)) {
++		int first = -1;
++
 +		for (i = 0; i < conf->raid_disks * 2; i++) {
-+			if (i == primary ||
-+			    !r1_sync_bio_readable(r1_bio, i, primary))
++			if (!r1_sync_bio_readable(r1_bio, i))
 +				continue;
-+			if (!r1_sync_bios_equal(r1_bio->bios[primary],
-+						r1_bio->bios[i], vcnt)) {
-+				account_check_mismatches(r1_bio, primary, vcnt);
++			if (first < 0) {
++				first = i;
++			} else if (!r1_sync_bios_equal(r1_bio->bios[first],
++						       r1_bio->bios[i], vcnt)) {
++				account_check_mismatches(r1_bio, vcnt);
 +				break;
 +			}
 +		}
 +	}
- 	for (i = 0; i < conf->raid_disks * 2; i++) {
- 		int j = 0;
- 		struct bio *pbio = r1_bio->bios[primary];
+ 	for (primary = 0; primary < conf->raid_disks * 2; primary++)
+ 		if (r1_bio->bios[primary]->bi_end_io == end_sync_read &&
+ 		    !r1_bio->bios[primary]->bi_status) {
 -- 
 2.54.0 (Apple Git-157)
 

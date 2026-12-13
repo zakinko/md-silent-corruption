@@ -20,12 +20,22 @@ dm_table() {	# name dev mode
 	fi
 }
 
+# There is no udev in the guest: do not wait for it, and find the node
+# through sysfs instead of /dev/mapper.
 dm_set() {	# name dev mode
-	dm_table "$1" "$2" "$3" | dmsetup reload "$1" && dmsetup resume "$1"
+	dm_table "$1" "$2" "$3" | dmsetup reload --noudevsync "$1" &&
+		dmsetup resume --noudevsync "$1"
 }
 
-check_array() {	# md
-	echo check > /sys/block/$1/md/sync_action
+dm_node() {	# name -> dm-N
+	for d in /sys/block/dm-*; do
+		[ "$(cat $d/dm/name)" = "$1" ] && { echo "${d##*/}"; return; }
+	done
+}
+
+check_array() {	# md [action]
+	action=${2:-check}
+	echo $action > /sys/block/$1/md/sync_action
 	sleep 1
 	n=0
 	while [ "$(cat /sys/block/$1/md/sync_action)" != idle ]; do
@@ -33,9 +43,9 @@ check_array() {	# md
 		[ $n -gt 300 ] && { echo "TIMEOUT waiting for check on $1"; return 1; }
 		sleep 1
 	done
-	# the check ran: last_sync_action says so, not just "idle"
-	[ "$(cat /sys/block/$1/md/last_sync_action)" = check ] ||
-		{ echo "check did not run on $1"; return 1; }
+	# it ran: last_sync_action says so, not just "idle"
+	[ "$(cat /sys/block/$1/md/last_sync_action)" = $action ] ||
+		{ echo "$action did not run on $1"; return 1; }
 }
 
 dev_cnt() {	# md member-name
@@ -51,6 +61,11 @@ expect() {	# description condition-result
 	fi
 }
 
+member_sum() {	# md member-name: md5 of the 16 MiB written, read from the member
+	off=$(cat /sys/block/$1/md/dev-$2/offset)
+	dd if=/dev/$2 bs=512 skip=$off count=32768 2>/dev/null | md5sum | cut -d" " -f1
+}
+
 wipe() {
 	for d in "$@"; do
 		dd if=/dev/zero of=$d bs=1M count=8 2>/dev/null
@@ -61,27 +76,45 @@ wipe() {
 run_case() {	# name ndisks corrupt(yes|no)
 	name=$1 ndisks=$2 corrupt=$3
 	echo "=== $name"
-	dmsetup create bad --table "$(dm_table bad /dev/vdd good)"
+	dmsetup create --noudevsync bad --table "$(dm_table bad /dev/vdd good)"
+	bad=$(dm_node bad)
 	case $ndisks in
-	4) members="/dev/vda /dev/vdb /dev/vdc /dev/mapper/bad" ;;
-	2) members="/dev/vda /dev/mapper/bad" ;;
+	4f) members="/dev/$bad /dev/vda /dev/vdb /dev/vdc"; ndisks=4 ;;
+	4) members="/dev/vda /dev/vdb /dev/vdc /dev/$bad" ;;
+	2) members="/dev/vda /dev/$bad" ;;
 	esac
 	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=$ndisks \
 		--metadata=1.2 --bitmap=none --assume-clean $members || {
-		expect "$name: create array" 1; dmsetup remove bad; return; }
+		expect "$name: create array" 1; dmsetup remove --noudevsync bad; return; }
 
 	[ "$corrupt" = yes ] && dm_set bad /dev/vdd bad
 	dd if=/dev/zero of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
 	sync
 	[ "$corrupt" = yes ] && dm_set bad /dev/vdd good
 
-	if check_array md0; then
+	if [ "$name" = four-way-first-bad-repair ]; then
+		zero=$(dd if=/dev/zero bs=512 count=32768 2>/dev/null | md5sum | cut -d" " -f1)
+		if check_array md0 repair && check_array md0 check; then
+			after=$(cat /sys/block/md0/md/mismatch_cnt)
+			echo "mismatch_cnt after repair=$after"
+			allzero=0
+			for m in /sys/block/md0/md/dev-*; do
+				d=${m##*/dev-}
+				sum=$(member_sum md0 $d)
+				echo "  $d data md5=$sum"
+				[ "$sum" = "$zero" ] || allzero=1
+			done
+			expect "$name: check after repair finds nothing" $([ "$after" -eq 0 ]; echo $?)
+			expect "$name: every member holds the correct data" $allzero
+		else
+			expect "$name: repair and check complete" 1
+		fi
+	elif check_array md0; then
 		total=$(cat /sys/block/md0/md/mismatch_cnt)
 		echo "array mismatch_cnt=$total"
 		for m in /sys/block/md0/md/dev-*; do
 			echo "  ${m##*/} mismatch_cnt=$(cat $m/mismatch_cnt)"
 		done
-		bad=$(basename "$(readlink -f /dev/mapper/bad)")
 		badcnt=$(dev_cnt md0 $bad)
 		others=0
 		for m in /sys/block/md0/md/dev-*; do
@@ -111,7 +144,7 @@ run_case() {	# name ndisks corrupt(yes|no)
 		expect "$name: check completes" 1
 	fi
 	mdadm --stop /dev/md0 >/dev/null 2>&1
-	dmsetup remove bad
+	dmsetup remove --noudevsync bad
 	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
 	dmesg -c >/dev/null
 }
@@ -121,6 +154,7 @@ dmesg -c >/dev/null
 run_case four-way-clean 4 no
 run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
+run_case four-way-first-bad-repair 4f yes
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
