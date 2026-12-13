@@ -1,0 +1,174 @@
+From 854962acd642e192db229cca5669b8e74ebc9521 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 16:09:44 +0900
+Subject: [PATCH] md/raid1: allow setting the sequential read size per array
+
+read_balance() keeps a sequential read on one mirror until the run
+reaches the member's io_opt, and only then lets an idle mirror take
+over.  Most SATA and many NVMe devices report io_opt as 0, in which
+case a sequential read never moves off the first mirror it landed on,
+and an array of such devices reads at the speed of one of them.  The
+right switch-over size depends on the devices and the workload more
+than on anything the device reports.
+
+Add a seq_read_size attribute to raid1 arrays, in bytes and a multiple
+of 512, that replaces io_opt in should_choose_next() when set.  The
+default of 0 keeps the current behaviour, and rotational members are
+still never switched, as before.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst |  7 +++
+ drivers/md/raid1.c               | 74 ++++++++++++++++++++++++++++++--
+ drivers/md/raid1.h               |  5 +++
+ 3 files changed, 83 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 5387433ec729..d0abc6355cfd 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -821,3 +821,10 @@ These currently include:
+ 
+   ppl_write_hint
+       NVMe stream ID to be set for each PPL write request.
++
++  seq_read_size (currently raid1 only)
++      Bytes read sequentially from one mirror before the next read of
++      the run goes to an idle mirror instead, a multiple of 512.  Only
++      non-rotational members are switched.  The default, 0, uses the
++      member's optimal I/O size (queue/optimal_io_size), and keeps
++      reading from the same mirror if that is 0 too.
+diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
+index 7b8b58f6b0c5..c774386b16a8 100644
+--- a/drivers/md/raid1.c
++++ b/drivers/md/raid1.c
+@@ -738,18 +738,21 @@ static bool is_sequential(struct r1conf *conf, int disk, struct r1bio *r1_bio)
+ 
+ /*
+  * If buffered sequential IO size exceeds optimal iosize, check if there is idle
+- * disk. If yes, choose the idle disk.
++ * disk. If yes, choose the idle disk.  The size is the member's io_opt unless
++ * seq_read_size has been set for the array.
+  */
+ static bool should_choose_next(struct r1conf *conf, int disk)
+ {
+ 	struct raid1_info *mirror = &conf->mirrors[disk];
+ 	sector_t seq_start, next_seq_sect;
+-	int opt_iosize;
++	unsigned int opt_iosize;
+ 
+ 	if (!test_bit(Nonrot, &mirror->rdev->flags))
+ 		return false;
+ 
+-	opt_iosize = bdev_io_opt(mirror->rdev->bdev) >> 9;
++	opt_iosize = READ_ONCE(conf->seq_read_sectors);
++	if (!opt_iosize)
++		opt_iosize = bdev_io_opt(mirror->rdev->bdev) >> 9;
+ 	seq_start = READ_ONCE(mirror->seq_start);
+ 	next_seq_sect = READ_ONCE(mirror->next_seq_sect);
+ 	return opt_iosize > 0 && seq_start != MaxSector &&
+@@ -3270,6 +3273,63 @@ static int raid1_set_limits(struct mddev *mddev)
+ 	return queue_limits_set(mddev->gendisk->queue, &lim);
+ }
+ 
++static ssize_t
++raid1_show_seq_read_size(struct mddev *mddev, char *page)
++{
++	struct r1conf *conf;
++	int ret = 0;
++
++	spin_lock(&mddev->lock);
++	conf = mddev->private;
++	if (conf)
++		ret = sprintf(page, "%llu\n",
++			      (unsigned long long)conf->seq_read_sectors << 9);
++	spin_unlock(&mddev->lock);
++	return ret;
++}
++
++static ssize_t
++raid1_store_seq_read_size(struct mddev *mddev, const char *page, size_t len)
++{
++	struct r1conf *conf;
++	unsigned int new;
++	int err;
++
++	if (len >= PAGE_SIZE)
++		return -EINVAL;
++	if (kstrtouint(page, 10, &new))
++		return -EINVAL;
++	if (new & (SECTOR_SIZE - 1))
++		return -EINVAL;
++
++	err = mddev_lock(mddev);
++	if (err)
++		return err;
++	conf = mddev->private;
++	if (!conf)
++		err = -ENODEV;
++	else
++		WRITE_ONCE(conf->seq_read_sectors, new >> SECTOR_SHIFT);
++	mddev_unlock(mddev);
++
++	return err ?: len;
++}
++
++static struct md_sysfs_entry
++raid1_seq_read_size = __ATTR(seq_read_size, 0644,
++			     raid1_show_seq_read_size,
++			     raid1_store_seq_read_size);
++
++static struct attribute *raid1_attrs[] = {
++	&raid1_seq_read_size.attr,
++	NULL,
++};
++
++static const struct attribute_group raid1_attrs_group = {
++	.name = NULL,
++	.attrs = raid1_attrs,
++};
++
+ static int raid1_run(struct mddev *mddev)
+ {
+ 	struct r1conf *conf;
+@@ -3344,6 +3404,13 @@ static int raid1_run(struct mddev *mddev)
+ 	mddev->private = conf;
+ 	set_bit(MD_FAILFAST_SUPPORTED, &mddev->flags);
+ 
++	if (mddev->to_remove == &raid1_attrs_group)
++		mddev->to_remove = NULL;
++	else if (mddev->kobj.sd &&
++		 sysfs_create_group(&mddev->kobj, &raid1_attrs_group))
++		pr_warn("md/raid1:%s: failed to create sysfs attributes\n",
++			mdname(mddev));
++
+ 	md_set_array_sectors(mddev, raid1_size(mddev, 0, 0));
+ 
+ 	ret = md_integrity_register(mddev);
+@@ -3365,6 +3432,7 @@ static void raid1_free(struct mddev *mddev, void *priv)
+ 	kfree(conf->barrier);
+ 	bioset_exit(&conf->bio_split);
+ 	kfree(conf);
++	mddev->to_remove = &raid1_attrs_group;
+ }
+ 
+ static int raid1_resize(struct mddev *mddev, sector_t sectors)
+diff --git a/drivers/md/raid1.h b/drivers/md/raid1.h
+index c98d43a7ae99..cb5afe736e14 100644
+--- a/drivers/md/raid1.h
++++ b/drivers/md/raid1.h
+@@ -56,6 +56,11 @@ struct r1conf {
+ 						 */
+ 	int			raid_disks;
+ 	int			nonrot_disks;
++	/*
++	 * Sectors read sequentially from one mirror before an idle one is
++	 * preferred.  0 means the member's io_opt.
++	 */
++	unsigned int		seq_read_sectors;
+ 
+ 	spinlock_t		device_lock;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

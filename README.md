@@ -26,3 +26,7 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+- two-way mirror, sequential read: with `seq_read_size` at 0 the whole read
+  stays on one member (the disks report no optimal I/O size); set to 4 MiB
+  and 1 MiB, a 6 MiB read splits 4:2 and 3:3 between the members, counted
+  from each disk's `stat`.

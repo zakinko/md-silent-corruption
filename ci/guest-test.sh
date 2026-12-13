@@ -154,12 +154,55 @@ run_case() {	# name ndisks corrupt(yes|no)
 	dmesg -c >/dev/null
 }
 
+rd_sectors() {	# disk: sectors read so far (third field of stat)
+	set -- $(cat /sys/block/$1/stat)
+	echo $3
+}
+
+seq_case() {	# seq_read_size(bytes) offset(MiB) expect-vda(MiB) expect-vdb(MiB)
+	size=$1 off=$2 wa=$3 wb=$4
+	echo $size > /sys/block/md0/md/seq_read_size ||
+		{ expect "seq-read $size: set seq_read_size" 1; return; }
+	a0=$(rd_sectors vda) b0=$(rd_sectors vdb)
+	# 6 MiB in 64 KiB direct reads, one at a time, starting away from
+	# where the previous case left either mirror
+	dd if=/dev/md0 of=/dev/null bs=64k skip=$((off * 16)) count=96 \
+		iflag=direct 2>/dev/null
+	da=$(( ($(rd_sectors vda) - a0) / 2048 ))
+	db=$(( ($(rd_sectors vdb) - b0) / 2048 ))
+	echo "seq_read_size=$size: vda read ${da} MiB, vdb read ${db} MiB"
+	expect "seq-read $size: split is $wa:$wb MiB" \
+		$([ "$da" = "$wa" ] && [ "$db" = "$wb" ]; echo $?)
+}
+
+run_seq_read() {
+	echo "=== two-way-seq-read"
+	echo "rotational: vda=$(cat /sys/block/vda/queue/rotational)" \
+		"vdb=$(cat /sys/block/vdb/queue/rotational)" \
+		"io_opt: vda=$(cat /sys/block/vda/queue/optimal_io_size)"
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
+		expect "two-way-seq-read: create array" 1; return; }
+	expect "seq-read: default is 0" \
+		$([ "$(cat /sys/block/md0/md/seq_read_size)" = 0 ]; echo $?)
+	expect "seq-read: a size that is not a multiple of 512 is refused" \
+		$(! echo 1000 > /sys/block/md0/md/seq_read_size 2>/dev/null; echo $?)
+	# negative control: io_opt is 0 on these disks, so the whole read
+	# stays on the first mirror
+	seq_case 0 1 6 0
+	seq_case 4194304 16 4 2
+	seq_case 1048576 32 3 3
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb
+}
+
 dmesg -c >/dev/null
 # negative control first: a clean array must report nothing
 run_case four-way-clean 4 no
 run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
+run_seq_read
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"

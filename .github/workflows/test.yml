@@ -32,7 +32,7 @@ jobs:
           # without the repair patch, repair copies from the bad first
           # member; the test has to catch that
           - name: without-repair-fix
-            patches: '0001-*'
+            patches: '000[13]-*'
             expect_fail: four-way-first-bad-repair
     name: ${{ matrix.name }}
     steps:
