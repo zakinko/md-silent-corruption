@@ -1,6 +1,14 @@
 name: v5.10
 
+# workflow_dispatch only works once the file is on the default branch;
+# until then a push to this branch touching these paths starts it.
 on:
+  push:
+    branches: [qnap-5.10]
+    paths:
+      - 'qnap/patches-5.10/**'
+      - 'ci/**'
+      - '.github/workflows/v5.10.yml'
   workflow_dispatch:
 
 concurrency:
