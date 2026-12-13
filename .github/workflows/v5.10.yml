@@ -143,16 +143,17 @@ jobs:
         run: |
           base='https://downloads.sourceforge.net/project/qosgpl/QNAP%20NAS%20GPL%20Source/QTS%205.2.3'
           for p in 0 1; do
-            curl -fsSL --retry 3 -o part$p "$base/QTS_Kernel_5.2.3.20250218.tar.gz.$p"
+            curl -fsSL --retry 3 -o part$p "$base/QTS_Kernel_5.2.3.20250218.$p.tar.gz"
           done
           ls -l part0 part1
           mkdir qts
-          cat part0 part1 | tar -xz -C qts --wildcards '*/linux-5.10/*' '*kernel_cfg*' '*config*' 2>&1 | tail -3 || true
+          cat part0 part1 | tar -xz -C qts --wildcards '*/linux-5.10/*' '*cfg*' '*config*' 2>&1 | tail -3 || true
           rm -f part0 part1
           k=$(find qts -type d -name linux-5.10 | head -1)
           echo "tree: $k"
           echo "KSRC=$PWD/$k" >> "$GITHUB_ENV"
-          find qts -iname '*config*' -path '*x86_64*' | head -20
+          find qts -maxdepth 3 | head -40
+          find qts -path '*cfg*' -type f | grep -v linux-5.10/ | head -40
 
       - name: Apply patches
         run: |
