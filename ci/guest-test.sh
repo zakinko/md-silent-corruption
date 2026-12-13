@@ -257,10 +257,21 @@ raid5_recovery() {	# name knob
 	fill_array
 	expect "$name: first member has bad blocks" $(has_bb md0 $a; echo $?)
 	echo $knob > /sys/block/md0/md/lost_stripe_readonly
-	mdadm /dev/md0 --fail /dev/vdc >/dev/null 2>&1
-	mdadm /dev/md0 --remove /dev/vdc >/dev/null 2>&1
-	mdadm /dev/md0 --add /dev/vdd >/dev/null 2>&1
-	sleep 1
+	mdadm /dev/md0 --fail /dev/vdc
+	n=0
+	until mdadm /dev/md0 --remove /dev/vdc 2>/dev/null; do
+		n=$((n + 1))
+		[ $n -gt 10 ] && { echo "could not remove vdc"; break; }
+		sleep 1
+	done
+	mdadm /dev/md0 --add /dev/vdd ||
+		echo "dev-*: $(ls -d /sys/block/md0/md/dev-*)"
+	n=0
+	while [ "$(cat /sys/block/md0/md/sync_action)" = idle ]; do
+		n=$((n + 1))
+		[ $n -gt 10 ] && { echo "recovery did not start"; break; }
+		sleep 1
+	done
 	n=0
 	while :; do
 		act=$(cat /sys/block/md0/md/sync_action)
