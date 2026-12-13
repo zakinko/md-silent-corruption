@@ -44,8 +44,9 @@ with both patches and with patch 1 alone (where the repair case must
 fail), and compiles `drivers/md/md.o` and `raid1.o` in QNAP's tree with
 QNAP's kernel configuration.
 
-The workflow also runs on pushes to the `qnap-5.10` branch, because
-`workflow_dispatch` only works once the file is on the default branch.
+It also runs when the 5.10 patches or the workflow change on `main`.
+Changes under `ci/` do not start it; dispatch it by hand after changing
+the guest test.
 
 dm-flakey before Linux 6.5 corrupts write data in the caller's pages,
 which raid1 shares between mirrors, so every copy gets the same wrong

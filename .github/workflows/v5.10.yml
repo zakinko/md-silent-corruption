@@ -1,13 +1,13 @@
 name: v5.10
 
-# workflow_dispatch only works once the file is on the default branch;
-# until then a push to this branch touching these paths starts it.
+# A 5.10 build is slow and the backport changes rarely: run it by hand,
+# or when the backported patches or this file change on main.  Changes
+# under ci/ do not start it; dispatch it after touching the guest test.
 on:
   push:
-    branches: [qnap-5.10]
+    branches: [main]
     paths:
       - 'qnap/patches-5.10/**'
-      - 'ci/**'
       - '.github/workflows/v5.10.yml'
   workflow_dispatch:
 
