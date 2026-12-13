@@ -1,0 +1,172 @@
+From 6611cf0c37ee8697da63810cc253dd21966cc277 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 16:06:03 +0900
+Subject: [PATCH 3/4] md/raid10: report which device disagrees during check
+
+A check of a RAID10 array compares every readable copy of a block with
+the first one and adds to the array-wide mismatch_cnt when they
+differ, without recording which device differed.  The near, far and
+offset layouts can keep three or more copies, and then the data needed
+to point at the bad member is already in memory.
+
+Do as raid1 does: when a copy differs from the first during a
+requested check or repair, compare the readable copies with each
+other, charge the devices outside a strict majority group to
+dev-*/mismatch_cnt, or every readable device when there is no majority,
+and log each charge, rate limited, with the device and its sector.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst |   4 +-
+ drivers/md/raid10.c              | 109 ++++++++++++++++++++++++++++++-
+ 2 files changed, 109 insertions(+), 4 deletions(-)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 5387433ec729..af31308de388 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -587,8 +587,8 @@ Each directory contains:
+ 
+       mismatch_cnt
+ 	The number of sectors, during the last ``check`` or ``repair``
+-	of a RAID1 array, in which this device disagreed with the other
+-	copies.  When one set of identical copies outnumbers every other,
++	of a RAID1 or RAID10 array, in which this device disagreed with
++	the other copies.  When one set of identical copies outnumbers every other,
+ 	only the devices outside it are counted; with two copies, or a
+ 	tie, every device that took part is counted, as there is no way
+ 	to tell which copy is correct.  A device which keeps returning
+diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
+index 066c43154497..005e9ece3e20 100644
+--- a/drivers/md/raid10.c
++++ b/drivers/md/raid10.c
+@@ -2292,6 +2292,98 @@ static void end_sync_write(struct bio *bio)
+ 	end_sync_request(r10_bio);
+ }
+ 
++static bool r10_sync_bios_equal(struct bio *a, struct bio *b, int vcnt,
++				int sectors)
++{
++	struct page **apages = get_resync_pages(a)->pages;
++	struct page **bpages = get_resync_pages(b)->pages;
++	int j;
++
++	/* All vec entries are PAGE_SIZE */
++	for (j = 0; j < vcnt; j++) {
++		int len = PAGE_SIZE;
++
++		if (sectors < (len / 512))
++			len = sectors * 512;
++		if (memcmp(page_address(apages[j]), page_address(bpages[j]),
++			   len))
++			return false;
++		sectors -= len / 512;
++	}
++	return true;
++}
++
++static bool r10_sync_bio_readable(struct r10bio *r10_bio, int i)
++{
++	struct bio *b = r10_bio->devs[i].bio;
++
++	return b->bi_end_io == end_sync_read && !b->bi_status;
++}
++
++/* Number of readable copies, @i included, identical to copy @i. */
++static int r10_sync_agree(struct r10bio *r10_bio, int i, int vcnt)
++{
++	struct r10conf *conf = r10_bio->mddev->private;
++	int k, agree = 0;
++
++	for (k = 0; k < conf->copies; k++)
++		if (r10_sync_bio_readable(r10_bio, k) &&
++		    (k == i || r10_sync_bios_equal(r10_bio->devs[i].bio,
++						   r10_bio->devs[k].bio, vcnt,
++						   r10_bio->sectors)))
++			agree++;
++	return agree;
++}
++
++/*
++ * The readable copies do not all match.  The array-wide mismatch_cnt says
++ * only that; charge the disagreement to the devices responsible so that
++ * a member which returns wrong data without an I/O error can be found.
++ *
++ * When one group of identical copies is strictly larger than any other,
++ * only the devices outside it are charged.  With two copies, or a tie,
++ * there is no way to tell which is right, so every readable device is
++ * charged.  Copies that failed to read are left to the read error
++ * accounting.
++ */
++static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
++{
++	struct mddev *mddev = r10_bio->mddev;
++	struct r10conf *conf = mddev->private;
++	int i, agree, best = 0, nbest = 0;
++	bool majority;
++
++	for (i = 0; i < conf->copies; i++) {
++		if (!r10_sync_bio_readable(r10_bio, i))
++			continue;
++		agree = r10_sync_agree(r10_bio, i, vcnt);
++		if (agree > best) {
++			best = agree;
++			nbest = 1;
++		} else if (agree == best) {
++			nbest++;
++		}
++	}
++	/* the copies agreeing with the most others form a single group */
++	majority = nbest == best;
++
++	for (i = 0; i < conf->copies; i++) {
++		struct md_rdev *rdev;
++
++		if (!r10_sync_bio_readable(r10_bio, i))
++			continue;
++		if (majority && r10_sync_agree(r10_bio, i, vcnt) == best)
++			continue;
++		rdev = conf->mirrors[r10_bio->devs[i].devnum].rdev;
++		atomic64_add(r10_bio->sectors, &rdev->mismatches);
++		pr_warn_ratelimited("md/raid10:%s: %pg: mismatch at sector %llu (%d sectors)%s\n",
++				    mdname(mddev), rdev->bdev,
++				    (unsigned long long)r10_bio->devs[i].addr,
++				    r10_bio->sectors,
++				    majority ? "" : ", cannot tell which copy is correct");
++	}
++}
++
+ /*
+  * Note: sync and recover and handled very differently for raid10
+  * This code is for resync.
+@@ -2327,12 +2419,25 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
+ 		goto done;
+ 
+ 	first = i;
+-	fbio = r10_bio->devs[i].bio;
++	vcnt = (r10_bio->sectors + (PAGE_SIZE >> 9) - 1) >> (PAGE_SHIFT - 9);
++	if (test_bit(MD_RECOVERY_REQUESTED, &mddev->recovery)) {
++		for (i = first + 1; i < conf->copies; i++) {
++			if (!r10_sync_bio_readable(r10_bio, i))
++				continue;
++			if (!r10_sync_bios_equal(r10_bio->devs[first].bio,
++						 r10_bio->devs[i].bio, vcnt,
++						 r10_bio->sectors)) {
++				account_check_mismatches(r10_bio, vcnt);
++				break;
++			}
++		}
++	}
++
++	fbio = r10_bio->devs[first].bio;
+ 	fbio->bi_iter.bi_size = r10_bio->sectors << 9;
+ 	fbio->bi_iter.bi_idx = 0;
+ 	fpages = get_resync_pages(fbio)->pages;
+ 
+-	vcnt = (r10_bio->sectors + (PAGE_SIZE >> 9) - 1) >> (PAGE_SHIFT - 9);
+ 	/* now find blocks with errors */
+ 	for (i=0 ; i < conf->copies ; i++) {
+ 		int  j, d;
+-- 
+2.54.0 (Apple Git-157)
+

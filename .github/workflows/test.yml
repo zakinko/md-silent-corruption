@@ -29,11 +29,14 @@ jobs:
           - name: all-patches
             patches: '*'
             expect_fail: ''
-          # without the repair patch, repair copies from the bad first
+          # without a repair patch, repair copies from the bad first
           # member; the test has to catch that
-          - name: without-repair-fix
-            patches: '0001-*'
+          - name: without-raid1-repair-fix
+            patches: '000[134]-*'
             expect_fail: four-way-first-bad-repair
+          - name: without-raid10-repair-fix
+            patches: '000[123]-*'
+            expect_fail: r10-n3-first-bad-repair
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

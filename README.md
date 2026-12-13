@@ -26,3 +26,12 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+- four-way mirror, the corrupting member read first, then `repair`: every
+  member ends up with the correct data.
+- RAID10 with `--layout=n3` on three devices: no corruption, one member
+  corrupting writes, and `repair` with that member read first, as above.
+- RAID10 with `--layout=n2` on two devices, one member corrupting writes:
+  both members are charged.
+
+A second and third matrix leg each leave out one of the repair patches
+and require the matching repair case, and only it, to fail.

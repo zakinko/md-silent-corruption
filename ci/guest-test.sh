@@ -73,17 +73,21 @@ wipe() {
 	done
 }
 
-run_case() {	# name ndisks corrupt(yes|no)
-	name=$1 ndisks=$2 corrupt=$3
+run_case() {	# name ndisks corrupt(yes|no) [level layout]
+	name=$1 ndisks=$2 corrupt=$3 level=${4:-1} layout=${5:+--layout=$5}
 	echo "=== $name"
 	dmsetup create --noudevsync bad --table "$(dm_table bad /dev/vdd good)"
 	bad=$(dm_node bad)
 	case $ndisks in
 	4f) members="/dev/$bad /dev/vda /dev/vdb /dev/vdc"; ndisks=4 ;;
 	4) members="/dev/vda /dev/vdb /dev/vdc /dev/$bad" ;;
+	3f) members="/dev/$bad /dev/vda /dev/vdb"; ndisks=3 ;;
+	3) members="/dev/vda /dev/vdb /dev/$bad" ;;
 	2) members="/dev/vda /dev/$bad" ;;
 	esac
-	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=$ndisks \
+	# shellcheck disable=SC2086
+	mdadm --create /dev/md0 --run --quiet --level=$level $layout \
+		--raid-devices=$ndisks \
 		--metadata=1.2 --bitmap=none --assume-clean $members || {
 		expect "$name: create array" 1; dmsetup remove --noudevsync bad; return; }
 
@@ -95,7 +99,8 @@ run_case() {	# name ndisks corrupt(yes|no)
 	# per call site); let the previous case's burst run out first
 	sleep 6
 
-	if [ "$name" = four-way-first-bad-repair ]; then
+	case $name in *first-bad-repair) repair=yes ;; *) repair=no ;; esac
+	if [ $repair = yes ]; then
 		zero=$(dd if=/dev/zero bs=512 count=32768 2>/dev/null | md5sum | cut -d" " -f1)
 		if check_array md0 repair && check_array md0 check; then
 			after=$(cat /sys/block/md0/md/mismatch_cnt)
@@ -125,20 +130,20 @@ run_case() {	# name ndisks corrupt(yes|no)
 			others=$((others + $(cat $m/mismatch_cnt)))
 		done
 		case "$name" in
-		four-way-one-bad)
+		four-way-one-bad|r10-n3-one-bad)
 			expect "$name: array count is non-zero" $([ "$total" -gt 0 ]; echo $?)
 			expect "$name: bad member is charged" $([ "$badcnt" -gt 0 ]; echo $?)
 			expect "$name: good members are not charged" $([ "$others" -eq 0 ]; echo $?)
 			expect "$name: log names the bad member" \
-				$(dmesg | grep -q "md/raid1:md0: $bad: mismatch at sector"; echo $?)
+				$(dmesg | grep -q "md/raid$level:md0: $bad: mismatch at sector"; echo $?)
 			;;
-		two-way-one-bad)
+		two-way-one-bad|r10-n2-one-bad)
 			expect "$name: bad member is charged" $([ "$badcnt" -gt 0 ]; echo $?)
 			expect "$name: the other member is charged too" $([ "$others" -gt 0 ]; echo $?)
 			expect "$name: log says it cannot tell" \
 				$(dmesg | grep -q "cannot tell which copy is correct"; echo $?)
 			;;
-		four-way-clean)
+		four-way-clean|r10-n3-clean)
 			expect "$name: array count is zero" $([ "$total" -eq 0 ]; echo $?)
 			expect "$name: no member is charged" $([ "$((badcnt + others))" -eq 0 ]; echo $?)
 			;;
@@ -146,8 +151,8 @@ run_case() {	# name ndisks corrupt(yes|no)
 	else
 		expect "$name: check completes" 1
 	fi
-	echo "--- md/raid1 log (last 3, and suppression notes)"
-	dmesg | grep -E "md/raid1:md0|callbacks suppressed" | tail -3
+	echo "--- md/raid$level log (last 3, and suppression notes)"
+	dmesg | grep -E "md/raid$level:md0|callbacks suppressed" | tail -3
 	mdadm --stop /dev/md0 >/dev/null 2>&1
 	dmsetup remove --noudevsync bad
 	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
@@ -160,6 +165,11 @@ run_case four-way-clean 4 no
 run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
+# raid10 near layouts: three copies on three devices, and two on two
+run_case r10-n3-clean 3 no 10 n3
+run_case r10-n3-one-bad 3 yes 10 n3
+run_case r10-n2-one-bad 2 yes 10 n2
+run_case r10-n3-first-bad-repair 3f yes 10 n3
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
