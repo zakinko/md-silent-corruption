@@ -19,4 +19,16 @@ timeout 900 qemu-system-x86_64 -machine q35,accel=$accel -cpu max -smp 2 -m 1024
 	-append "console=ttyS0 panic=-1 quiet loglevel=4" \
 	$drives | tee "$log"
 grep -q '^GUEST-DONE' "$log" || { echo "guest did not finish"; exit 1; }
-grep -q '^RESULT: ALL PASS' "$log"
+
+# EXPECT_FAIL names a case that must fail: a run with a patch left out
+# shows that the test can tell the old behaviour from the new.
+if [ -z "${EXPECT_FAIL:-}" ]; then
+	grep -q '^RESULT: ALL PASS' "$log"
+else
+	grep -q "^FAIL: $EXPECT_FAIL:" "$log" ||
+		{ echo "expected $EXPECT_FAIL to fail, it did not"; exit 1; }
+	if grep '^FAIL: ' "$log" | grep -v "^FAIL: $EXPECT_FAIL:"; then
+		echo "unexpected failures above"; exit 1
+	fi
+	echo "$EXPECT_FAIL failed as expected"
+fi

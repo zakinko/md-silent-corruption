@@ -91,6 +91,9 @@ run_case() {	# name ndisks corrupt(yes|no)
 	dd if=/dev/zero of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
 	sync
 	[ "$corrupt" = yes ] && dm_set bad /dev/vdd good
+	# the per-device warning is rate limited (printk's default, 10 per 5 s
+	# per call site); let the previous case's burst run out first
+	sleep 6
 
 	if [ "$name" = four-way-first-bad-repair ]; then
 		zero=$(dd if=/dev/zero bs=512 count=32768 2>/dev/null | md5sum | cut -d" " -f1)
@@ -143,6 +146,8 @@ run_case() {	# name ndisks corrupt(yes|no)
 	else
 		expect "$name: check completes" 1
 	fi
+	echo "--- md/raid1 log (last 3, and suppression notes)"
+	dmesg | grep -E "md/raid1:md0|callbacks suppressed" | tail -3
 	mdadm --stop /dev/md0 >/dev/null 2>&1
 	dmsetup remove --noudevsync bad
 	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd

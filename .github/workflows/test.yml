@@ -21,7 +21,20 @@ concurrency:
 jobs:
   qemu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: all-patches
+            patches: '*'
+            expect_fail: ''
+          # without the repair patch, repair copies from the bad first
+          # member; the test has to catch that
+          - name: without-repair-fix
+            patches: '0001-*'
+            expect_fail: four-way-first-bad-repair
+    name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -45,14 +58,15 @@ jobs:
       - name: Apply patches
         run: |
           cd linux
-          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
-          git log --oneline -n "$(ls ../patches/*.patch | wc -l)"
+          set -- ../patches/${{ matrix.patches }}.patch
+          git -c user.name=ci -c user.email=ci@localhost am -q "$@"
+          git log --oneline -n $#
 
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ hashFiles('ci/BASE', 'ci/kernel.config') }}-${{ github.sha }}
-          restore-keys: ccache-${{ hashFiles('ci/BASE', 'ci/kernel.config') }}-
+          key: ccache-${{ matrix.name }}-${{ hashFiles('ci/BASE', 'ci/kernel.config') }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.name }}-${{ hashFiles('ci/BASE', 'ci/kernel.config') }}-
 
       - name: Build kernel
         run: |
@@ -68,10 +82,12 @@ jobs:
         run: sh ci/build-initramfs.sh initramfs.cpio.gz
 
       - name: Run tests in QEMU
+        env:
+          EXPECT_FAIL: ${{ matrix.expect_fail }}
         run: sh ci/run-guest.sh linux/arch/x86/boot/bzImage initramfs.cpio.gz guest.log
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: guest-log
+          name: guest-log-${{ matrix.name }}
           path: guest.log
