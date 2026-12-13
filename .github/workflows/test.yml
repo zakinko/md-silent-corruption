@@ -49,11 +49,16 @@ jobs:
       - name: Fetch upstream at the pinned base
         run: |
           base=$(cat ci/BASE)
+          # ci/BASE_REPO, if present, names another tree and the branch
+          # that holds the base, for trees that do not serve a bare commit
+          repo=https://github.com/torvalds/linux.git ref=$base
+          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
           git init -q linux
           cd linux
-          git remote add origin https://github.com/torvalds/linux.git
-          git fetch -q --depth 1 origin "$base"
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$ref"
           git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$base"
 
       - name: Apply patches
         run: |

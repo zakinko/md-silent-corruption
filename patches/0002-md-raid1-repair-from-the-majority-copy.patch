@@ -1,4 +1,4 @@
-From dbef5b8ae2f77f46dbec91763f08758a8a619323 Mon Sep 17 00:00:00 2001
+From 1899e763d67411e29126ef2dec2fd8d4e4a92e80 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:06:16 +0900
 Subject: [PATCH 2/2] md/raid1: repair from the majority copy
@@ -18,7 +18,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 25 insertions(+), 11 deletions(-)
 
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index c3066d57bf37..7b8b58f6b0c5 100644
+index a01642675b23..9543784856d8 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -2250,13 +2250,15 @@ static int r1_sync_agree(struct r1bio *r1_bio, int i, int vcnt)
