@@ -26,3 +26,7 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+- four-way mirror, one member corrupting writes, reads pinned with
+  `readfrom` in the member's `state`: through the bad member the array
+  returns the corrupted data, through a good member the correct data;
+  `-readfrom` unpins, and a pinned member that fails is skipped.

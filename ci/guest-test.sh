@@ -73,6 +73,59 @@ wipe() {
 	done
 }
 
+array_sum() {	# md5 of the 16 MiB written, read through the array, uncached
+	dd if=/dev/md0 bs=64k count=256 iflag=direct 2>/dev/null | md5sum | cut -d" " -f1
+}
+
+pin() {	# member-name|-member-name: write readfrom / -readfrom to its state
+	case $1 in
+	-*) echo -readfrom > /sys/block/md0/md/dev-${1#-}/state ;;
+	*) echo readfrom > /sys/block/md0/md/dev-$1/state ;;
+	esac
+}
+
+# Reads pinned to one member return what that member holds: the corrupted
+# copy through the bad member, the correct one through a good member.
+read_from_case() {
+	zero=$(dd if=/dev/zero bs=64k count=256 2>/dev/null | md5sum | cut -d" " -f1)
+	sum=$(member_sum md0 $bad)
+	echo "  $bad holds md5=$sum"
+	expect "$name: the bad member holds corrupted data" \
+		$([ "$sum" != "$zero" ]; echo $?)
+
+	pin $bad; rc=$?
+	sum=$(array_sum)
+	echo "  pinned to $bad: rc=$rc md5=$sum state=$(cat /sys/block/md0/md/dev-$bad/state)"
+	expect "$name: pinned to the bad member, the array returns its data" \
+		$([ $rc -eq 0 ] && [ "$sum" = "$(member_sum md0 $bad)" ] && [ "$sum" != "$zero" ]; echo $?)
+
+	pin vdb; rc=$?
+	sum=$(array_sum)
+	echo "  pinned to vdb: rc=$rc md5=$sum"
+	expect "$name: pinned to a good member, the array returns correct data" \
+		$([ $rc -eq 0 ] && [ "$sum" = "$zero" ]; echo $?)
+	expect "$name: pinning one member unpins the other" \
+		$(grep -q readfrom /sys/block/md0/md/dev-$bad/state; [ $? -ne 0 ]; echo $?)
+
+	pin -vdb; rc=$?
+	n=$(cat /sys/block/md0/md/dev-*/state | grep -c readfrom)
+	sum=$(array_sum)
+	echo "  unpinned: rc=$rc pinned=$n md5=$sum"
+	expect "$name: unpinning leaves no member pinned and reads work" \
+		$([ $rc -eq 0 ] && [ "$n" -eq 0 ] && [ -n "$sum" ]; echo $?)
+
+	# a pinned member that fails is not read; the others serve the read
+	pin vdc; rc=$?
+	mdadm /dev/md0 --fail /dev/vdc >/dev/null 2>&1
+	sum=$(array_sum)
+	echo "  pinned to failed vdc: rc=$rc md5=$sum"
+	# md may already have removed vdc from the array, and then there is
+	# nothing to note; show the note if there was one
+	dmesg | grep "cannot serve read" | tail -1
+	expect "$name: pinned member failed, reads fall back" \
+		$([ $rc -eq 0 ] && [ -n "$sum" ]; echo $?)
+}
+
 run_case() {	# name ndisks corrupt(yes|no)
 	name=$1 ndisks=$2 corrupt=$3
 	echo "=== $name"
@@ -95,7 +148,9 @@ run_case() {	# name ndisks corrupt(yes|no)
 	# per call site); let the previous case's burst run out first
 	sleep 6
 
-	if [ "$name" = four-way-first-bad-repair ]; then
+	if [ "$name" = four-way-read-from ]; then
+		read_from_case
+	elif [ "$name" = four-way-first-bad-repair ]; then
 		zero=$(dd if=/dev/zero bs=512 count=32768 2>/dev/null | md5sum | cut -d" " -f1)
 		if check_array md0 repair && check_array md0 check; then
 			after=$(cat /sys/block/md0/md/mismatch_cnt)
@@ -160,6 +215,7 @@ run_case four-way-clean 4 no
 run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
+run_case four-way-read-from 4 yes
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"

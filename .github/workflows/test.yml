@@ -34,6 +34,10 @@ jobs:
           - name: without-repair-fix
             patches: '0001-*'
             expect_fail: four-way-first-bad-repair
+          # without the read pinning patch, readfrom is refused
+          - name: without-read-from
+            patches: '000[12]-*'
+            expect_fail: four-way-read-from
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

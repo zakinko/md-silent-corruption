@@ -1,0 +1,194 @@
+From 21af91a914d4c8bd68c8ee3f363cbd3fb820c05a Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 15:45:45 +0900
+Subject: [PATCH] md/raid1: allow reads to be pinned to one member
+
+When check reports that one member of a mirror disagrees with the
+others, the next question is what that member actually returns, for
+example by reading the files on the array through it and comparing
+checksums with a read through another member.  read_balance() picks
+the device for every read, and writemostly can steer reads away from a
+device but not towards one, so today this needs the array stopped and
+the member read on its own, or assembled degraded.
+
+Add a "readfrom" token to the per-device state file.  Writing it to a
+raid1 member sets ReadFrom on that device and clears it on every other
+member; writing "-readfrom" clears it.  While it is set, read_balance()
+sends normal reads to that device as long as it is In_sync, not Faulty
+and has no bad block in the range.  Otherwise the read is balanced as
+before and a rate-limited message says so.  Reads in a resync window
+keep going to the first device, and resync, recovery, check and repair
+do not use read_balance(), so they are unchanged.
+
+This is a property of a device, set and read next to its mismatch_cnt,
+in the same place and the same way as writemostly and failfast, which
+are also raid1-only.  An array-level attribute naming a device would
+need raid1 to grow its own attribute group and to drop the name again
+when that device is removed or the array is reshaped; a device flag
+goes away with the device.  It is not stored in the superblock: it is
+a diagnostic setting and should not survive a restart.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst | 17 +++++++++++++
+ drivers/md/md.c                  | 18 ++++++++++++++
+ drivers/md/md.h                  |  4 +++
+ drivers/md/raid1.c               | 42 ++++++++++++++++++++++++++++++++
+ 4 files changed, 81 insertions(+)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 5387433ec729..dff36e9181b8 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -537,6 +537,11 @@ Each directory contains:
+ 			device is a replacement for another active
+ 			device with same raid_disk.
+ 
++	      readfrom
++			normal reads of the array are sent to this
++			device while it is in_sync and not faulty.
++
++			This applies only to raid1 arrays.
+ 
+ 	This list may grow in future.
+ 
+@@ -570,6 +575,18 @@ Each directory contains:
+ 	Writing ``replacement`` or ``-replacement`` is only allowed before
+ 	starting the array.  It sets or clears the flag.
+ 
++	Writing ``readfrom`` to a member of a raid1 array sets the flag on
++	that device and clears it on every other member.  Reads of the
++	array are then served from that device, so what one member holds
++	can be read through the filesystem without stopping the array.  A
++	read falls back to the usual choice of device, with a rate-limited
++	message in the kernel log, when the device is not in_sync, is
++	faulty, has a bad block in the range or failed the read.  Resync,
++	recovery, check and repair are not affected.  The flag is not
++	recorded in the metadata.
++
++	Writing ``-readfrom`` clears the flag.
++
+ 
+ 	This file responds to select/poll. Any change to ``faulty``
+ 	or ``blocked`` causes an event.
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index a6b5c32c4554..358693c97965 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -3088,6 +3088,8 @@ state_show(struct md_rdev *rdev, char *page)
+ 		len += sprintf(page+len, "external_bbl%s", sep);
+ 	if (test_bit(FailFast, &flags))
+ 		len += sprintf(page+len, "failfast%s", sep);
++	if (test_bit(ReadFrom, &flags))
++		len += sprintf(page+len, "readfrom%s", sep);
+ 
+ 	if (len)
+ 		len -= strlen(sep);
+@@ -3111,6 +3113,8 @@ state_store(struct md_rdev *rdev, const char *buf, size_t len)
+ 	 *  write_error - sets WriteErrorSeen
+ 	 *  -write_error - clears WriteErrorSeen
+ 	 *  {,-}failfast - set/clear FailFast
++	 *  readfrom - raid1: send reads to this device, and to no other
++	 *  -readfrom - clears ReadFrom
+ 	 */
+ 
+ 	struct mddev *mddev = rdev->mddev;
+@@ -3182,6 +3186,20 @@ state_store(struct md_rdev *rdev, const char *buf, size_t len)
+ 		clear_bit(FailFast, &rdev->flags);
+ 		need_update_sb = true;
+ 		err = 0;
++	} else if (cmd_match(buf, "readfrom")) {
++		struct md_rdev *rdev2;
++
++		if (mddev->level == 1) {
++			/* at most one device per array */
++			rdev_for_each(rdev2, mddev)
++				if (rdev2 != rdev)
++					clear_bit(ReadFrom, &rdev2->flags);
++			set_bit(ReadFrom, &rdev->flags);
++			err = 0;
++		}
++	} else if (cmd_match(buf, "-readfrom")) {
++		clear_bit(ReadFrom, &rdev->flags);
++		err = 0;
+ 	} else if (cmd_match(buf, "-insync") && rdev->raid_disk >= 0 &&
+ 		   !test_bit(Journal, &rdev->flags)) {
+ 		if (rdev->mddev->pers == NULL) {
+diff --git a/drivers/md/md.h b/drivers/md/md.h
+index 324ed441d856..5b6ee60b33f9 100644
+--- a/drivers/md/md.h
++++ b/drivers/md/md.h
+@@ -298,6 +298,10 @@ enum flag_bits {
+ 				 * serial bios.
+ 				 */
+ 	Nonrot,			/* non-rotational device (SSD) */
++	ReadFrom,		/* raid1: serve all normal reads from this
++				 * device while it can.  Set from sysfs only,
++				 * not recorded in the metadata.
++				 */
+ };
+ 
+ static inline int is_badblock(struct md_rdev *rdev, sector_t s, sector_t sectors,
+diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
+index 7b8b58f6b0c5..f4a01d7a6249 100644
+--- a/drivers/md/raid1.c
++++ b/drivers/md/raid1.c
+@@ -636,6 +636,44 @@ static int choose_first_rdev(struct r1conf *conf, struct r1bio *r1_bio,
+ 	return -1;
+ }
+ 
++/*
++ * The administrator asked for reads to go to one device (``readfrom`` in
++ * its sysfs state), typically to see what that copy holds.  Honour it while
++ * the device can serve the whole range; otherwise say so and let the normal
++ * balancing pick.
++ */
++static int choose_readfrom_rdev(struct r1conf *conf, struct r1bio *r1_bio,
++				int *max_sectors)
++{
++	int len = r1_bio->sectors;
++	int disk;
++
++	for (disk = 0 ; disk < conf->raid_disks * 2 ; disk++) {
++		struct md_rdev *rdev = conf->mirrors[disk].rdev;
++
++		if (!rdev || !test_bit(ReadFrom, &rdev->flags))
++			continue;
++
++		if (r1_bio->bios[disk] != IO_BLOCKED &&
++		    !test_bit(Faulty, &rdev->flags) &&
++		    test_bit(In_sync, &rdev->flags) &&
++		    raid1_check_read_range(rdev, r1_bio->sector, &len) ==
++		    r1_bio->sectors) {
++			*max_sectors = r1_bio->sectors;
++			update_read_sectors(conf, disk, r1_bio->sector,
++					    r1_bio->sectors);
++			return disk;
++		}
++
++		pr_info_ratelimited("md/raid1:%s: %pg: cannot serve read at sector %llu, reading from another device\n",
++				    mdname(conf->mddev), rdev->bdev,
++				    (unsigned long long)r1_bio->sector);
++		return -1;
++	}
++
++	return -1;
++}
++
+ static bool rdev_in_recovery(struct md_rdev *rdev, struct r1bio *r1_bio)
+ {
+ 	return !test_bit(In_sync, &rdev->flags) &&
+@@ -893,6 +931,10 @@ static int read_balance(struct r1conf *conf, struct r1bio *r1_bio,
+ 				    r1_bio->sectors))
+ 		return choose_first_rdev(conf, r1_bio, max_sectors);
+ 
++	disk = choose_readfrom_rdev(conf, r1_bio, max_sectors);
++	if (disk >= 0)
++		return disk;
++
+ 	disk = choose_best_rdev(conf, r1_bio);
+ 	if (disk >= 0) {
+ 		*max_sectors = r1_bio->sectors;
+-- 
+2.54.0 (Apple Git-157)
+
