@@ -154,12 +154,177 @@ run_case() {	# name ndisks corrupt(yes|no)
 	dmesg -c >/dev/null
 }
 
+# RAID5, four members, one of them a dm device on /dev/vdd.  The array
+# is degraded by failing /dev/vda, and then the dm device returns read
+# errors on 256 KiB of its data area, 1 MiB in.  With 64 KiB chunks
+# that is chunk rows 16-19, array blocks 48-59 of 64 KiB.  Every other
+# block must read back as written.
+R5_BLOCKS=192		# 12 MiB of pattern
+R5_BAD_FIRST=48
+R5_BAD_LAST=59
+W=/run/r5
+wedged=0
+
+r5_table() {	# data-offset errors(yes|no)
+	if [ "$2" = yes ]; then
+		e=$(($1 + 2048)) l=512
+		printf '0 %d linear /dev/vdd 0\n%d %d error\n%d %d linear /dev/vdd %d\n' \
+			$e $e $l $((e + l)) $((SECTORS - e - l)) $((e + l))
+	else
+		echo "0 $SECTORS linear /dev/vdd 0"
+	fi
+}
+
+# read every block in the background, so that a read that never
+# completes is reported instead of hanging the guest
+r5_read_all() {	# result-file
+	i=0
+	while [ $i -lt $R5_BLOCKS ]; do
+		if dd if=/dev/md0 of=$W/blk bs=64k skip=$i count=1 iflag=direct 2>/dev/null; then
+			a=$(md5sum < $W/blk)
+			b=$(dd if=$W/pat bs=64k skip=$i count=1 2>/dev/null | md5sum)
+			[ "$a" = "$b" ] && echo "$i ok" || echo "$i bad"
+		else
+			echo "$i eio"
+		fi
+		i=$((i + 1))
+	done > "$1"
+	echo done >> "$1"
+}
+
+block0_intact() {
+	dd if=/dev/md0 of=$W/blk bs=64k count=1 iflag=direct 2>/dev/null
+	a=$(md5sum < $W/blk)
+	b=$(dd if=$W/pat bs=64k count=1 2>/dev/null | md5sum)
+	[ "$a" = "$b" ]
+}
+
+run_raid5_case() {	# name metadata rescue(yes|no)
+	name=$1 meta=$2 rescue=$3
+	echo "=== $name"
+	if [ $wedged = 1 ]; then
+		expect "$name: skipped, an earlier case left a read hanging" 1
+		return
+	fi
+	dmsetup create --noudevsync r5d --table "$(r5_table 0 no)"
+	d=$(dm_node r5d)
+	members="/dev/vda /dev/vdb /dev/vdc /dev/$d"
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=4 \
+		--chunk=64 --metadata=$meta --bitmap=none --assume-clean $members || {
+		expect "$name: create array" 1; dmsetup remove --noudevsync r5d; return; }
+	dd if=$W/pat of=/dev/md0 bs=64k oflag=direct 2>/dev/null
+	sync
+	# reassemble, so that nothing is left in the stripe cache
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	mdadm --assemble --run --quiet /dev/md0 $members ||
+		{ expect "$name: assemble array" 1; return; }
+	off=$(cat /sys/block/md0/md/dev-$d/offset)
+	if [ $rescue = yes ]; then
+		echo 1 > /sys/block/md0/md/rescue 2>/dev/null
+		expect "$name: rescue can be enabled" \
+			$([ "$(cat /sys/block/md0/md/rescue 2>/dev/null)" = 1 ]; echo $?)
+	fi
+	mdadm /dev/md0 --fail /dev/vda >/dev/null 2>&1
+	r5_table $off yes | dmsetup reload --noudevsync r5d &&
+		dmsetup resume --noudevsync r5d
+
+	r5_read_all $W/res &
+	pid=$!
+	n=0
+	while kill -0 $pid 2>/dev/null && [ $n -lt 120 ]; do
+		sleep 1; n=$((n + 1))
+	done
+	if kill -0 $pid 2>/dev/null; then
+		expect "$name: reads complete ($(grep -c . $W/res) of $R5_BLOCKS blocks in 120 s)" 1
+		wedged=1
+		dmesg | grep -E "md/raid|md0" | tail -5
+		return
+	fi
+	expect "$name: reads complete" 0
+	outside_bad=0 inside_eio=0 wrong=0
+	while read -r i r; do
+		[ "$i" = done ] && continue
+		[ "$r" = bad ] && wrong=$((wrong + 1))
+		if [ $i -ge $R5_BAD_FIRST ] && [ $i -le $R5_BAD_LAST ]; then
+			[ "$r" = eio ] && inside_eio=$((inside_eio + 1))
+		else
+			[ "$r" = ok ] || outside_bad=$((outside_bad + 1))
+		fi
+	done < $W/res
+	state=$(cat /sys/block/md0/md/dev-$d/state)
+	astate=$(cat /sys/block/md0/md/array_state)
+	echo "array_state=$astate member state=$state"
+	echo "blocks lost outside the error range=$outside_bad," \
+		"failed inside=$inside_eio, wrong data=$wrong"
+	expect "$name: no block returns wrong data" $([ $wrong -eq 0 ]; echo $?)
+	case $name in
+	raid5-nobbl)
+		# today's behaviour: the member is failed, and with it
+		# every stripe of the array
+		expect "$name: member is failed" \
+			$(echo "$state" | grep -q faulty; echo $?)
+		expect "$name: blocks outside the error range are lost" \
+			$([ $outside_bad -gt 0 ]; echo $?)
+		;;
+	*)
+		expect "$name: blocks outside the error range read back" \
+			$([ $outside_bad -eq 0 ]; echo $?)
+		expect "$name: the error range fails" \
+			$([ $inside_eio -gt 0 ]; echo $?)
+		expect "$name: member is kept" \
+			$(echo "$state" | grep -q faulty; [ $? = 1 ]; echo $?)
+		;;
+	esac
+	if [ $rescue = yes ]; then
+		expect "$name: array is broken" $([ "$astate" = broken ]; echo $?)
+		dd if=/dev/zero of=/dev/md0 bs=64k count=1 oflag=direct 2>/dev/null
+		expect "$name: writes are refused" $([ $? != 0 ]; echo $?)
+		expect "$name: block 0 still holds the pattern" \
+			$(block0_intact; echo $?)
+		# raid5_sync_request() skips the whole range when the array
+		# is at its limit; a check must not change anything
+		echo check > /sys/block/md0/md/sync_action 2>/dev/null
+		sleep 3
+		expect "$name: a check leaves the member and the array as they were" \
+			$([ "$(cat /sys/block/md0/md/array_state)" = broken ] &&
+			 ! grep -q faulty /sys/block/md0/md/dev-$d/state &&
+			 block0_intact; echo $?)
+		# the member cannot be failed by hand either, as with the
+		# last device of a RAID1
+		mdadm /dev/md0 --fail /dev/$d >/dev/null 2>&1
+		expect "$name: member cannot be failed" \
+			$(grep -q faulty /sys/block/md0/md/dev-$d/state; [ $? = 1 ]; echo $?)
+	elif [ $name = raid5-bbl ]; then
+		# default behaviour otherwise unchanged: still writable
+		dd if=$W/pat of=/dev/md0 bs=64k count=1 oflag=direct 2>/dev/null
+		expect "$name: writes are accepted" $?
+	fi
+	echo "--- md/raid log"
+	dmesg | grep -E "md/raid:md0" | grep -v "read error" | tail -4
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync r5d
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	dmesg -c >/dev/null
+}
+
 dmesg -c >/dev/null
 # negative control first: a clean array must report nothing
 run_case four-way-clean 4 no
 run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
+
+mkdir -p $W
+dd if=/dev/urandom of=$W/pat bs=64k count=$R5_BLOCKS 2>/dev/null
+# with a bad block log, a read error at the limit is recorded and the
+# member stays; the reader must get an error, not hang, and the array
+# stays writable unless rescue is set
+run_raid5_case raid5-bbl 1.2 no
+run_raid5_case raid5-bbl-rescue 1.2 yes
+# negative control: without a bad block log the member is failed, and
+# the array loses what it could still have read
+run_raid5_case raid5-nobbl 0.90 no
+run_raid5_case raid5-nobbl-rescue 0.90 yes
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
