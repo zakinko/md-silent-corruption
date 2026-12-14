@@ -282,10 +282,10 @@ f1_case() {
 	fi
 
 	# reshape and takeover are refused, by mdadm and by the kernel
-	for g in --level=6 --layout=left-symmetric --chunk=128 --raid-devices=5; do
+	for g in --level=6 --layout=left-symmetric --chunk=128; do
 		out=$(mdadm --grow /dev/md0 $g 2>&1)
-		expect "$name: mdadm --grow $g is refused" $([ $? -ne 0 ]; echo $?)
-		echo "$out" | head -1 | sed 's/^/  /'
+		expect "$name: mdadm --grow $g is refused for the layout" \
+			$(echo "$out" | grep -q "skewed parity layout"; echo $?)
 	done
 	for a in level=6 layout=2 layout=32 chunk_size=131072 raid_disks=5; do
 		expect "$name: kernel refuses md/${a%%=*} <- ${a#*=}" \
@@ -332,8 +332,27 @@ f1_case() {
 	rm -f /run/f1.dat /run/f1.new
 }
 
+f1_grow_case() {
+	name=f1-grow
+	echo "=== $name: three members and a spare, --raid-devices=4"
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--layout=left-symmetric-skew1 --metadata=1.2 --bitmap=none \
+		--assume-clean /dev/vda /dev/vdb /dev/vdc ||
+		{ expect "$name: create array" 1; return; }
+	mdadm /dev/md0 --add /dev/vdd >/dev/null 2>&1
+	out=$(mdadm --grow /dev/md0 --raid-devices=4 2>&1)
+	expect "$name: mdadm --grow --raid-devices=4 is refused for the layout" \
+		$(echo "$out" | grep -q "skewed parity layout"; echo $?)
+	expect "$name: still three devices, no reshape" $(
+		[ "$(cat /sys/block/md0/md/raid_disks)" = 3 ] &&
+		[ "$(cat /sys/block/md0/md/reshape_position)" = none ]; echo $?)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+}
+
 dmesg -c >/dev/null
 f1_case
+f1_grow_case
 # negative control: the existing layouts still put every chunk where
 # they always did
 for l in left-asymmetric right-asymmetric left-symmetric right-symmetric \
