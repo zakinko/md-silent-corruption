@@ -1,0 +1,177 @@
+From 5b550ae81317b7fb4cc871afdab6251bc2df7194 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 16:06:54 +0900
+Subject: [PATCH 2/2] Monitor: allow failing a member that a check singled out
+
+A DeviceMismatch event says that a member held data different from
+the other copies.  On a three-way or wider mirror the kernel charges
+only the odd one out, and leaving that member in the array means
+reads keep being served from it.
+
+Add a "mismatch" policy keyword.  "report", the default, keeps the
+event only.  "fail" also marks the member faulty, but only when it is
+the one member charged, so that the remaining copies agreed without
+it, and when the array is not degraded, so that redundancy is kept.
+With two copies, or a tie, the kernel charges every member and
+nothing is failed.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ mdadm.conf.5.in | 22 ++++++++++++++++++++++
+ mdadm.h         |  1 +
+ mdmonitor.c     | 47 +++++++++++++++++++++++++++++++++++++++++++++++
+ policy.c        |  7 +++++--
+ 4 files changed, 75 insertions(+), 2 deletions(-)
+
+diff --git a/mdadm.conf.5.in b/mdadm.conf.5.in
+index 69434e2c..527c7dd3 100644
+--- a/mdadm.conf.5.in
++++ b/mdadm.conf.5.in
+@@ -508,6 +508,9 @@ include, re-add, spare, spare-same-slot, or force-spare
+ .TP
+ .B auto=
+ yes, no, or homehost.
++.TP
++.B mismatch=
++report or fail.
+ 
+ .P
+ The
+@@ -545,6 +548,25 @@ be automatically added to that array (or it's container)
+ as above and the disk will become a spare in remaining cases
+ .RE
+ 
++.P
++The
++.I mismatch
++item determines what
++.B mdadm \-\-monitor
++does when a check or repair has found that a matching device held
++data different from the other copies, as counted by the kernel in the
++member's
++.BR mismatch_cnt .
++With
++.B report
++(the default) a
++.B DeviceMismatch
++event is raised.  With
++.B fail
++the device is also marked faulty, but only when it is the one member
++counted, so that the other copies agreed without it, and the array is
++not degraded.
++
+ .TP
+ .B PART-POLICY
+ This is similar to
+diff --git a/mdadm.h b/mdadm.h
+index 1e6c9e01..b6551b0e 100644
+--- a/mdadm.h
++++ b/mdadm.h
+@@ -1339,6 +1339,7 @@ extern int must_be_container(int fd);
+ void wait_for(char *dev, int fd);
+ 
+ extern char pol_act[], pol_domain[], pol_metadata[], pol_auto[];
++extern char pol_mismatch[];
+ 
+ /* iterate over the sublist starting at list, having the same
+  * 'name' as 'list', and matching the given metadata (Where
+diff --git a/mdmonitor.c b/mdmonitor.c
+index f5c7dc72..36603c21 100644
+--- a/mdmonitor.c
++++ b/mdmonitor.c
+@@ -752,6 +752,52 @@ static void alert(const enum event event_enum, const char *description, const ui
+ 		log_event_to_syslog(&data);
+ }
+ 
++/*
++ * fail_mismatched() - Fail the member a check singled out, if policy says so.
++ * @sra: array, read with GET_DEVS and GET_DEV_MISMATCH
++ * @dev: array device name, for messages
++ *
++ * Only a member that the kernel charged alone is failed: with two copies,
++ * or a tie, the kernel charges every member and there is nothing to choose
++ * between them.  The array must not be degraded, so that failing the member
++ * leaves the data redundant.  The default is to only report.
++ */
++static void fail_mismatched(struct mdinfo *sra, const char *dev)
++{
++	struct mdinfo *d, *bad = NULL;
++	struct dev_policy *pol, *p;
++	unsigned long long degraded;
++	bool fail = false;
++
++	for (d = sra->devs; d; d = d->next) {
++		if (d->mismatch_cnt <= 0)
++			continue;
++		if (bad)
++			return;
++		bad = d;
++	}
++	if (!bad)
++		return;
++	if (sysfs_get_ll(sra, NULL, "degraded", &degraded) != 0 || degraded)
++		return;
++
++	pol = devid_policy(makedev(bad->disk.major, bad->disk.minor));
++	for (p = pol_find(pol, pol_mismatch); p && p->name == pol_mismatch;
++	     p = p->next)
++		if (strcmp(p->value, "fail") == 0)
++			fail = true;
++	dev_policy_free(pol);
++	if (!fail)
++		return;
++
++	if (sysfs_set_str(sra, bad, "state", "faulty") != 0)
++		pr_err("%s: cannot fail %s, which differs from the other copies\n",
++		       dev, bad->sys_name + 4);
++	else
++		pr_err("%s: failed %s, which differs from the other copies\n",
++		       dev, bad->sys_name + 4);
++}
++
+ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+ 		       int increments, char *prefer)
+ {
+@@ -897,6 +943,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+ 					 d->mismatch_cnt);
+ 				alert(EVENT_DEVICE_MISMATCH, cnt, 0, dev, disc);
+ 			}
++			fail_mismatched(sra, dev);
+ 		} else
+ 			alert(EVENT_REBUILD_FINISHED, NULL, 0, dev, NULL);
+ 		if (sra)
+diff --git a/policy.c b/policy.c
+index cd0e6391..cffed1a1 100644
+--- a/policy.c
++++ b/policy.c
+@@ -366,7 +366,8 @@ static void pol_merge(struct dev_policy **pol, struct rule *rule)
+ 	for (r = rule; r ; r = r->next)
+ 		if (r->name == pol_act ||
+ 		    r->name == pol_domain ||
+-		    r->name == pol_auto)
++		    r->name == pol_auto ||
++		    r->name == pol_mismatch)
+ 			pol_new(pol, r->name, r->value, metadata);
+ }
+ 
+@@ -596,6 +597,7 @@ char pol_metadata[] = "metadata";
+ char pol_act[] = "action";
+ char pol_domain[] = "domain";
+ char pol_auto[] = "auto";
++char pol_mismatch[] = "mismatch";
+ 
+ static int try_rule(char *w, char *name, struct rule **rp)
+ {
+@@ -631,7 +633,8 @@ void policyline(char *line, char *type)
+ 			 ! try_rule(w, pol_metadata, &pr->rule) &&
+ 			 ! try_rule(w, pol_act, &pr->rule) &&
+ 			 ! try_rule(w, pol_domain, &pr->rule) &&
+-			 ! try_rule(w, pol_auto, &pr->rule))
++			 ! try_rule(w, pol_auto, &pr->rule) &&
++			 ! try_rule(w, pol_mismatch, &pr->rule))
+ 			pr_err("policy rule %s unrecognised and ignored\n",
+ 				w);
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+

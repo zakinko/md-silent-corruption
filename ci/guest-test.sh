@@ -295,6 +295,211 @@ raid5_two_members raid5-knob-on-two-members 1
 raid5_recovery raid5-knob-off-recovery 0
 raid5_recovery raid5-knob-on-recovery 1
 
+# --- mdadm --monitor: POLICY badblocks=
+#
+# Bad blocks are recorded through sysfs, as mdadm itself does when it
+# assembles an array whose superblock lists them.  Events go to
+# /run/events through /ev.sh.
+
+mon_start() {	# policy-line (may be empty)
+	printf '%s\n' "$1" > /etc/mdadm.conf
+	rm -f /run/events
+	touch /run/events
+	mdadm --monitor --config=/etc/mdadm.conf --program=/ev.sh \
+		--delay=1 /dev/md0 >/run/monitor.log 2>&1 &
+	monpid=$!
+	sleep 2
+}
+
+mon_stop() {
+	sleep 3
+	kill $monpid 2>/dev/null
+	wait $monpid 2>/dev/null
+	echo "--- monitor events"
+	cat /run/events
+	echo "--- monitor log"
+	cat /run/monitor.log
+}
+
+has_event() {	# event member: 0 if Monitor raised it
+	grep -q "^$1 /dev/md0 /dev/$2\$" /run/events
+}
+
+dev_state() {	# member
+	cat /sys/block/md0/md/dev-$1/state 2>/dev/null
+}
+
+set_bb() {	# member sector
+	echo "$2 8" > /sys/block/md0/md/dev-$1/bad_blocks
+}
+
+mon_create() {	# raid-devices spares devices...
+	nr=$1 ns=$2; shift 2
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=$nr \
+		--spare-devices=$ns --metadata=1.2 --bitmap=none --assume-clean "$@"
+}
+
+mon_done() {
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	dmesg -c >/dev/null
+}
+
+# no policy: the member is reported, and left alone
+mon_report() {
+	name=mon-bb-report
+	echo "=== $name"
+	mon_create 3 1 /dev/vda /dev/vdb /dev/vdc /dev/vdd ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	mon_start ""
+	set_bb vda $ERR_START
+	mon_stop
+	expect "$name: BadBlocks is raised for the member" $(has_event BadBlocks vda; echo $?)
+	expect "$name: without a policy the member is left alone" \
+		$(dev_state vda | grep -qE 'faulty|want_replacement'; [ $? != 0 ]; echo $?)
+	expect "$name: without a policy nothing else is raised" \
+		$(grep -qE '^BadBlocks(Replace|Fail|StopWrites) ' /run/events; [ $? != 0 ]; echo $?)
+	mon_done
+}
+
+# a spare: the member is replaced, not failed
+mon_replace() {
+	name=mon-bb-replace
+	echo "=== $name"
+	mon_create 3 1 /dev/vda /dev/vdb /dev/vdc /dev/vdd ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	mon_start "POLICY badblocks=replace"
+	set_bb vda $ERR_START
+	mon_stop
+	echo "vda: $(dev_state vda)  vdd slot: $(cat /sys/block/md0/md/dev-vdd/slot)"
+	expect "$name: BadBlocksReplace is raised" $(has_event BadBlocksReplace vda; echo $?)
+	expect "$name: the spare takes the member's place" \
+		$([ "$(cat /sys/block/md0/md/dev-vdd/slot)" != none ]; echo $?)
+	expect "$name: the member is not failed outright" \
+		$(has_event BadBlocksFail vda; [ $? != 0 ]; echo $?)
+	mon_done
+}
+
+# no spare: the member is failed, as the array stays redundant
+mon_fail() {
+	name=mon-bb-fail
+	echo "=== $name"
+	mon_create 3 0 /dev/vda /dev/vdb /dev/vdc ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	mon_start "POLICY badblocks=replace"
+	set_bb vda $ERR_START
+	mon_stop
+	echo "vda: $(dev_state vda)  degraded: $(cat /sys/block/md0/md/degraded)"
+	expect "$name: BadBlocksFail is raised" $(has_event BadBlocksFail vda; echo $?)
+	expect "$name: the member is failed" $(dev_state vda | grep -q faulty; echo $?)
+	mon_done
+}
+
+# two members with bad blocks in different stripes, no spare: writes
+# stop although no stripe is lost yet, and the kernel's own switch is
+# off, so this is Monitor's doing
+mon_stop_writes() {	# name policy
+	name=$1
+	echo "=== $name"
+	mon_create 4 0 /dev/vda /dev/vdb /dev/vdc /dev/vdd ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	set_bb vda $ERR_START
+	set_bb vdb $((ERR_START + 2048))
+	mon_start "$2"
+	mon_stop
+	lost=$(cat /sys/block/md0/md/stripe_lost)
+	echo "stripe_lost=$lost degraded=$(cat /sys/block/md0/md/degraded)"
+	if [ -n "$2" ]; then
+		expect "$name: BadBlocksStopWrites is raised" \
+			$(grep -q '^BadBlocksStopWrites /dev/md0 ' /run/events; echo $?)
+		expect "$name: writes are refused" $(can_write; [ $? != 0 ]; echo $?)
+		expect "$name: no member is failed" \
+			$([ "$(cat /sys/block/md0/md/degraded)" = 0 ]; echo $?)
+	else
+		expect "$name: without a policy writes go on" $(can_write; echo $?)
+		expect "$name: without a policy nothing is failed" \
+			$([ "$(cat /sys/block/md0/md/degraded)" = 0 ]; echo $?)
+	fi
+	mon_done
+}
+
+# a member gains bad blocks during a rebuild: nothing is done until the
+# rebuild ends, then it is failed onto the spare that is left
+mon_after_rebuild() {
+	name=mon-bb-after-rebuild
+	echo "=== $name"
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--spare-devices=1 --metadata=1.2 --bitmap=none \
+		/dev/vda /dev/vdb missing /dev/vdd ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	echo 2000 > /sys/block/md0/md/sync_speed_max
+	mon_start "POLICY badblocks=replace"
+	set_bb vda $ERR_START
+	sleep 2
+	mdadm -v /dev/md0 --add /dev/vdc
+	echo "after add: vda $(dev_state vda), vdc slot $(cat /sys/block/md0/md/dev-vdc/slot 2>&1)"
+	echo max > /sys/block/md0/md/sync_speed_max
+	n=0
+	until [ "$(cat /sys/block/md0/md/sync_action)" = idle ] &&
+	      [ "$(cat /sys/block/md0/md/degraded)" = 0 ]; do
+		n=$((n + 1))
+		[ $n -gt 120 ] && { echo "TIMEOUT"; break; }
+		sleep 1
+	done
+	mon_stop
+	echo "vda: $(dev_state vda)"
+	expect "$name: BadBlocks is raised during the rebuild" $(has_event BadBlocks vda; echo $?)
+	expect "$name: BadBlocksFail is raised after it" $(has_event BadBlocksFail vda; echo $?)
+	expect "$name: the member is failed" $(dev_state vda | grep -q faulty; echo $?)
+	mon_done
+}
+
+mon_report
+mon_replace
+mon_fail
+# negative control first: no policy, nothing happens
+mon_stop_writes mon-off-stop-writes ""
+mon_stop_writes mon-bb-stop-writes "POLICY badblocks=replace"
+mon_after_rebuild
+
+# --- why mdadm --add was refused on a degraded raid5 (2026-12-13)
+add_diag() {	# name use-error-target
+	name=$1
+	echo "=== $name"
+	if [ $2 = yes ]; then
+		err_create e1 /dev/vda; m=/dev/$(dm_node e1)
+	else
+		m=/dev/vda
+	fi
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--metadata=1.2 --bitmap=none --assume-clean $m /dev/vdb /dev/vdc
+	[ $2 = yes ] && fill_array
+	mdadm /dev/md0 --fail /dev/vdc
+	sleep 1
+	mdadm /dev/md0 --remove /dev/vdc
+	dmesg -n 8
+	dmesg -c >/dev/null
+	if [ -x /sbin/strace ]; then
+		strace -f -e trace=ioctl,openat,write -o /run/add.strace \
+			mdadm -v /dev/md0 --add /dev/vdd; rc=$?
+		grep -E 'ioctl\(.*(ADD_NEW_DISK|0x921|SET_ARRAY|GET_DISK)|E[A-Z]+ \(' /run/add.strace | tail -15
+	else
+		mdadm -v /dev/md0 --add /dev/vdd; rc=$?
+	fi
+	echo "add rc=$rc"
+	mdadm --examine /dev/vdd 2>&1 | grep -E 'Data Offset|Super Offset|Avail Dev|Used Dev|Bad Block|Device Role|Events'
+	echo "--- array member offsets"
+	for x in /sys/block/md0/md/dev-*; do echo "  ${x##*/} offset=$(cat $x/offset) size=$(cat $x/size)"; done
+	echo "--- dmesg"
+	dmesg -c
+	dmesg -n 4
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync e1 2>/dev/null
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+}
+add_diag add-diag-plain no
+add_diag add-diag-error-member yes
+
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
 else
