@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 drives=
 for n in a b c d; do
 	truncate -s 64M "$work/vd$n.img"
-	drives="$drives -drive file=$work/vd$n.img,if=virtio,format=raw,cache=unsafe"
+	drives="$drives -drive file=$work/vd$n.img,if=virtio,format=raw,cache=unsafe,discard=unmap"
 done
 accel=tcg
 [ -w /dev/kvm ] && accel=kvm
