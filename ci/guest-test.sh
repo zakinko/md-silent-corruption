@@ -438,7 +438,7 @@ mon_after_rebuild() {
 	sleep 2
 	mdadm -v /dev/md0 --add /dev/vdc
 	echo "after add: vda $(dev_state vda), vdc slot $(cat /sys/block/md0/md/dev-vdc/slot 2>&1)"
-	echo max > /sys/block/md0/md/sync_speed_max
+	echo system > /sys/block/md0/md/sync_speed_max
 	n=0
 	until [ "$(cat /sys/block/md0/md/sync_action)" = idle ] &&
 	      [ "$(cat /sys/block/md0/md/degraded)" = 0 ]; do
@@ -499,6 +499,14 @@ add_diag() {	# name use-error-target
 }
 add_diag add-diag-plain no
 add_diag add-diag-error-member yes
+# the refusal was seen with the distribution's mdadm; try that one too
+if [ -x /sbin/mdadm-distro ]; then
+	mdadm --version 2>&1; mdadm-distro --version 2>&1
+	mkdir -p /run/distro
+	ln -sf /sbin/mdadm-distro /run/distro/mdadm
+	PATH=/run/distro:$PATH add_diag add-diag-distro-plain no
+	PATH=/run/distro:$PATH add_diag add-diag-distro-error-member yes
+fi
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"

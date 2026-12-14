@@ -23,6 +23,10 @@ for b in "${MDADM:-$(command -v mdadm)}" "$(command -v dmsetup)" $(command -v st
 	done
 done
 
+# keep the distribution's mdadm beside a patched one, to compare
+if [ -n "${MDADM:-}" ] && command -v mdadm >/dev/null; then
+	cp "$(command -v mdadm)" "$root/sbin/mdadm-distro"
+fi
 cp "$here/guest-test.sh" "$root/guest-test.sh"
 printf '#!/bin/sh\necho "$*" >> /run/events\n' > "$root/ev.sh"
 chmod +x "$root/ev.sh"

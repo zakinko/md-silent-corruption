@@ -1,4 +1,4 @@
-From a3204096238c8fecc88dd9fbdeba674692e84bc3 Mon Sep 17 00:00:00 2001
+From eb7b009beb0a9cd118ba0f26b8fab89552b9435e Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 14 Dec 2026 18:10:13 +0900
 Subject: [PATCH] Monitor: act on members of a parity array that gain bad
@@ -27,9 +27,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.8.in      |  33 ++++++++++
  mdadm.conf.5.in |  26 ++++++++
  mdadm.h         |   1 +
- mdmonitor.c     | 161 +++++++++++++++++++++++++++++++++++++++++++++++-
+ mdmonitor.c     | 159 ++++++++++++++++++++++++++++++++++++++++++++++++
  policy.c        |   7 ++-
- 5 files changed, 225 insertions(+), 3 deletions(-)
+ 5 files changed, 224 insertions(+), 2 deletions(-)
 
 diff --git a/mdadm.8.in b/mdadm.8.in
 index e1e77a3a..590a59bd 100644
@@ -132,7 +132,7 @@ index b6551b0e..72b26c3f 100644
  /* iterate over the sublist starting at list, having the same
   * 'name' as 'list', and matching the given metadata (Where
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 36603c21..e405c665 100644
+index 36603c21..0df9a072 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -58,6 +58,7 @@ struct state {
@@ -165,15 +165,6 @@ index 36603c21..e405c665 100644
  	{NULL, EVENT_UNKNOWN}
  };
  
-@@ -126,7 +135,7 @@ struct event_data {
- static int add_new_arrays(struct mdstat_ent *mdstat, struct state **statelist);
- static void try_spare_migration(struct state *statelist);
- static void link_containers_with_subarrays(struct state *list);
--static void free_statelist(struct state *statelist);
-+
- static int check_array(struct state *st, struct mdstat_ent *mdstat, int increments, char *prefer);
- static int check_one_sharer(int scan);
- static void link_containers_with_subarrays(struct state *list);
 @@ -614,6 +623,8 @@ static bool is_email_event(const enum event event_enum)
  	EVENT_FAIL_SPARE,
  	EVENT_DEGRADED_ARRAY,
@@ -183,11 +174,10 @@ index 36603c21..e405c665 100644
  	EVENT_SPARES_MISSING,
  	EVENT_TEST_MESSAGE
  	};
-@@ -797,6 +808,150 @@ static void fail_mismatched(struct mdinfo *sra, const char *dev)
- 		pr_err("%s: failed %s, which differs from the other copies\n",
+@@ -798,6 +809,150 @@ static void fail_mismatched(struct mdinfo *sra, const char *dev)
  		       dev, bad->sys_name + 4);
  }
-+static void free_statelist(struct state *statelist);
+ 
 +static bool badblocks_policy_replace(struct mdinfo *d)
 +{
 +	struct dev_policy *pol, *p;
@@ -331,9 +321,10 @@ index 36603c21..e405c665 100644
 +		st->bbdev[i] = seen[i];
 +	sysfs_free(sra);
 +}
- 
++
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
+ {
 @@ -880,6 +1035,10 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  			alert(EVENT_NEW_ARRAY, NULL, 0, st->devname, NULL);
  	}
