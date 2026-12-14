@@ -1,0 +1,169 @@
+From d641b46b4c810cd31ad1faff153436eecda576e6 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 08:03:29 +0900
+Subject: [PATCH 3/3] md/raid5: keep the length of short columns while their
+ device is away
+
+With ALGORITHM_PARITY_N_DISK a short data column took its length from
+its device, and was taken at full size while that device was missing,
+so it could only be rebuilt onto a full-size device.
+
+Record the column lengths in mddev->column_sectors, filling them from
+the devices on the first start, and use them from then on.  Put a new
+device only in a slot it covers, and report the smallest empty slot
+through min_add_sectors(), so that a short column can be rebuilt onto
+a device of its own size and a smaller one is refused.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid5.c | 72 +++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 58 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index cc6e78a9a99b..f7cee6f9068d 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -8181,9 +8181,11 @@ static int raid5_set_limits(struct mddev *mddev)
+ 
+ /*
+  * ALGORITHM_PARITY_N_DISK: data devices may be smaller than dev_sectors,
+- * parity devices may not.  The array keeps no record of a column's size
+- * apart from its device, so a column whose device is missing is taken at
+- * full size: parity treated its tail as zero, and so will a rebuild.
++ * parity devices may not.  The length of each column is kept in
++ * mddev->column_sectors, which the superblock carries, so that a column
++ * keeps its length while its device is missing and can be rebuilt onto
++ * a device of the same size.  An array without the record takes it from
++ * the devices present, a missing one at full size.
+  */
+ static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
+ {
+@@ -8198,21 +8200,39 @@ static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
+ 			mdname(mddev));
+ 		return -EINVAL;
+ 	}
++	if (mddev->column_sectors && mddev->nr_columns != data_disks) {
++		pr_warn("md/raid:%s: %d column sizes recorded for %d data devices\n",
++			mdname(mddev), mddev->nr_columns, data_disks);
++		return -EINVAL;
++	}
+ 	for (i = 0; i < conf->raid_disks; i++) {
+ 		struct md_rdev *rdev = conf->disks[i].rdev;
+ 		sector_t live = mddev->dev_sectors;
+ 
+-		if (rdev && rdev->sectors < live) {
+-			if (i >= data_disks) {
+-				pr_warn("md/raid:%s: parity device %pg is smaller than the array\n",
+-					mdname(mddev), rdev->bdev);
+-				return -EINVAL;
+-			}
++		if (i < data_disks && mddev->column_sectors)
++			live = min(live, mddev->column_sectors[i]);
++		else if (i < data_disks && rdev && rdev->sectors < live)
+ 			live = rdev->sectors &
+ 				~((sector_t)mddev->chunk_sectors - 1);
++		if (rdev && rdev->sectors < live) {
++			pr_warn("md/raid:%s: %pg is smaller than its column\n",
++				mdname(mddev), rdev->bdev);
++			return -EINVAL;
+ 		}
+ 		conf->disks[i].col_sectors = live;
+ 	}
++	if (!mddev->column_sectors) {
++		mddev->column_sectors = kcalloc(data_disks, sizeof(sector_t),
++						GFP_KERNEL);
++		if (!mddev->column_sectors)
++			return -ENOMEM;
++		for (i = 0; i < data_disks; i++)
++			mddev->column_sectors[i] = conf->disks[i].col_sectors;
++		/* written with the next superblock update; forcing one
++		 * here, before the bitmap is loaded, loses its dirty bits
++		 */
++		mddev->nr_columns = data_disks;
++	}
+ 	return 0;
+ }
+ 
+@@ -8697,6 +8717,29 @@ abort:
+ 	return err;
+ }
+ 
++/* Only ALGORITHM_PARITY_N_DISK has slots smaller than dev_sectors. */
++static bool raid5_slot_fits(struct r5conf *conf, int slot,
++			    struct md_rdev *rdev)
++{
++	return !raid5_whole_disk(conf) ||
++		rdev->sectors >= conf->disks[slot].col_sectors;
++}
++
++/* The smallest device that fits a slot now empty. */
++static sector_t raid5_min_add_sectors(struct mddev *mddev)
++{
++	struct r5conf *conf = mddev->private;
++	sector_t sectors = mddev->dev_sectors;
++	int i;
++
++	if (!conf || !raid5_whole_disk(conf))
++		return sectors;
++	for (i = 0; i < conf->raid_disks; i++)
++		if (!READ_ONCE(conf->disks[i].rdev))
++			sectors = min(sectors, conf->disks[i].col_sectors);
++	return sectors;
++}
++
+ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+ {
+ 	struct r5conf *conf = mddev->private;
+@@ -8745,14 +8788,11 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+ 
+ 	for (disk = first; disk <= last; disk++) {
+ 		p = conf->disks + disk;
+-		if (p->rdev == NULL) {
++		if (p->rdev == NULL && raid5_slot_fits(conf, disk, rdev)) {
+ 			clear_bit(In_sync, &rdev->flags);
+ 			rdev->raid_disk = disk;
+ 			if (rdev->saved_raid_disk != disk)
+ 				conf->fullsync = 1;
+-			/* md_add_new_disk() let in only a full-size device */
+-			if (raid5_whole_disk(conf))
+-				WRITE_ONCE(p->col_sectors, mddev->dev_sectors);
+ 			WRITE_ONCE(p->rdev, rdev);
+ 
+ 			err = log_modify(conf, rdev, true);
+@@ -8765,7 +8805,8 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+ 		tmp = p->rdev;
+ 		if (test_bit(WantReplacement, &tmp->flags) &&
+ 		    mddev->reshape_position == MaxSector &&
+-		    p->replacement == NULL) {
++		    p->replacement == NULL &&
++		    raid5_slot_fits(conf, disk, rdev)) {
+ 			clear_bit(In_sync, &rdev->flags);
+ 			set_bit(Replacement, &rdev->flags);
+ 			rdev->raid_disk = disk;
+@@ -9512,6 +9553,7 @@ static struct md_personality raid6_personality =
+ 	.spare_active	= raid5_spare_active,
+ 	.sync_request	= raid5_sync_request,
+ 	.resize		= raid5_resize,
++	.min_add_sectors = raid5_min_add_sectors,
+ 	.size		= raid5_size,
+ 	.check_reshape	= raid6_check_reshape,
+ 	.start_reshape  = raid5_start_reshape,
+@@ -9545,6 +9587,7 @@ static struct md_personality raid5_personality =
+ 	.spare_active	= raid5_spare_active,
+ 	.sync_request	= raid5_sync_request,
+ 	.resize		= raid5_resize,
++	.min_add_sectors = raid5_min_add_sectors,
+ 	.size		= raid5_size,
+ 	.check_reshape	= raid5_check_reshape,
+ 	.start_reshape  = raid5_start_reshape,
+@@ -9579,6 +9622,7 @@ static struct md_personality raid4_personality =
+ 	.spare_active	= raid5_spare_active,
+ 	.sync_request	= raid5_sync_request,
+ 	.resize		= raid5_resize,
++	.min_add_sectors = raid5_min_add_sectors,
+ 	.size		= raid5_size,
+ 	.check_reshape	= raid5_check_reshape,
+ 	.start_reshape  = raid5_start_reshape,
+-- 
+2.54.0 (Apple Git-157)
+

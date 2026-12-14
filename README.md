@@ -41,6 +41,11 @@ For RAID5 (vda, short vdb, parity vdc) and RAID6 (Q on vdd):
 - check finds no mismatch; reshape, layout change and resize are refused.
 - fail vda, read and write column 0 from parity, rebuild onto a spare,
   check again, read through the rebuilt member.
+- a short column keeps its recorded length while its device is away
+  (lose vdb, restart degraded); a smaller disk is refused, a disk of
+  vdb's size is taken and rebuilt, and check passes.  The
+  `without-column-sizes` job runs this with only the first patch and
+  expects it to fail.
 - control: changing column 1 under md makes check count a mismatch;
   `parity-last` stripes a read over both data devices and is cut to the
   short member.

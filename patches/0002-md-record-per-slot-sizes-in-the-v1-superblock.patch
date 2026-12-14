@@ -1,0 +1,234 @@
+From 09aecd7d8c1da659dd13c2efbc0525e739824023 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 08:03:29 +0900
+Subject: [PATCH 2/3] md: record per-slot sizes in the v1 superblock
+
+A personality may need less space in some slots than dev_sectors, and
+the only record of that was the device in the slot; once it was gone
+the array could not tell how large a replacement had to be, so a hot
+add demanded a full-size device.
+
+Add MD_FEATURE_COLUMN_SIZES: nr_columns takes four bytes of pad3, and
+the sizes follow dev_roles[] at the next 8 byte boundary, inside the
+4K superblock and under sb_csum.  Keep them in mddev->column_sectors,
+and let a personality's min_add_sectors() say what the smallest device
+it can take now is, in place of dev_sectors in bind_rdev_to_array().
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/md.c                | 75 ++++++++++++++++++++++++++++++++--
+ drivers/md/md.h                |  6 +++
+ include/uapi/linux/raid/md_p.h | 11 ++++-
+ 3 files changed, 88 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index c71c3b043496..c22c3174cd53 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -921,6 +921,7 @@ static void mddev_free(struct mddev *mddev)
+ 	spin_unlock(&all_mddevs_lock);
+ 
+ 	mddev_destroy(mddev);
++	kfree(mddev->column_sectors);
+ 	kfree(mddev);
+ }
+ 
+@@ -1792,12 +1793,33 @@ super_90_allow_new_offset(struct md_rdev *rdev, unsigned long long new_offset)
+  * version 1 superblock
+  */
+ 
++/* MD_FEATURE_COLUMN_SIZES: the table follows dev_roles[] at the next
++ * 8 byte boundary, and is covered by sb_csum
++ */
++static unsigned int sb1_columns_offset(struct mdp_superblock_1 *sb)
++{
++	return round_up(256 + le32_to_cpu(sb->max_dev) * 2, 8);
++}
++
++static __le64 *sb1_columns(struct mdp_superblock_1 *sb)
++{
++	return (void *)sb + sb1_columns_offset(sb);
++}
++
++static unsigned int sb1_bytes(struct mdp_superblock_1 *sb)
++{
++	if (le32_to_cpu(sb->feature_map) & MD_FEATURE_COLUMN_SIZES)
++		return sb1_columns_offset(sb) +
++			le32_to_cpu(sb->nr_columns) * sizeof(__le64);
++	return 256 + le32_to_cpu(sb->max_dev) * 2;
++}
++
+ static __le32 calc_sb_1_csum(struct mdp_superblock_1 *sb)
+ {
+ 	__le32 disk_csum;
+ 	u32 csum;
+ 	unsigned long long newcsum;
+-	int size = 256 + le32_to_cpu(sb->max_dev)*2;
++	int size = sb1_bytes(sb);
+ 	__le32 *isuper = (__le32*)sb;
+ 
+ 	disk_csum = sb->sb_csum;
+@@ -1862,6 +1884,12 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
+ 	    (le32_to_cpu(sb->feature_map) & ~MD_FEATURE_ALL) != 0)
+ 		return -EINVAL;
+ 
++	if ((le32_to_cpu(sb->feature_map) & MD_FEATURE_COLUMN_SIZES) &&
++	    (!sb->nr_columns ||
++	     le32_to_cpu(sb->nr_columns) > le32_to_cpu(sb->raid_disks) ||
++	     sb1_bytes(sb) > 4096))
++		return -EINVAL;
++
+ 	if (calc_sb_1_csum(sb) != sb->sb_csum) {
+ 		pr_warn("md: invalid superblock checksum on %pg\n",
+ 			rdev->bdev);
+@@ -1890,7 +1918,7 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
+ 		rdev->new_data_offset += (s32)le32_to_cpu(sb->new_offset);
+ 	atomic_set(&rdev->corrected_errors, le32_to_cpu(sb->cnt_corrected_read));
+ 
+-	rdev->sb_size = le32_to_cpu(sb->max_dev) * 2 + 256;
++	rdev->sb_size = sb1_bytes(sb);
+ 	bmask = queue_logical_block_size(rdev->bdev->bd_disk->queue)-1;
+ 	if (rdev->sb_size & bmask)
+ 		rdev->sb_size = (rdev->sb_size | bmask) + 1;
+@@ -2046,6 +2074,22 @@ static int super_1_validate(struct mddev *mddev, struct md_rdev *freshest, struc
+ 
+ 		mddev->max_disks =  (4096-256)/2;
+ 
++		kfree(mddev->column_sectors);
++		mddev->column_sectors = NULL;
++		mddev->nr_columns = 0;
++		if (le32_to_cpu(sb->feature_map) & MD_FEATURE_COLUMN_SIZES) {
++			int i, n = le32_to_cpu(sb->nr_columns);
++			__le64 *col = sb1_columns(sb);
++
++			mddev->column_sectors = kcalloc(n, sizeof(sector_t),
++							GFP_KERNEL);
++			if (!mddev->column_sectors)
++				return -ENOMEM;
++			for (i = 0; i < n; i++)
++				mddev->column_sectors[i] = le64_to_cpu(col[i]);
++			mddev->nr_columns = n;
++		}
++
+ 		if (!mddev->logical_block_size)
+ 			mddev->logical_block_size = le32_to_cpu(sb->logical_block_size);
+ 
+@@ -2225,6 +2269,7 @@ static void super_1_sync(struct mddev *mddev, struct md_rdev *rdev)
+ 	sb->feature_map = 0;
+ 	sb->pad0 = 0;
+ 	sb->recovery_offset = cpu_to_le64(0);
++	sb->nr_columns = 0;
+ 	memset(sb->pad3, 0, sizeof(sb->pad3));
+ 
+ 	sb->utime = cpu_to_le64((__u64)mddev->utime);
+@@ -2379,6 +2424,23 @@ retry:
+ 			sb->dev_roles[i] = cpu_to_le16(MD_DISK_ROLE_SPARE);
+ 	}
+ 
++	if (mddev->column_sectors &&
++	    !WARN_ON_ONCE(round_up(256 + max_dev * 2, 8) +
++			  mddev->nr_columns * sizeof(__le64) > 4096)) {
++		__le64 *col;
++		int bmask;
++
++		sb->feature_map |= cpu_to_le32(MD_FEATURE_COLUMN_SIZES);
++		sb->nr_columns = cpu_to_le32(mddev->nr_columns);
++		col = sb1_columns(sb);
++		for (i = 0; i < mddev->nr_columns; i++)
++			col[i] = cpu_to_le64(mddev->column_sectors[i]);
++		rdev->sb_size = sb1_bytes(sb);
++		bmask = queue_logical_block_size(rdev->bdev->bd_disk->queue)-1;
++		if (rdev->sb_size & bmask)
++			rdev->sb_size = (rdev->sb_size | bmask) + 1;
++	}
++
+ 	sb->sb_csum = calc_sb_1_csum(sb);
+ }
+ 
+@@ -2594,8 +2656,12 @@ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
+ 			/* Cannot change size, so fail
+ 			 * If mddev->level <= 0, then we don't care
+ 			 * about aligning sizes (e.g. linear)
++			 * The personality may take a smaller device in a
++			 * slot that needs less.
+ 			 */
+-			if (mddev->level > 0)
++			if (mddev->level > 0 &&
++			    (!mddev->pers->min_add_sectors ||
++			     rdev->sectors < mddev->pers->min_add_sectors(mddev)))
+ 				return -ENOSPC;
+ 		} else
+ 			mddev->dev_sectors = rdev->sectors;
+@@ -7009,6 +7075,9 @@ static void md_clean(struct mddev *mddev)
+ 	mddev->array_sectors = 0;
+ 	mddev->external_size = 0;
+ 	mddev->dev_sectors = 0;
++	kfree(mddev->column_sectors);
++	mddev->column_sectors = NULL;
++	mddev->nr_columns = 0;
+ 	mddev->raid_disks = 0;
+ 	mddev->resync_offset = 0;
+ 	mddev->resync_min = 0;
+diff --git a/drivers/md/md.h b/drivers/md/md.h
+index 6440da292105..706da1cfad85 100644
+--- a/drivers/md/md.h
++++ b/drivers/md/md.h
+@@ -445,6 +445,10 @@ struct mddev {
+ 	int				max_disks;
+ 	sector_t			dev_sectors;	/* used size of
+ 							 * component devices */
++	sector_t			*column_sectors; /* per data slot,
++							  * where they differ
++							  * (MD_FEATURE_COLUMN_SIZES) */
++	int				nr_columns;
+ 	sector_t			array_sectors; /* exported array size */
+ 	int				external_size; /* size managed
+ 							* externally */
+@@ -770,6 +774,8 @@ struct md_personality
+ 	int (*spare_active) (struct mddev *mddev);
+ 	sector_t (*sync_request)(struct mddev *mddev, sector_t sector_nr,
+ 				 sector_t max_sector, int *skipped);
++	/* smallest device that could be added now, if not dev_sectors */
++	sector_t (*min_add_sectors)(struct mddev *mddev);
+ 	int (*resize) (struct mddev *mddev, sector_t sectors);
+ 	sector_t (*size) (struct mddev *mddev, sector_t sectors, int raid_disks);
+ 	int (*check_reshape) (struct mddev *mddev);
+diff --git a/include/uapi/linux/raid/md_p.h b/include/uapi/linux/raid/md_p.h
+index 310068bb2a1d..834f2948a587 100644
+--- a/include/uapi/linux/raid/md_p.h
++++ b/include/uapi/linux/raid/md_p.h
+@@ -292,7 +292,8 @@ struct mdp_superblock_1 {
+ 	__le32	sb_csum;	/* checksum up to devs[max_dev] */
+ 	__le32	max_dev;	/* size of devs[] array to consider */
+ 	__le32  logical_block_size;	/* same as q->limits->logical_block_size */
+-	__u8	pad3[64-36];	/* set to 0 when writing */
++	__le32	nr_columns;	/* only meaningful with MD_FEATURE_COLUMN_SIZES */
++	__u8	pad3[64-40];	/* set to 0 when writing */
+ 
+ 	/* device state information. Indexed by dev_number.
+ 	 * 2 bytes per device
+@@ -327,6 +328,13 @@ struct mdp_superblock_1 {
+ #define	MD_FEATURE_PPL			1024 /* support PPL */
+ #define	MD_FEATURE_MULTIPLE_PPLS	2048 /* support for multiple PPLs */
+ #define	MD_FEATURE_RAID0_LAYOUT		4096 /* layout is meaningful for RAID0 */
++#define	MD_FEATURE_COLUMN_SIZES		8192 /* nr_columns __le64 sizes, in
++					      * sectors, follow dev_roles[]
++					      * at the next 8 byte boundary:
++					      * the space each data slot
++					      * needs, where it may differ
++					      * between slots
++					      */
+ #define	MD_FEATURE_ALL			(MD_FEATURE_BITMAP_OFFSET	\
+ 					|MD_FEATURE_RECOVERY_OFFSET	\
+ 					|MD_FEATURE_RESHAPE_ACTIVE	\
+@@ -340,6 +348,7 @@ struct mdp_superblock_1 {
+ 					|MD_FEATURE_PPL			\
+ 					|MD_FEATURE_MULTIPLE_PPLS	\
+ 					|MD_FEATURE_RAID0_LAYOUT	\
++					|MD_FEATURE_COLUMN_SIZES	\
+ 					)
+ 
+ struct r5l_payload_header {
+-- 
+2.54.0 (Apple Git-157)
+

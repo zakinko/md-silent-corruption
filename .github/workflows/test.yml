@@ -31,6 +31,11 @@ jobs:
           - name: all-patches
             patches: '*'
             expect_fail: ''
+          # without the column sizes, a short column needs a full-size
+          # replacement
+          - name: without-column-sizes
+            patches: '0001*'
+            expect_fail: 'short-replace'
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

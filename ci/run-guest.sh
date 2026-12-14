@@ -1,6 +1,7 @@
 #!/bin/sh
-# Boot the kernel with five zeroed virtio disks and run the guest test.
-# vdb is smaller than the others, to be a short data column.
+# Boot the kernel with seven zeroed virtio disks and run the guest test.
+# vdb is smaller than the others, to be a short data column; vdf is the
+# same size as vdb, and vdg smaller still.
 # QEMU_SYSTEM overrides the machine (an arm64 guest, run locally).
 # Usage: run-guest.sh <bzImage> <initramfs> <log>
 set -eu
@@ -8,9 +9,9 @@ kernel=$1 initrd=$2 log=$3
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 drives=
-for n in a b c d e; do
+for n in a b c d e f g; do
 	size=64M
-	[ $n = b ] && size=40M
+	case $n in b|f) size=40M ;; g) size=24M ;; esac
 	truncate -s $size "$work/vd$n.img"
 	drives="$drives -drive file=$work/vd$n.img,if=virtio,format=raw,cache=unsafe"
 done

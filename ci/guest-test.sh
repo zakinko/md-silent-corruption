@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs inside the QEMU guest as part of /init.  Five zeroed virtio disks:
-# vda, vdc, vdd, vde are 64 MiB, vdb is 40 MiB.
+# Runs inside the QEMU guest as part of /init.  Seven zeroed virtio
+# disks: vda, vdc, vdd, vde are 64 MiB, vdb and vdf 40 MiB, vdg 24 MiB.
 #
 # The parity-last-disk layout (40) makes each data device one column of
 # the array.  Each column gets a block device of its own from md/columns
@@ -140,6 +140,7 @@ whole_case() {	# level
 	expect "$name: past the short column cannot be written" $(ok $? -ne 0)
 
 	if check_array md0; then
+		echo "  mismatch_cnt=$(cat /sys/block/md0/md/mismatch_cnt)"
 		expect "$name: check finds no mismatch" \
 			$(ok "$(cat /sys/block/md0/md/mismatch_cnt)" = 0)
 	else
@@ -225,7 +226,7 @@ whole_case() {	# level
 
 	unmap_columns
 	mdadm --stop /dev/md0 >/dev/null 2>&1
-	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd /dev/vde
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd /dev/vde /dev/vdf /dev/vdg
 	rm -f /run/sum*
 }
 
@@ -256,10 +257,70 @@ control_case() {
 	expect "control: parity-last is cut to the short member" \
 		$(ok $comp -le $(($(cat /sys/block/vdb/size) - off)))
 	mdadm --stop /dev/md0 >/dev/null 2>&1
-	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd /dev/vde
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd /dev/vde /dev/vdf /dev/vdg
+}
+
+# a short column keeps its length while its device is away, and is
+# rebuilt onto a device of the same size; a smaller one is refused
+short_case() {
+	name=short-replace
+	echo "=== $name: lose vdb, restart, rebuild onto vdf"
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--layout=parity-last-disk --chunk=64 --metadata=1.2 \
+		--bitmap=internal /dev/vda /dev/vdb /dev/vdc ||
+		{ expect "$name: create" 1; return; }
+	wait_idle md0
+	cols=$(cat /sys/block/md0/md/columns)
+	map_columns md0 && fill 1
+	expect "$name: a filesystem on column 1" $?
+	unmap_columns
+	mdadm --examine /dev/vda | grep "Column Sizes" | sed 's/^ */  /'
+	expect "$name: --examine shows the column sizes" \
+		$(mdadm --examine /dev/vda | grep -q "Column Sizes : $(echo "$cols" |
+			while read -r a b; do printf "%s " $b; done)sectors"; echo $?)
+
+	mdadm /dev/md0 --fail /dev/vdb >/dev/null 2>&1
+	mdadm /dev/md0 --remove /dev/vdb >/dev/null 2>&1
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	mdadm --assemble --run /dev/md0 /dev/vda /dev/vdc >/dev/null 2>&1
+	expect "$name: assembles without vdb" \
+		$(ok "$(cat /sys/block/md0/md/degraded 2>/dev/null)" = 1)
+	expect "$name: column 1 keeps its length with vdb away" \
+		$(ok "$(cat /sys/block/md0/md/columns)" = "$cols")
+
+	mdadm /dev/md0 --add /dev/vdg >/dev/null 2>&1
+	r=$?
+	expect "$name: the smaller vdg is refused" \
+		$(ok $r -ne 0 -a ! -e /sys/block/md0/md/dev-vdg)
+	mdadm --zero-superblock /dev/vdg 2>/dev/null
+
+	mdadm /dev/md0 --add /dev/vdf >/dev/null 2>&1
+	expect "$name: vdf, the size of vdb, is taken" $?
+	wait_idle md0
+	expect "$name: rebuild onto vdf completes" \
+		$(ok "$(cat /sys/block/md0/md/degraded)" = 0 -a \
+			"$(cat /sys/block/md0/md/dev-vdf/slot 2>/dev/null)" = 1)
+	if check_array md0; then
+		expect "$name: check after rebuild finds no mismatch" \
+			$(ok "$(cat /sys/block/md0/md/mismatch_cnt)" = 0)
+	else
+		expect "$name: check after rebuild completes" 1
+	fi
+	map_columns md0
+	expect "$name: column 1 reads back from vdf" $(verify 1; echo $?)
+	unmap_columns
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	mdadm --assemble /dev/md0 /dev/vda /dev/vdf /dev/vdc >/dev/null 2>&1
+	expect "$name: assembles again with vdf" \
+		$(ok "$(cat /sys/block/md0/md/degraded 2>/dev/null)" = 0 -a \
+			"$(cat /sys/block/md0/md/columns)" = "$cols")
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd /dev/vde /dev/vdf /dev/vdg
+	rm -f /run/sum*
 }
 
 dmesg -n 4
+short_case
 whole_case 5
 whole_case 6
 control_case

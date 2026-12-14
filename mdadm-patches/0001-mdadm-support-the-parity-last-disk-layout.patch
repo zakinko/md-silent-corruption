@@ -1,7 +1,7 @@
 From 70b106276cf5083afb2e83781c0a728ba34e8ccb Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 01:03:35 +0900
-Subject: [PATCH] mdadm: support the parity-last-disk layout
+Subject: [PATCH 1/2] mdadm: support the parity-last-disk layout
 
 The kernel gained layout 40 for RAID5 and RAID6: parity on the last
 devices and each data device one whole column of the array, so that it
