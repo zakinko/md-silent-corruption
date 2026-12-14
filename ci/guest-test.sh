@@ -161,6 +161,142 @@ run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
 
+wait_idle() {	# md
+	n=0
+	while [ "$(cat /sys/block/$1/md/sync_action)" != idle ]; do
+		n=$((n + 1))
+		[ $n -gt 300 ] && { echo "TIMEOUT waiting for $1 to go idle"; return 1; }
+		sleep 1
+	done
+}
+
+# raid1.max_plug_bios: how many plugged writes per copy are held before
+# they are submitted.  A kprobe on raid1_unplug counts the flushes for the
+# same buffered write at the default and at 1; the default run is the
+# control.
+TR=/sys/kernel/tracing
+plug_flushes() {
+	echo > $TR/trace
+	echo 1 > $TR/events/kprobes/plugflush/enable
+	dd if=/dev/zero of=/dev/md0 bs=1M count=32 2>/dev/null
+	sync
+	echo 0 > $TR/events/kprobes/plugflush/enable
+	grep -c 'plugflush:' $TR/trace
+}
+
+plug_case() {
+	name=max-plug-bios
+	echo "=== $name"
+	p=/sys/module/raid1/parameters/max_plug_bios
+	expect "$name: raid1 has the parameter" $([ -f $p ]; echo $?)
+	expect "$name: raid10 has the parameter" \
+		$([ -f /sys/module/raid10/parameters/max_plug_bios ]; echo $?)
+	[ -f $p ] || return
+	expect "$name: default is 32" $([ "$(cat $p)" = 32 ]; echo $?)
+	echo 0 > $p 2>/dev/null; r0=$?
+	echo 32769 > $p 2>/dev/null; r1=$?
+	expect "$name: 0 and 32769 are refused" \
+		$([ $r0 -ne 0 ] && [ $r1 -ne 0 ] && [ "$(cat $p)" = 32 ]; echo $?)
+
+	mkdir -p $TR
+	mount -t tracefs nodev $TR 2>/dev/null
+	echo 'p:plugflush raid1_unplug' > $TR/kprobe_events ||
+		{ expect "$name: kprobe on raid1_unplug" 1; return; }
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=internal --assume-clean /dev/vda /dev/vdb
+	n32=$(plug_flushes)
+	echo 1 > $p
+	n1=$(plug_flushes)
+	echo 32 > $p
+	echo "flushes for 32 MiB: max_plug_bios=32: $n32, max_plug_bios=1: $n1"
+	expect "$name: a smaller value flushes the plug more often" \
+		$([ "$n1" -gt $((n32 * 4)) ] && [ "$n1" -ge 8 ]; echo $?)
+	check_array md0 && expect "$name: the mirrors agree afterwards" \
+		$([ "$(cat /sys/block/md0/md/mismatch_cnt)" -eq 0 ]; echo $?)
+	echo > $TR/kprobe_events
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb
+}
+
+# A rebuild onto a new member skips what the lockless bitmap knows to be
+# unused: never written since creation, or discarded.  This is upstream
+# (md-llbitmap); nothing here is patched.  The new member is filled with
+# 0xff first, so what the rebuild did not copy still reads 0xff.  The same
+# steps with the classic internal bitmap are the control: it copies all.
+ff_sum() {	# MiB
+	dd if=/dev/zero bs=1M count=$1 2>/dev/null | tr '\000' '\377' | md5sum | cut -d" " -f1
+}
+region_sum() {	# md member-name start-MiB MiB
+	off=$(cat /sys/block/$1/md/dev-$2/offset)
+	dd if=/dev/$2 bs=512 skip=$((off + $3 * 2048)) count=$(($4 * 2048)) 2>/dev/null |
+		md5sum | cut -d" " -f1
+}
+
+rebuild_case() {	# bitmap
+	bm=$1
+	name=rebuild-$bm
+	echo "=== $name"
+	wipe /dev/vda /dev/vdb /dev/vdc
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=$bm /dev/vda /dev/vdb ||
+		{ expect "$name: create array" 1; return; }
+	wait_idle md0
+	# written at 0..4 MiB, written then discarded at 32..36 MiB,
+	# never written at 16..20 MiB
+	dd if=/dev/urandom of=/dev/md0 bs=1M count=4 oflag=direct 2>/dev/null
+	dd if=/dev/urandom of=/dev/md0 bs=1M seek=32 count=4 oflag=direct 2>/dev/null
+	blkdiscard -o $((32 << 20)) -l $((4 << 20)) /dev/md0
+	expect "$name: discard accepted" $?
+	mdadm /dev/md0 --fail /dev/vdb --remove /dev/vdb >/dev/null 2>&1
+	dd if=/dev/zero bs=1M count=64 2>/dev/null | tr '\000' '\377' |
+		dd of=/dev/vdc bs=1M 2>/dev/null
+	mdadm /dev/md0 --add /dev/vdc >/dev/null 2>&1
+	sleep 1
+	wait_idle md0
+	ff=$(ff_sum 4)
+	w=$(region_sum md0 vdc 0 4)
+	u=$(region_sum md0 vdc 16 4)
+	d=$(region_sum md0 vdc 32 4)
+	echo "  degraded=$(cat /sys/block/md0/md/degraded) written=$w unwritten=$u discarded=$d ff=$ff"
+	expect "$name: the written range is rebuilt" \
+		$([ "$w" = "$(region_sum md0 vda 0 4)" ]; echo $?)
+	case $bm in
+	lockless)
+		expect "$name: the never-written range is skipped" $([ "$u" = "$ff" ]; echo $?)
+		expect "$name: the discarded range is skipped" $([ "$d" = "$ff" ]; echo $?)
+		;;
+	*)
+		expect "$name: the never-written range is copied" $([ "$u" != "$ff" ]; echo $?)
+		expect "$name: the discarded range is copied" $([ "$d" != "$ff" ]; echo $?)
+		;;
+	esac
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb /dev/vdc
+}
+
+# Pulling a disk: upstream drops the member from userspace, where udev's
+# 64-md-raid-assembly.rules runs "mdadm -If <devnode>" on remove.  Run
+# what udev runs.  Naming a disk that is not a member is the control.
+unplug_case() {
+	name=unplug-incremental-fail
+	echo "=== $name"
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb
+	mdadm -If /dev/vdc >/dev/null 2>&1
+	expect "$name: a non-member leaves the array alone" \
+		$([ -d /sys/block/md0/md/dev-vdb ] && [ "$(cat /sys/block/md0/md/degraded)" = 0 ]; echo $?)
+	mdadm -If /dev/vdb >/dev/null 2>&1
+	expect "$name: the member is failed and removed" \
+		$([ ! -d /sys/block/md0/md/dev-vdb ] && [ "$(cat /sys/block/md0/md/degraded)" = 1 ]; echo $?)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb
+}
+
+plug_case
+rebuild_case internal
+rebuild_case lockless
+unplug_case
+
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
 else
