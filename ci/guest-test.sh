@@ -68,7 +68,9 @@ member_sum() {	# md member-name: md5 of the 16 MiB written, read from the member
 
 wipe() {
 	for d in "$@"; do
-		dd if=/dev/zero of=$d bs=1M count=8 2>/dev/null
+		# all of it: a case that leaves bad data (repair without the
+		# fix) must not leak into the next one
+		dd if=/dev/zero of=$d bs=1M 2>/dev/null
 		mdadm --zero-superblock $d 2>/dev/null
 	done
 }
