@@ -26,3 +26,11 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+- RAID5, one member failed, a second one unreadable on 256 KiB:
+  - with a bad block log, the reader gets an error for the stripes on
+    the bad range and the rest reads back (without patch 0003 the read
+    loops for ever);
+  - without one, the member is failed and the array loses what it
+    could still have read (negative control, today's behaviour);
+  - without one and with `md/rescue` set, the member is kept for reads
+    only: the rest reads back, and writes and checks are refused.

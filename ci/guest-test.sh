@@ -281,10 +281,14 @@ run_raid5_case() {	# name metadata rescue(yes|no)
 		expect "$name: writes are refused" $([ $? != 0 ]; echo $?)
 		expect "$name: block 0 still holds the pattern" \
 			$(block0_intact; echo $?)
+		# raid5_sync_request() skips the whole range when the array
+		# is at its limit; a check must not change anything
 		echo check > /sys/block/md0/md/sync_action 2>/dev/null
-		sleep 2
-		expect "$name: no check runs" \
-			$([ "$(cat /sys/block/md0/md/last_sync_action)" != check ]; echo $?)
+		sleep 3
+		expect "$name: a check leaves the member and the array as they were" \
+			$([ "$(cat /sys/block/md0/md/array_state)" = broken ] &&
+			 ! grep -q faulty /sys/block/md0/md/dev-$d/state &&
+			 block0_intact; echo $?)
 		# the member cannot be failed by hand either, as with the
 		# last device of a RAID1
 		mdadm /dev/md0 --fail /dev/$d >/dev/null 2>&1
