@@ -26,3 +26,6 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+- raid5 and raid6, one member (dm-dust) failing reads at a few places
+  that a rewrite clears: with max_read_errors at 4, four such places are
+  corrected and the member stays; eight fail it.
