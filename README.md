@@ -26,3 +26,14 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+
+## RAID5 skewed parity (branch syno-f1)
+
+`patches/0003` adds RAID5 layouts 32 to 35 (`left-symmetric-skew1` to
+`-skew4` in mdadm, `mdadm-patches/0001`): left-symmetric with 1 to 4
+extra stripes in each rotation that keep parity on the first device, so
+SSD members do not all wear out together.  The guest test creates such
+an array, writes, checks, fails and rebuilds a member, checks that
+reshape and takeover are refused, and reads every member chunk to count
+where parity landed, for the new layouts and, as a control, for the six
+existing ones.

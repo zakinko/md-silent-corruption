@@ -1,0 +1,135 @@
+From e6f5a2b400a3da60bbbe2767c91d25d903feb8b2 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 00:20:21 +0900
+Subject: [PATCH] md/raid5: add left-symmetric layouts with skewed parity
+
+On an array of SSDs, rotating parity evenly makes every member take the
+same write load, so they all approach their endurance limit together.
+Add layouts 32 to 35, which are left-symmetric with 1 to 4 extra stripes
+in each rotation that keep parity on device 0: with N devices and skew
+S, device 0 holds parity in S+1 of every N+S stripes, the others in one.
+
+Data placement relative to parity is that of left-symmetric, so only
+raid5_compute_sector() and raid5_compute_blocknr() learn the layouts.
+There is no RAID6 equivalent, so takeover to RAID6 already fails, and
+reshape to or from these layouts is refused rather than implemented.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid5.c | 33 +++++++++++++++++++++++++++++++++
+ drivers/md/raid5.h | 25 +++++++++++++++++++++++--
+ 2 files changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 37f660764bcd..e6c44758c97c 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -3063,6 +3063,16 @@ sector_t raid5_compute_sector(struct r5conf *conf, sector_t r_sector,
+ 		case ALGORITHM_PARITY_N:
+ 			pd_idx = data_disks;
+ 			break;
++		case ALGORITHM_LEFT_SYMMETRIC_SKEW_1 ... ALGORITHM_LEFT_SYMMETRIC_SKEW_4:
++			/* the rows past the last one of left-symmetric
++			 * keep parity on device 0
++			 */
++			pd_idx = data_disks - (int)sector_div(stripe2,
++					raid_disks + algorithm_skew(algorithm));
++			if (pd_idx < 0)
++				pd_idx = 0;
++			*dd_idx = (pd_idx + 1 + *dd_idx) % raid_disks;
++			break;
+ 		default:
+ 			BUG();
+ 		}
+@@ -3231,6 +3241,7 @@ sector_t raid5_compute_blocknr(struct stripe_head *sh, int i, int previous)
+ 			break;
+ 		case ALGORITHM_LEFT_SYMMETRIC:
+ 		case ALGORITHM_RIGHT_SYMMETRIC:
++		case ALGORITHM_LEFT_SYMMETRIC_SKEW_1 ... ALGORITHM_LEFT_SYMMETRIC_SKEW_4:
+ 			if (i < sh->pd_idx)
+ 				i += raid_disks;
+ 			i -= (sh->pd_idx + 1);
+@@ -7703,6 +7714,16 @@ static struct r5conf *setup_conf(struct mddev *mddev)
+ 			mdname(mddev), mddev->new_layout);
+ 		return ERR_PTR(-EIO);
+ 	}
++	if (mddev->level == 5 && mddev->new_level == 5 &&
++	    (algorithm_is_skewed(mddev->layout) ||
++	     algorithm_is_skewed(mddev->new_layout)) &&
++	    (mddev->layout != mddev->new_layout ||
++	     mddev->chunk_sectors != mddev->new_chunk_sectors ||
++	     mddev->delta_disks != 0)) {
++		pr_warn("md/raid:%s: cannot reshape to or from a skewed layout\n",
++			mdname(mddev));
++		return ERR_PTR(-EINVAL);
++	}
+ 	min_disks = min_raid_disks(mddev->new_level);
+ 	if (mddev->raid_disks < min_disks) {
+ 		pr_warn("md/raid:%s: not enough configured devices (%d, minimum %d)\n",
+@@ -9048,6 +9069,15 @@ static int raid5_check_reshape(struct mddev *mddev)
+ 
+ 	if (mddev->new_layout >= 0 && !algorithm_valid_raid5(mddev->new_layout))
+ 		return -EINVAL;
++	/* The skewed layouts have no reshape: refuse any change of
++	 * geometry that would start one.
++	 */
++	if ((algorithm_is_skewed(conf->algorithm) ||
++	     algorithm_is_skewed(mddev->new_layout)) &&
++	    ((mddev->new_layout >= 0 && mddev->new_layout != conf->algorithm) ||
++	     (new_chunk > 0 && new_chunk != conf->chunk_sectors) ||
++	     mddev->delta_disks != 0))
++		return -EINVAL;
+ 	if (new_chunk > 0) {
+ 		if (!is_power_of_2(new_chunk))
+ 			return -EINVAL;
+@@ -9155,6 +9185,9 @@ static void *raid6_takeover(struct mddev *mddev)
+ 	if (mddev->raid_disks < 3)
+ 		return ERR_PTR(-EINVAL);
+ 
++	/* The skewed RAID5 layouts have no RAID6 counterpart and fall
++	 * to the default case.
++	 */
+ 	switch (mddev->layout) {
+ 	case ALGORITHM_LEFT_ASYMMETRIC:
+ 		new_layout = ALGORITHM_LEFT_ASYMMETRIC_6;
+diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
+index 1a61b474fc22..6d379903bb73 100644
+--- a/drivers/md/raid5.h
++++ b/drivers/md/raid5.h
+@@ -766,10 +766,31 @@ static inline struct bio *r5_next_bio(struct r5conf *conf, struct bio *bio, sect
+ #define ALGORITHM_PARITY_0_6		20
+ #define ALGORITHM_PARITY_N_6		ALGORITHM_PARITY_N
+ 
++/* Left-symmetric with the parity rotation stretched by 1 to 4 extra
++ * stripes, all of which put parity on device 0.  Device 0 then takes
++ * parity in (1 + skew) of every (raid_disks + skew) stripes, the others
++ * in one each, so SSD members do not wear out together.  Data placement
++ * relative to the parity block is that of ALGORITHM_LEFT_SYMMETRIC.
++ * RAID5 only: there is no RAID6 counterpart and no reshape to or from it.
++ */
++#define ALGORITHM_LEFT_SYMMETRIC_SKEW_1	32
++#define ALGORITHM_LEFT_SYMMETRIC_SKEW_4	35
++
++static inline int algorithm_is_skewed(int layout)
++{
++	return layout >= ALGORITHM_LEFT_SYMMETRIC_SKEW_1 &&
++		layout <= ALGORITHM_LEFT_SYMMETRIC_SKEW_4;
++}
++
++static inline int algorithm_skew(int layout)
++{
++	return layout - ALGORITHM_LEFT_SYMMETRIC_SKEW_1 + 1;
++}
++
+ static inline int algorithm_valid_raid5(int layout)
+ {
+-	return (layout >= 0) &&
+-		(layout <= 5);
++	return (layout >= 0 && layout <= 5) ||
++		algorithm_is_skewed(layout);
+ }
+ static inline int algorithm_valid_raid6(int layout)
+ {
+-- 
+2.54.0 (Apple Git-157)
+

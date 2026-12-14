@@ -1,0 +1,119 @@
+From 965d4aa1732d1e1413566389e2f437b0880abc74 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 00:21:52 +0900
+Subject: [PATCH] mdadm: support the RAID5 skewed-parity layouts
+
+The kernel gained RAID5 layouts 32 to 35, left-symmetric with 1 to 4
+extra stripes in each rotation that keep parity on the first device, so
+that SSD members do not all wear out together.
+
+Name them left-symmetric-skew1 to left-symmetric-skew4, so that they can
+be given to --create and are shown by --detail and --examine. They have
+no RAID6 equivalent and the kernel cannot reshape them, so refuse any
+--grow that would change level, layout, chunk size or number of devices
+of such an array, rather than let the kernel fail it half way.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Grow.c     | 16 ++++++++++++++++
+ maps.c     |  5 +++++
+ mdadm.8.in | 13 +++++++++++++
+ mdadm.h    | 15 +++++++++++++++
+ 4 files changed, 49 insertions(+)
+
+diff --git a/Grow.c b/Grow.c
+index 1fef4f7d..168b09e6 100644
+--- a/Grow.c
++++ b/Grow.c
+@@ -1282,6 +1282,22 @@ char *analyse_change(char *devname, struct mdinfo *info, struct reshape *re)
+ 	if (info->new_level == UnSet)
+ 		info->new_level = info->array.level;
+ 
++	/* The skewed-parity RAID5 layouts have no reshape in the kernel and
++	 * no RAID6 equivalent.
++	 */
++	if ((info->array.level == 5 &&
++	     is_skewed_layout(info->array.layout)) ||
++	    (info->new_level == 5 && info->new_layout != UnSet &&
++	     is_skewed_layout(info->new_layout))) {
++		if (info->new_level != info->array.level ||
++		    (info->new_layout != UnSet &&
++		     info->new_layout != info->array.layout) ||
++		    (info->delta_disks != UnSet && info->delta_disks != 0) ||
++		    (info->new_chunk &&
++		     info->new_chunk != info->array.chunk_size))
++			return "Cannot reshape or convert a RAID5 array with a skewed parity layout";
++	}
++
+ 	if (info->new_chunk)
+ 		switch (info->new_level) {
+ 		case 0:
+diff --git a/maps.c b/maps.c
+index 2181b4ac..229be2d5 100644
+--- a/maps.c
++++ b/maps.c
+@@ -44,6 +44,11 @@ mapping_t r5layout[] = {
+ 	{ "ddf-N-restart", ALGORITHM_LEFT_ASYMMETRIC},
+ 	{ "ddf-N-continue", ALGORITHM_LEFT_SYMMETRIC},
+ 
++	{ "left-symmetric-skew1", ALGORITHM_LEFT_SYMMETRIC_SKEW_1},
++	{ "left-symmetric-skew2", ALGORITHM_LEFT_SYMMETRIC_SKEW_2},
++	{ "left-symmetric-skew3", ALGORITHM_LEFT_SYMMETRIC_SKEW_3},
++	{ "left-symmetric-skew4", ALGORITHM_LEFT_SYMMETRIC_SKEW_4},
++
+ 	{ NULL, UnSet }
+ };
+ mapping_t r6layout[] = {
+diff --git a/mdadm.8.in b/mdadm.8.in
+index fa13a8a4..c4555324 100644
+--- a/mdadm.8.in
++++ b/mdadm.8.in
+@@ -629,6 +629,19 @@ These layouts are:
+ and
+ .BR parity\-first\-6 .
+ 
++For RAID5 only, the layouts
++.BR left\-symmetric\-skew1
++to
++.B left\-symmetric\-skew4
++place parity unevenly, so that members such as SSDs do not all wear out
++at the same time.  They are
++.B left\-symmetric
++with 1 to 4 extra stripes in each rotation that put parity on the first
++device: with N devices and skew S, the first device holds parity in S+1
++of every N+S stripes and each other device in one.  These layouts need
++kernel support, and an array using one cannot be reshaped or converted
++to another level.
++
+ When setting the failure mode for level
+ .I faulty,
+ the options are:
+diff --git a/mdadm.h b/mdadm.h
+index e61f65e5..423db191 100644
+--- a/mdadm.h
++++ b/mdadm.h
+@@ -1891,6 +1891,21 @@ enum r0layout {
+ #define ALGORITHM_ROTATING_N_RESTART	9 /* DDF PRL=6 RLQ=2 */
+ #define ALGORITHM_ROTATING_N_CONTINUE	10 /*DDF PRL=6 RLQ=3 */
+ 
++/* RAID5 only: left-symmetric with 1 to 4 extra stripes in each rotation
++ * that keep parity on the first device, so that members do not all wear
++ * at the same rate.  There is no RAID6 equivalent.
++ */
++#define ALGORITHM_LEFT_SYMMETRIC_SKEW_1	32
++#define ALGORITHM_LEFT_SYMMETRIC_SKEW_2	33
++#define ALGORITHM_LEFT_SYMMETRIC_SKEW_3	34
++#define ALGORITHM_LEFT_SYMMETRIC_SKEW_4	35
++
++static inline bool is_skewed_layout(int layout)
++{
++	return layout >= ALGORITHM_LEFT_SYMMETRIC_SKEW_1 &&
++	       layout <= ALGORITHM_LEFT_SYMMETRIC_SKEW_4;
++}
++
+ /* For every RAID5 algorithm we define a RAID6 algorithm
+  * with exactly the same layout for data and parity, and
+  * with the Q block always on the last device (N-1).
+-- 
+2.54.0 (Apple Git-157)
+
