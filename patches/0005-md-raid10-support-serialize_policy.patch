@@ -1,0 +1,359 @@
+From 6792f4af353ff97233433496b9d4bc54230995d8 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 00:34:20 +0900
+Subject: [PATCH 5/5] md/raid10: support serialize_policy
+
+serialize_policy makes raid1 hold back a write to a member until any
+overlapping write to the same member has completed, so that the
+copies cannot end up with the two writes applied in different orders.
+raid10 keeps copies of the same data in the same way but rejects the
+setting.
+
+Move the interval tree helpers into raid1-10.c with the range and the
+tree index as arguments, and use them from raid10.  raid10 keys the
+range on the device address, since with far copies one member holds
+two copies of the same array sector.  Discard is not serialised, as
+raid10 sends it down a separate path.  The default stays off.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/md.c       | 10 +++--
+ drivers/md/md.h       |  2 +-
+ drivers/md/raid1-10.c | 93 +++++++++++++++++++++++++++++++++++++++++
+ drivers/md/raid1.c    | 97 ++++---------------------------------------
+ drivers/md/raid10.c   | 17 ++++++++
+ 5 files changed, 125 insertions(+), 94 deletions(-)
+
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index 133ab6e9dfc3..b33808547cf5 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -5978,7 +5978,8 @@ __ATTR(fail_last_dev, S_IRUGO | S_IWUSR, fail_last_dev_show,
+ 
+ static ssize_t serialize_policy_show(struct mddev *mddev, char *page)
+ {
+-	if (mddev->pers == NULL || (mddev->pers->head.id != ID_RAID1))
++	if (mddev->pers == NULL || (mddev->pers->head.id != ID_RAID1 &&
++				    mddev->pers->head.id != ID_RAID10))
+ 		return sprintf(page, "n/a\n");
+ 	else
+ 		return sprintf(page, "%d\n",
+@@ -5987,7 +5988,7 @@ static ssize_t serialize_policy_show(struct mddev *mddev, char *page)
+ 
+ /*
+  * Setting MD_SERIALIZE_POLICY enforce write IO is not reordered
+- * for raid1.
++ * for raid1 and raid10.
+  */
+ static ssize_t
+ serialize_policy_store(struct mddev *mddev, const char *buf, size_t len)
+@@ -6005,8 +6006,9 @@ serialize_policy_store(struct mddev *mddev, const char *buf, size_t len)
+ 	err = mddev_suspend_and_lock(mddev);
+ 	if (err)
+ 		return err;
+-	if (mddev->pers == NULL || (mddev->pers->head.id != ID_RAID1)) {
+-		pr_err("md: serialize_policy is only effective for raid1\n");
++	if (mddev->pers == NULL || (mddev->pers->head.id != ID_RAID1 &&
++				    mddev->pers->head.id != ID_RAID10)) {
++		pr_err("md: serialize_policy is only effective for raid1 and raid10\n");
+ 		err = -EINVAL;
+ 		goto unlock;
+ 	}
+diff --git a/drivers/md/md.h b/drivers/md/md.h
+index 324ed441d856..1054801ed180 100644
+--- a/drivers/md/md.h
++++ b/drivers/md/md.h
+@@ -349,7 +349,7 @@ struct md_cluster_operations;
+  * @MD_DELETED: This device is being deleted
+  * @MD_HAS_SUPERBLOCK: There is persistence sb in member disks.
+  * @MD_FAILLAST_DEV: Allow last rdev to be removed.
+- * @MD_SERIALIZE_POLICY: Enforce write IO is not reordered, just used by raid1.
++ * @MD_SERIALIZE_POLICY: Enforce write IO is not reordered, used by raid1 and raid10.
+  * @MD_DM_SUSPENDING: This DM raid device is suspending.
+  *
+  * change UNSUPPORTED_MDDEV_FLAGS for each array type if new flag is added
+diff --git a/drivers/md/raid1-10.c b/drivers/md/raid1-10.c
+index 341a9785e3f2..73a82eec1427 100644
+--- a/drivers/md/raid1-10.c
++++ b/drivers/md/raid1-10.c
+@@ -328,3 +328,96 @@ static inline bool raid1_should_handle_error(struct bio *bio)
+ {
+ 	return !(bio->bi_opf & REQ_RAHEAD) && bio->bi_status != BLK_STS_INVAL;
+ }
++
++#define START(node) ((node)->start)
++#define LAST(node) ((node)->last)
++INTERVAL_TREE_DEFINE(struct serial_info, node, sector_t, _subtree_last,
++		     START, LAST, static inline, raid1_rb);
++
++static int check_and_add_serial(struct md_rdev *rdev, sector_t lo, sector_t hi,
++				int idx, struct serial_info *si)
++{
++	unsigned long flags;
++	int ret = 0;
++	struct serial_in_rdev *serial = &rdev->serial[idx];
++	struct serial_info *head_si;
++
++	spin_lock_irqsave(&serial->serial_lock, flags);
++	/* collision happened */
++	head_si = raid1_rb_iter_first(&serial->serial_rb, lo, hi);
++	if (head_si && head_si != si) {
++		si->start = lo;
++		si->last = hi;
++		si->wnode_start = head_si->wnode_start;
++		list_add_tail(&si->list_node, &head_si->waiters);
++		ret = -EBUSY;
++	} else if (!head_si) {
++		si->start = lo;
++		si->last = hi;
++		si->wnode_start = si->start;
++		raid1_rb_insert(si, &serial->serial_rb);
++	}
++	spin_unlock_irqrestore(&serial->serial_lock, flags);
++
++	return ret;
++}
++
++/*
++ * Wait until no write to [lo, hi] on @rdev is in flight, and record this
++ * one.  @idx picks the tree; a caller must pass the same @idx for every
++ * range that can overlap, and again to remove_serial().
++ */
++static void wait_for_serialization(struct md_rdev *rdev, sector_t lo,
++				   sector_t hi, int idx)
++{
++	struct mddev *mddev = rdev->mddev;
++	struct serial_info *si;
++
++	if (WARN_ON(!mddev->serial_info_pool))
++		return;
++	si = mempool_alloc(mddev->serial_info_pool, GFP_NOIO);
++	INIT_LIST_HEAD(&si->waiters);
++	INIT_LIST_HEAD(&si->list_node);
++	init_completion(&si->ready);
++	while (check_and_add_serial(rdev, lo, hi, idx, si)) {
++		wait_for_completion(&si->ready);
++		reinit_completion(&si->ready);
++	}
++}
++
++static void remove_serial(struct md_rdev *rdev, sector_t lo, sector_t hi,
++			  int idx)
++{
++	struct serial_info *si, *iter_si;
++	unsigned long flags;
++	int found = 0;
++	struct mddev *mddev = rdev->mddev;
++	struct serial_in_rdev *serial = &rdev->serial[idx];
++
++	spin_lock_irqsave(&serial->serial_lock, flags);
++	for (si = raid1_rb_iter_first(&serial->serial_rb, lo, hi);
++	     si; si = raid1_rb_iter_next(si, lo, hi)) {
++		if (si->start == lo && si->last == hi) {
++			found = 1;
++			break;
++		}
++	}
++	if (found) {
++		raid1_rb_remove(si, &serial->serial_rb);
++		if (!list_empty(&si->waiters)) {
++			list_for_each_entry(iter_si, &si->waiters, list_node) {
++				if (iter_si->wnode_start == si->wnode_start) {
++					list_del_init(&iter_si->list_node);
++					list_splice_init(&si->waiters, &iter_si->waiters);
++					raid1_rb_insert(iter_si, &serial->serial_rb);
++					complete(&iter_si->ready);
++					break;
++				}
++			}
++		}
++		mempool_free(si, mddev->serial_info_pool);
++	} else {
++		WARN(1, "The write IO is not recorded for serialization\n");
++	}
++	spin_unlock_irqrestore(&serial->serial_lock, flags);
++}
+diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
+index 9543784856d8..3378df868694 100644
+--- a/drivers/md/raid1.c
++++ b/drivers/md/raid1.c
+@@ -51,94 +51,13 @@ static void raid1_free(struct mddev *mddev, void *priv);
+ #define RAID_1_10_NAME "raid1"
+ #include "raid1-10.c"
+ 
+-#define START(node) ((node)->start)
+-#define LAST(node) ((node)->last)
+-INTERVAL_TREE_DEFINE(struct serial_info, node, sector_t, _subtree_last,
+-		     START, LAST, static inline, raid1_rb);
+-
+-static int check_and_add_serial(struct md_rdev *rdev, struct r1bio *r1_bio,
+-				struct serial_info *si)
++static void raid1_wait_for_serialization(struct md_rdev *rdev,
++					 struct r1bio *r1_bio)
+ {
+-	unsigned long flags;
+-	int ret = 0;
+ 	sector_t lo = r1_bio->sector;
+-	sector_t hi = lo + r1_bio->sectors - 1;
+-	int idx = sector_to_idx(r1_bio->sector);
+-	struct serial_in_rdev *serial = &rdev->serial[idx];
+-	struct serial_info *head_si;
+-
+-	spin_lock_irqsave(&serial->serial_lock, flags);
+-	/* collision happened */
+-	head_si = raid1_rb_iter_first(&serial->serial_rb, lo, hi);
+-	if (head_si && head_si != si) {
+-		si->start = lo;
+-		si->last = hi;
+-		si->wnode_start = head_si->wnode_start;
+-		list_add_tail(&si->list_node, &head_si->waiters);
+-		ret = -EBUSY;
+-	} else if (!head_si) {
+-		si->start = lo;
+-		si->last = hi;
+-		si->wnode_start = si->start;
+-		raid1_rb_insert(si, &serial->serial_rb);
+-	}
+-	spin_unlock_irqrestore(&serial->serial_lock, flags);
+-
+-	return ret;
+-}
+-
+-static void wait_for_serialization(struct md_rdev *rdev, struct r1bio *r1_bio)
+-{
+-	struct mddev *mddev = rdev->mddev;
+-	struct serial_info *si;
+-
+-	if (WARN_ON(!mddev->serial_info_pool))
+-		return;
+-	si = mempool_alloc(mddev->serial_info_pool, GFP_NOIO);
+-	INIT_LIST_HEAD(&si->waiters);
+-	INIT_LIST_HEAD(&si->list_node);
+-	init_completion(&si->ready);
+-	while (check_and_add_serial(rdev, r1_bio, si)) {
+-		wait_for_completion(&si->ready);
+-		reinit_completion(&si->ready);
+-	}
+-}
+ 
+-static void remove_serial(struct md_rdev *rdev, sector_t lo, sector_t hi)
+-{
+-	struct serial_info *si, *iter_si;
+-	unsigned long flags;
+-	int found = 0;
+-	struct mddev *mddev = rdev->mddev;
+-	int idx = sector_to_idx(lo);
+-	struct serial_in_rdev *serial = &rdev->serial[idx];
+-
+-	spin_lock_irqsave(&serial->serial_lock, flags);
+-	for (si = raid1_rb_iter_first(&serial->serial_rb, lo, hi);
+-	     si; si = raid1_rb_iter_next(si, lo, hi)) {
+-		if (si->start == lo && si->last == hi) {
+-			found = 1;
+-			break;
+-		}
+-	}
+-	if (found) {
+-		raid1_rb_remove(si, &serial->serial_rb);
+-		if (!list_empty(&si->waiters)) {
+-			list_for_each_entry(iter_si, &si->waiters, list_node) {
+-				if (iter_si->wnode_start == si->wnode_start) {
+-					list_del_init(&iter_si->list_node);
+-					list_splice_init(&si->waiters, &iter_si->waiters);
+-					raid1_rb_insert(iter_si, &serial->serial_rb);
+-					complete(&iter_si->ready);
+-					break;
+-				}
+-			}
+-		}
+-		mempool_free(si, mddev->serial_info_pool);
+-	} else {
+-		WARN(1, "The write IO is not recorded for serialization\n");
+-	}
+-	spin_unlock_irqrestore(&serial->serial_lock, flags);
++	wait_for_serialization(rdev, lo, lo + r1_bio->sectors - 1,
++			       sector_to_idx(lo));
+ }
+ 
+ /*
+@@ -538,7 +457,7 @@ static void raid1_end_write_request(struct bio *bio)
+ 
+ 	if (behind) {
+ 		if (test_bit(CollisionCheck, &rdev->flags))
+-			remove_serial(rdev, lo, hi);
++			remove_serial(rdev, lo, hi, sector_to_idx(lo));
+ 		if (test_bit(WriteMostly, &rdev->flags))
+ 			atomic_dec(&r1_bio->behind_remaining);
+ 
+@@ -562,7 +481,7 @@ static void raid1_end_write_request(struct bio *bio)
+ 			}
+ 		}
+ 	} else if (test_bit(MD_SERIALIZE_POLICY, &rdev->mddev->flags))
+-		remove_serial(rdev, lo, hi);
++		remove_serial(rdev, lo, hi, sector_to_idx(lo));
+ 	if (r1_bio->bios[mirror] == NULL)
+ 		rdev_dec_pending(rdev, conf->mddev);
+ 
+@@ -1599,7 +1518,7 @@ static bool raid1_write_request(struct mddev *mddev, struct bio *bio,
+ 					       r1_bio->behind_master_bio,
+ 					       GFP_NOIO, &mddev->bio_set);
+ 			if (test_bit(CollisionCheck, &rdev->flags))
+-				wait_for_serialization(rdev, r1_bio);
++				raid1_wait_for_serialization(rdev, r1_bio);
+ 			if (test_bit(WriteMostly, &rdev->flags))
+ 				atomic_inc(&r1_bio->behind_remaining);
+ 		} else {
+@@ -1607,7 +1526,7 @@ static bool raid1_write_request(struct mddev *mddev, struct bio *bio,
+ 					       &mddev->bio_set);
+ 
+ 			if (test_bit(MD_SERIALIZE_POLICY, &mddev->flags))
+-				wait_for_serialization(rdev, r1_bio);
++				raid1_wait_for_serialization(rdev, r1_bio);
+ 		}
+ 
+ 		r1_bio->bios[i] = mbio;
+diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
+index 68f42cad32a5..732ab25fe35e 100644
+--- a/drivers/md/raid10.c
++++ b/drivers/md/raid10.c
+@@ -16,6 +16,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/ratelimit.h>
+ #include <linux/kthread.h>
++#include <linux/interval_tree_generic.h>
+ #include <linux/raid/md_p.h>
+ #include <trace/events/block.h>
+ #include "md.h"
+@@ -552,6 +553,11 @@ static void raid10_end_write_request(struct bio *bio)
+ 		}
+ 	}
+ 
++	if (test_bit(MD_SERIALIZE_POLICY, &rdev->mddev->flags))
++		remove_serial(rdev, r10_bio->devs[slot].addr,
++			      r10_bio->devs[slot].addr + r10_bio->sectors - 1,
++			      0);
++
+ 	/*
+ 	 *
+ 	 * Let's see if all mirrored write operations have finished
+@@ -1236,6 +1242,17 @@ static void raid10_write_one_disk(struct mddev *mddev, struct r10bio *r10_bio,
+ 	rdev = replacement ? conf->mirrors[devnum].replacement :
+ 			     conf->mirrors[devnum].rdev;
+ 
++	/*
++	 * Serialise on the device address, not the array sector: with far
++	 * copies one device holds two copies of the same array sector.
++	 * raid10 has no barrier buckets to spread the ranges over, so every
++	 * range goes in the first tree.
++	 */
++	if (test_bit(MD_SERIALIZE_POLICY, &mddev->flags))
++		wait_for_serialization(rdev, r10_bio->devs[n_copy].addr,
++				       r10_bio->devs[n_copy].addr +
++				       r10_bio->sectors - 1, 0);
++
+ 	mbio = bio_alloc_clone(rdev->bdev, bio, GFP_NOIO, &mddev->bio_set);
+ 	if (replacement)
+ 		r10_bio->devs[n_copy].repl_bio = mbio;
+-- 
+2.54.0 (Apple Git-157)
+

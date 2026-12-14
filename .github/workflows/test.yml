@@ -30,10 +30,13 @@ jobs:
             patches: '*'
             expect_fail: ''
           # without the repair patch, repair copies from the bad first
-          # member; the test has to catch that
+          # member; the test has to catch that.  The cases for the
+          # later patches have to fail here too.
           - name: without-repair-fix
             patches: '0001-*'
-            expect_fail: four-way-first-bad-repair
+            expect_fail: >-
+              four-way-first-bad-repair raid0-layout mdstat-delayed
+              raid10-serialize-n2 raid10-serialize-f2
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

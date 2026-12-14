@@ -181,12 +181,148 @@ run_case() {	# name ndisks corrupt(yes|no)
 	dmesg -c >/dev/null
 }
 
+# feature_map of a 1.2 superblock: 4 KiB in, 8 bytes into the superblock
+feature_map() {	# dev
+	dd if=$1 bs=4 skip=1026 count=1 2>/dev/null | od -An -tu4 | tr -d ' '
+}
+
+# A multi-zone RAID0 created with an explicit layout carries
+# MD_FEATURE_RAID0_LAYOUT.  A superblock rewrite by the kernel must keep
+# it, or the array no longer assembles with raid0.default_layout unset.
+# The second zone needs two devices, or the layout is ignored.
+raid0_layout_case() {
+	name=raid0-layout
+	echo "=== $name"
+	dmsetup create --noudevsync half --table "0 65536 linear /dev/vdc 0"
+	half=$(dm_node half)
+	if mdadm --create /dev/md0 --run --quiet --level=0 --raid-devices=3 \
+		--metadata=1.2 --layout=original --chunk=64 \
+		/dev/vda /dev/vdb /dev/$half; then
+		before=$(feature_map /dev/vda)
+		# writing new_level marks the superblock dirty; stopping the
+		# array writes it out
+		echo 0 > /sys/block/md0/md/new_level
+		mdadm --stop /dev/md0 >/dev/null 2>&1
+		after=$(feature_map /dev/vda)
+		echo "feature_map at create=$before after rewrite=$after"
+		expect "$name: mdadm set the layout flag" $([ $((before & 4096)) -ne 0 ]; echo $?)
+		expect "$name: a superblock rewrite keeps the flag" $([ $((after & 4096)) -ne 0 ]; echo $?)
+		mdadm --assemble /dev/md0 /dev/vda /dev/vdb /dev/$half >/dev/null 2>&1
+		expect "$name: the array assembles again" $?
+		dmesg | grep "md/raid0" | tail -2
+		mdadm --stop /dev/md0 >/dev/null 2>&1
+	else
+		expect "$name: create array" 1
+	fi
+	dmsetup remove --noudevsync half
+	wipe /dev/vda /dev/vdb /dev/vdc
+	dmesg -c >/dev/null
+}
+
+# Two partitions on one disk, written as an MBR by hand: busybox may
+# come without fdisk.  1: 2048+63488, 2: 65536+65536 sectors.
+two_partitions() {	# dev
+	# built in a file: dd reading a pipe may stop at a short read
+	{
+		dd if=/dev/zero bs=446 count=1 2>/dev/null
+		printf '\000\000\000\000\203\000\000\000\000\010\000\000\000\370\000\000'
+		printf '\000\000\000\000\203\000\000\000\000\000\001\000\000\000\001\000'
+		dd if=/dev/zero bs=32 count=1 2>/dev/null
+		printf '\125\252'
+	} > /run/mbr
+	dd if=/run/mbr of=$1 bs=512 count=1 conv=notrunc 2>/dev/null
+	blockdev --rereadpt $1
+	n=0
+	while [ ! -b ${1}2 ] && [ $n -lt 10 ]; do sleep 1; n=$((n + 1)); done
+	[ -b ${1}2 ] || { echo "no partitions on $1:"; grep "${1#/dev/}" /proc/partitions; }
+}
+
+# A check queued behind another array on the same disks must show up in
+# /proc/mdstat as a waiting check, not as a waiting resync.
+mdstat_delayed_case() {
+	name=mdstat-delayed
+	echo "=== $name"
+	two_partitions /dev/vda
+	two_partitions /dev/vdb
+	for n in 0 1; do
+		p=$((n + 1))
+		mdadm --create /dev/md$n --run --quiet --level=1 --raid-devices=2 \
+			--metadata=1.2 --bitmap=none --assume-clean \
+			/dev/vda$p /dev/vdb$p || { expect "$name: create md$n" 1; return; }
+		echo 100 > /sys/block/md$n/md/sync_speed_min
+		echo 1000 > /sys/block/md$n/md/sync_speed_max
+	done
+	echo check > /sys/block/md0/md/sync_action
+	sleep 2
+	echo check > /sys/block/md1/md/sync_action
+	sleep 2
+	cat /proc/mdstat
+	expect "$name: one array waits" $(grep -q "=DELAYED" /proc/mdstat; echo $?)
+	expect "$name: the waiting action is named check" \
+		$(grep -q "check=DELAYED" /proc/mdstat; echo $?)
+	for n in 0 1; do
+		echo idle > /sys/block/md$n/md/sync_action
+		mdadm --stop /dev/md$n >/dev/null 2>&1
+	done
+	# the second partition lies past what wiping the disk reaches
+	wipe /dev/vda1 /dev/vda2 /dev/vdb1 /dev/vdb2
+	wipe /dev/vda /dev/vdb
+	blockdev --rereadpt /dev/vda
+	blockdev --rereadpt /dev/vdb
+	dmesg -c >/dev/null
+}
+
+# serialize_policy on raid10: off by default, can be switched on, and
+# overlapping writes from several writers then finish and leave the
+# copies equal.  With far copies one device holds two copies of the
+# same array sector, which must not wait on each other.
+raid10_serialize_case() {	# layout
+	name=raid10-serialize-$1
+	echo "=== $name"
+	mdadm --create /dev/md0 --run --quiet --level=10 --layout=$1 \
+		--raid-devices=4 --metadata=1.2 --bitmap=none --assume-clean \
+		/dev/vda /dev/vdb /dev/vdc /dev/vdd || {
+		expect "$name: create array" 1; return; }
+	sp=/sys/block/md0/md/serialize_policy
+	expect "$name: off by default" $([ "$(cat $sp)" = 0 ]; echo $?)
+	echo 1 > $sp 2>/dev/null
+	expect "$name: can be switched on" $([ "$(cat $sp)" = 1 ]; echo $?)
+	pids=
+	for c in A B C D; do
+		tr '\000' $c < /dev/zero |
+			dd of=/dev/md0 bs=64k count=64 iflag=fullblock oflag=direct 2>/dev/null &
+		pids="$pids $!"
+	done
+	n=0
+	while [ $n -lt 120 ]; do
+		alive=
+		for p in $pids; do kill -0 $p 2>/dev/null && alive=yes; done
+		[ -z "$alive" ] && break
+		sleep 1; n=$((n + 1))
+	done
+	expect "$name: overlapping writes finish" $([ $n -lt 120 ]; echo $?)
+	if [ $n -lt 120 ] && check_array md0; then
+		cnt=$(cat /sys/block/md0/md/mismatch_cnt)
+		echo "mismatch_cnt=$cnt"
+		expect "$name: copies are equal" $([ "$cnt" -eq 0 ]; echo $?)
+	fi
+	echo 0 > $sp 2>/dev/null
+	expect "$name: can be switched off" $([ "$(cat $sp)" != 1 ]; echo $?)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	dmesg -c >/dev/null
+}
+
 dmesg -c >/dev/null
 # negative control first: a clean array must report nothing
 run_case four-way-clean 4 no
 run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
+raid0_layout_case
+mdstat_delayed_case
+raid10_serialize_case n2
+raid10_serialize_case f2
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"

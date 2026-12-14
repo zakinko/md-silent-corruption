@@ -1,0 +1,68 @@
+From e358e06888902dd7f9cdea9ef7713b6e985a7c07 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 00:33:33 +0900
+Subject: [PATCH 4/5] md: name the waiting sync action in /proc/mdstat
+
+While a sync action waits for another array that shares a device,
+/proc/mdstat shows "resync=DELAYED" whatever the action is.  A check,
+a recovery or a reshape that has been queued behind another array
+therefore reads as a resync, although the log line printed at the
+same time ("delaying check of md1 ...") names it correctly.
+
+Use the same name as the progress line once the action runs.  mdadm
+matches only the "=DELAYED" suffix, so it reads the new form as before.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/md.c | 21 ++++++++++++++-------
+ 1 file changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index e66d01aaabd7..133ab6e9dfc3 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -8894,6 +8894,18 @@ static void status_personalities(struct seq_file *seq)
+ 	seq_puts(seq, "\n");
+ }
+ 
++/* the name /proc/mdstat gives the running or waiting sync action */
++static const char *status_resync_name(struct mddev *mddev)
++{
++	if (test_bit(MD_RECOVERY_RESHAPE, &mddev->recovery))
++		return "reshape";
++	if (test_bit(MD_RECOVERY_CHECK, &mddev->recovery))
++		return "check";
++	if (test_bit(MD_RECOVERY_SYNC, &mddev->recovery))
++		return "resync";
++	return "recovery";
++}
++
+ static int status_resync(struct seq_file *seq, struct mddev *mddev)
+ {
+ 	sector_t max_sectors, resync, res;
+@@ -8953,7 +8965,7 @@ static int status_resync(struct seq_file *seq, struct mddev *mddev)
+ 		return 0;
+ 	}
+ 	if (resync < MD_RESYNC_ACTIVE) {
+-		seq_printf(seq, "\tresync=DELAYED");
++		seq_printf(seq, "\t%s=DELAYED", status_resync_name(mddev));
+ 		return 1;
+ 	}
+ 
+@@ -8983,12 +8995,7 @@ static int status_resync(struct seq_file *seq, struct mddev *mddev)
+ 		seq_printf(seq, "] ");
+ 	}
+ 	seq_printf(seq, " %s =%3u.%u%% (%llu/%llu)",
+-		   (test_bit(MD_RECOVERY_RESHAPE, &mddev->recovery)?
+-		    "reshape" :
+-		    (test_bit(MD_RECOVERY_CHECK, &mddev->recovery)?
+-		     "check" :
+-		     (test_bit(MD_RECOVERY_SYNC, &mddev->recovery) ?
+-		      "resync" : "recovery"))),
++		   status_resync_name(mddev),
+ 		   per_milli/10, per_milli % 10,
+ 		   (unsigned long long) resync/2,
+ 		   (unsigned long long) max_sectors/2);
+-- 
+2.54.0 (Apple Git-157)
+

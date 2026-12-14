@@ -1,0 +1,42 @@
+From 931730292682c8ed3cbd8b8d08c0120002f578f8 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 00:33:28 +0900
+Subject: [PATCH 3/5] md: keep MD_FEATURE_RAID0_LAYOUT when rewriting a 1.x
+ superblock
+
+super_1_validate() sets the layout of a RAID0 array to -1 unless the
+superblock carries MD_FEATURE_RAID0_LAYOUT, but super_1_sync() clears
+feature_map and never sets that flag again.  The first superblock
+update the kernel makes therefore drops it, and a multi-zone array
+that was created with an explicit layout no longer assembles unless
+raid0.default_layout is set.
+
+Set the flag again whenever the layout is not -1.
+
+Fixes: 33f2c35a54df ("md: add feature flag MD_FEATURE_RAID0_LAYOUT")
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/md.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index 955f34e3b55c..e66d01aaabd7 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -2261,6 +2261,13 @@ static void super_1_sync(struct mddev *mddev, struct md_rdev *rdev)
+ 		sb->feature_map = cpu_to_le32(MD_FEATURE_BITMAP_OFFSET);
+ 	}
+ 
++	/*
++	 * super_1_validate() sets the layout to -1 when the flag is absent,
++	 * so a layout other than -1 came with the flag and must keep it.
++	 */
++	if (mddev->level == 0 && mddev->layout != -1)
++		sb->feature_map |= cpu_to_le32(MD_FEATURE_RAID0_LAYOUT);
++
+ 	if (rdev->raid_disk >= 0 && !test_bit(Journal, &rdev->flags) &&
+ 	    !test_bit(In_sync, &rdev->flags)) {
+ 		sb->feature_map |=
+-- 
+2.54.0 (Apple Git-157)
+

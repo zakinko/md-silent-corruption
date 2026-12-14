@@ -26,3 +26,10 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+- multi-zone RAID0 with an explicit layout: a superblock rewrite by the
+  kernel keeps MD_FEATURE_RAID0_LAYOUT, and the array assembles again.
+- two RAID1 arrays on partitions of the same disks: the check queued
+  behind the other reads `check=DELAYED` in /proc/mdstat.
+- RAID10 near and far: serialize_policy is off by default, can be
+  switched on, and overlapping writes from several writers finish with
+  the copies equal.
