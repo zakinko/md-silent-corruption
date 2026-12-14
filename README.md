@@ -19,10 +19,28 @@ odd one out, although three of them agreed.
 - `.github/workflows/test.yml` — builds the patched kernel and runs the test
   under QEMU with KVM.
 
+## This branch: unraid-layout
+
+A RAID5/RAID6 layout (40, `parity-last-disk` in mdadm) in which each data
+device is one whole column of the array, with parity on the last devices,
+so that each data device can carry a filesystem of its own, as Unraid
+arrays do.  Data devices may be smaller than the rest; the tail of a short
+column is zero.  `md/columns` lists the columns; the test maps each one
+with dm-linear.  `mdadm-patches/` holds the mdadm side, against the
+commit in `ci/MDADM_BASE`.
+
 ## Test cases
 
-- four-way mirror, no corruption: every counter stays at zero.
-- four-way mirror, one member corrupting writes: only that member is
-  charged, and the log names it.
-- two-way mirror, one member corrupting writes: both members are charged,
-  since there is no majority.
+For RAID5 (vda, short vdb, parity vdc) and RAID6 (Q on vdd):
+
+- create with a short data member; md/columns gives both columns.
+- an ext2 filesystem on each column; column 1 also mounts straight off
+  vdb without md.
+- reading column 1 reads vdb and no other device (`/sys/block/*/stat`).
+- past the short column: zeros on read, error on write.
+- check finds no mismatch; reshape, layout change and resize are refused.
+- fail vda, read and write column 0 from parity, rebuild onto a spare,
+  check again, read through the rebuilt member.
+- control: changing column 1 under md makes check count a mismatch;
+  `parity-last` stripes a read over both data devices and is cut to the
+  short member.

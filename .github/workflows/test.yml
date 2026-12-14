@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - 'patches/**'
+      - 'mdadm-patches/**'
       - 'ci/**'
       - '.github/workflows/test.yml'
   pull_request:
     paths:
       - 'patches/**'
+      - 'mdadm-patches/**'
       - 'ci/**'
       - '.github/workflows/test.yml'
   workflow_dispatch:
@@ -29,11 +31,6 @@ jobs:
           - name: all-patches
             patches: '*'
             expect_fail: ''
-          # without the repair patch, repair copies from the bad first
-          # member; the test has to catch that
-          - name: without-repair-fix
-            patches: '0001-*'
-            expect_fail: four-way-first-bad-repair
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +40,8 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
             build-essential bc bison flex libelf-dev libssl-dev cpio \
-            busybox-static mdadm dmsetup qemu-system-x86 ccache
+            busybox-static mdadm dmsetup qemu-system-x86 ccache \
+            libudev-dev pkg-config
           sudo chmod 666 /dev/kvm || true
 
       - name: Fetch upstream at the pinned base
@@ -83,7 +81,20 @@ jobs:
           make -s -j"$(nproc)" CC="ccache gcc" bzImage
           ls -l arch/x86/boot/bzImage
 
+      - name: Build mdadm with the patches
+        run: |
+          git init -q mdadm
+          cd mdadm
+          git remote add origin https://github.com/md-raid-utilities/mdadm.git
+          git fetch -q --depth 1 origin "$(cat ../ci/MDADM_BASE)"
+          git checkout -q FETCH_HEAD
+          git -c user.name=ci -c user.email=ci@localhost am -q ../mdadm-patches/*.patch
+          make -s -j"$(nproc)" CXFLAGS=-Werror mdadm
+          ./mdadm --version
+
       - name: Build initramfs
+        env:
+          MDADM: mdadm/mdadm
         run: sh ci/build-initramfs.sh initramfs.cpio.gz
 
       - name: Run tests in QEMU

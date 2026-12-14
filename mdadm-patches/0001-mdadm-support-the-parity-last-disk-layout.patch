@@ -1,0 +1,159 @@
+From 70b106276cf5083afb2e83781c0a728ba34e8ccb Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 01:03:35 +0900
+Subject: [PATCH] mdadm: support the parity-last-disk layout
+
+The kernel gained layout 40 for RAID5 and RAID6: parity on the last
+devices and each data device one whole column of the array, so that it
+can carry a filesystem of its own.  A data device may be smaller than
+the others; the kernel treats the rest of its column as zero.
+
+Name the layout parity-last-disk.  Let --create take a data device that
+is smaller than the component size without letting it set that size,
+and let such a device load its superblock.  Refuse any --grow that would
+reshape or convert the array, which the kernel cannot do.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Create.c   |  8 ++++++++
+ Grow.c     | 14 ++++++++++++++
+ maps.c     |  4 ++++
+ mdadm.8.in | 12 ++++++++++++
+ mdadm.h    | 16 ++++++++++++++++
+ super1.c   |  4 ++++
+ 6 files changed, 58 insertions(+)
+
+diff --git a/Create.c b/Create.c
+index 11deabae..94ff7df9 100644
+--- a/Create.c
++++ b/Create.c
+@@ -854,6 +854,14 @@ int Create(struct supertype *st, struct mddev_ident *ident, int subdevs,
+ 			continue;
+ 		}
+ 
++		/* a short data column is fine, but sets no size */
++		if (short_column_ok(s->level, s->layout, s->raiddisks, dnum)) {
++			if (maxdisc == NULL || freesize > maxsize) {
++				maxdisc = dname;
++				maxsize = freesize;
++			}
++			goto skip_size_check;
++		}
+ 		if (s->size && freesize < s->size) {
+ 			pr_err("%s is smaller than given size. %lluK < %lluK + metadata\n",
+ 				dname, freesize, s->size);
+diff --git a/Grow.c b/Grow.c
+index 1fef4f7d..ad5acb34 100644
+--- a/Grow.c
++++ b/Grow.c
+@@ -1282,6 +1282,20 @@ char *analyse_change(char *devname, struct mdinfo *info, struct reshape *re)
+ 	if (info->new_level == UnSet)
+ 		info->new_level = info->array.level;
+ 
++	/* The kernel cannot move a whole-disk column, so it has no reshape
++	 * to or from that layout.
++	 */
++	if (info->array.layout == ALGORITHM_PARITY_N_DISK ||
++	    info->new_layout == ALGORITHM_PARITY_N_DISK) {
++		if (info->new_level != info->array.level ||
++		    (info->new_layout != UnSet &&
++		     info->new_layout != info->array.layout) ||
++		    (info->delta_disks != UnSet && info->delta_disks != 0) ||
++		    (info->new_chunk &&
++		     info->new_chunk != info->array.chunk_size))
++			return "Cannot reshape or convert an array with the parity-last-disk layout";
++	}
++
+ 	if (info->new_chunk)
+ 		switch (info->new_level) {
+ 		case 0:
+diff --git a/maps.c b/maps.c
+index 2181b4ac..430a20f5 100644
+--- a/maps.c
++++ b/maps.c
+@@ -44,6 +44,8 @@ mapping_t r5layout[] = {
+ 	{ "ddf-N-restart", ALGORITHM_LEFT_ASYMMETRIC},
+ 	{ "ddf-N-continue", ALGORITHM_LEFT_SYMMETRIC},
+ 
++	{ "parity-last-disk", ALGORITHM_PARITY_N_DISK},
++
+ 	{ NULL, UnSet }
+ };
+ mapping_t r6layout[] = {
+@@ -70,6 +72,8 @@ mapping_t r6layout[] = {
+ 	{ "right-symmetric-6", ALGORITHM_RIGHT_SYMMETRIC_6},
+ 	{ "parity-first-6", ALGORITHM_PARITY_0_6},
+ 
++	{ "parity-last-disk", ALGORITHM_PARITY_N_DISK},
++
+ 	{ NULL, UnSet }
+ };
+ 
+diff --git a/mdadm.8.in b/mdadm.8.in
+index fa13a8a4..f47012bf 100644
+--- a/mdadm.8.in
++++ b/mdadm.8.in
+@@ -629,6 +629,18 @@ These layouts are:
+ and
+ .BR parity\-first\-6 .
+ 
++For RAID5 and RAID6, the layout
++.B parity\-last\-disk
++keeps parity on the last one or two devices, as
++.B parity\-last
++does, but makes the chunk the whole device: each data device holds one
++contiguous part of the array, and can carry a filesystem of its own that
++is read from that device alone.  The kernel lists the parts in
++.IR md/columns .
++Data devices may be smaller than the others; the rest of such a part is
++zero and cannot be written.  A device added later must be full size.
++The array cannot be reshaped or converted to another layout.
++
+ When setting the failure mode for level
+ .I faulty,
+ the options are:
+diff --git a/mdadm.h b/mdadm.h
+index e61f65e5..acf4e7b6 100644
+--- a/mdadm.h
++++ b/mdadm.h
+@@ -1903,6 +1903,22 @@ enum r0layout {
+ #define ALGORITHM_PARITY_0_6		20
+ #define ALGORITHM_PARITY_N_6		ALGORITHM_PARITY_N
+ 
++/* RAID5 and RAID6: parity on the last devices, and the chunk is the whole
++ * member, so that each data device holds a filesystem of its own.  Data
++ * devices may be smaller than the component size; the kernel treats the
++ * rest of such a column as zero.
++ */
++#define ALGORITHM_PARITY_N_DISK		40
++
++/* Is slot @role a data device that may be smaller than the array? */
++static inline bool short_column_ok(int level, int layout, int raid_disks,
++				   int role)
++{
++	return (level == 5 || level == 6) &&
++	       layout == ALGORITHM_PARITY_N_DISK &&
++	       role >= 0 && role < raid_disks - (level == 6 ? 2 : 1);
++}
++
+ /* Define PATH_MAX in case we don't use glibc or standard library does
+  * not have PATH_MAX defined. Assume max path length is 4K characters.
+  */
+diff --git a/super1.c b/super1.c
+index 05dbb532..171b8a1b 100644
+--- a/super1.c
++++ b/super1.c
+@@ -2255,6 +2255,10 @@ static int load_super1(struct supertype *st, int fd, char *devname)
+ 	if (st->minor_version >= 1 &&
+ 	    st->ignore_hw_compat == 0 &&
+ 	    ((role_from_sb(super) != MD_DISK_ROLE_JOURNAL &&
++	      !short_column_ok(__le32_to_cpu(super->level),
++			       __le32_to_cpu(super->layout),
++			       __le32_to_cpu(super->raid_disks),
++			       role_from_sb(super)) &&
+ 	      dsize < (__le64_to_cpu(super->data_offset) +
+ 		       __le64_to_cpu(super->size))) ||
+ 	     dsize < (__le64_to_cpu(super->data_offset) +
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,421 @@
+From a524e500e04fc121e5536917d079ef1c36d948f3 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 01:01:54 +0900
+Subject: [PATCH] md/raid5: add a layout whose data chunk is the whole member
+
+Some setups want each data disk to hold a filesystem of its own, with
+parity on dedicated disks: a read touches one disk, the others may stay
+spun down, and losing more disks than there is parity loses only the
+data on those disks.  Layout 40 gives RAID5 and RAID6 that shape: parity
+as in ALGORITHM_PARITY_N, and data device i holds array sectors i *
+dev_sectors onwards.  A data device smaller than dev_sectors is a short
+column whose tail reads as zero, counts as zero in parity and cannot be
+written.  md/columns lists the columns so that userspace can map each
+one to a block device.  There is no reshape to or from the layout.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid5.c | 213 +++++++++++++++++++++++++++++++++++++++++++++
+ drivers/md/raid5.h |  20 ++++-
+ 2 files changed, 230 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 37f660764bcd..cc6e78a9a99b 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -2992,6 +2992,11 @@ static void raid5_error(struct mddev *mddev, struct md_rdev *rdev)
+ 	r5c_update_on_rdev_error(mddev, rdev);
+ }
+ 
++static inline bool raid5_whole_disk(struct r5conf *conf)
++{
++	return conf->level != 4 && conf->algorithm == ALGORITHM_PARITY_N_DISK;
++}
++
+ /*
+  * Input: a 'big' sector number,
+  * Output: index of the data and parity disk, and the sector # in them.
+@@ -3014,6 +3019,22 @@ sector_t raid5_compute_sector(struct r5conf *conf, sector_t r_sector,
+ 				  : conf->raid_disks;
+ 	int data_disks = raid_disks - conf->max_degraded;
+ 
++	if (conf->level != 4 && algorithm == ALGORITHM_PARITY_N_DISK) {
++		/* the chunk is the whole member; dev_sectors may not fit
++		 * in the 32 bit divisor sector_div() takes
++		 */
++		u64 offset;
++
++		*dd_idx = div64_u64_rem(r_sector, conf->mddev->dev_sectors,
++					&offset);
++		if (sh) {
++			sh->pd_idx = data_disks;
++			sh->qd_idx = conf->level == 6 ? data_disks + 1 : -1;
++			sh->ddf_layout = 0;
++		}
++		return offset;
++	}
++
+ 	/* First compute the information on this sector */
+ 
+ 	/*
+@@ -3220,6 +3241,11 @@ sector_t raid5_compute_blocknr(struct stripe_head *sh, int i, int previous)
+ 
+ 	if (i == sh->pd_idx)
+ 		return 0;
++	if (conf->level != 4 && algorithm == ALGORITHM_PARITY_N_DISK) {
++		if (i == sh->qd_idx)
++			return 0;
++		return (sector_t)i * conf->mddev->dev_sectors + sh->sector;
++	}
+ 	switch(conf->level) {
+ 	case 4: break;
+ 	case 5:
+@@ -4756,6 +4782,24 @@ static void analyse_stripe(struct stripe_head *sh, struct stripe_head_state *s)
+ 		    !test_bit(STRIPE_BIOFILL_RUN, &sh->state))
+ 			set_bit(R5_Wantfill, &dev->flags);
+ 
++		/*
++		 * Past the end of a short column there is no device: the
++		 * block is zero, in sync, and never read or written.
++		 * raid5_make_request() keeps user I/O out of it.
++		 */
++		if (unlikely(raid5_whole_disk(conf)) &&
++		    i != sh->pd_idx && i != sh->qd_idx &&
++		    sh->sector >= conf->disks[i].col_sectors) {
++			if (!test_bit(R5_UPTODATE, &dev->flags)) {
++				memzero_page(dev->page, dev->offset,
++					     RAID5_STRIPE_SIZE(conf));
++				set_bit(R5_UPTODATE, &dev->flags);
++			}
++			set_bit(R5_Insync, &dev->flags);
++			s->uptodate++;
++			continue;
++		}
++
+ 		/* now count some things */
+ 		if (test_bit(R5_LOCKED, &dev->flags))
+ 			s->locked++;
+@@ -6065,6 +6109,25 @@ static void raid5_bitmap_sector_map(struct mddev *mddev, sector_t *offset,
+ 	int sectors_per_chunk;
+ 	int dd_idx;
+ 
++	if (raid5_whole_disk(conf)) {
++		/* one column maps to one range; more than one may cover
++		 * any row
++		 */
++		u64 first, last;
++
++		if (!*sectors)
++			return;
++		if (div64_u64_rem(start, mddev->dev_sectors, &first) !=
++		    div64_u64_rem(end - 1, mddev->dev_sectors, &last)) {
++			*offset = 0;
++			*sectors = mddev->dev_sectors;
++		} else {
++			*offset = first;
++			*sectors = last + 1 - first;
++		}
++		return;
++	}
++
+ 	if (previous)
+ 		sectors_per_chunk = conf->prev_chunk_sectors *
+ 			(conf->previous_raid_disks - conf->max_degraded);
+@@ -6238,6 +6301,9 @@ static sector_t raid5_bio_lowest_chunk_sector(struct r5conf *conf,
+ 	sector_t r_sector = bi->bi_iter.bi_sector & ~((sector_t)RAID5_STRIPE_SECTORS(conf)-1);
+ 	sector_t sector;
+ 
++	if (raid5_whole_disk(conf))
++		return r_sector;
++
+ 	/* We pass in fake stripe_head to get back parity disk numbers */
+ 	sector = raid5_compute_sector(conf, r_sector, 0, &dd_idx, &sh);
+ 	chunk_offset = sector_div(sector, sectors_per_chunk);
+@@ -6255,6 +6321,43 @@ static sector_t raid5_bio_lowest_chunk_sector(struct r5conf *conf,
+ 	return r_sector + sectors_per_chunk - chunk_offset;
+ }
+ 
++/*
++ * ALGORITHM_PARITY_N_DISK: keep I/O out of the part of a short column
++ * that no device backs.  Reads there return zeros, as parity counts them;
++ * writes fail.  A bio that crosses the boundary is split at it.
++ */
++static struct bio *raid5_whole_disk_bound(struct mddev *mddev,
++					  struct bio *bi)
++{
++	struct r5conf *conf = mddev->private;
++	sector_t col = mddev->dev_sectors;
++	sector_t live, end;
++	u64 offset, i;
++
++	i = div64_u64_rem(bi->bi_iter.bi_sector, col, &offset);
++	if (i >= conf->raid_disks - conf->max_degraded) {
++		bio_io_error(bi);
++		return NULL;
++	}
++	live = READ_ONCE(conf->disks[i].col_sectors);
++	if (offset < live && live == col)
++		return bi;
++	end = offset < live ? live : col;
++	if (offset + bio_sectors(bi) > end) {
++		bi = bio_submit_split_bioset(bi, end - offset, &conf->bio_split);
++		if (!bi)
++			return NULL;
++	}
++	if (offset < live)
++		return bi;
++	if (bio_data_dir(bi) == READ) {
++		zero_fill_bio(bi);
++		bio_endio(bi);
++	} else
++		bio_io_error(bi);
++	return NULL;
++}
++
+ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
+ {
+ 	DEFINE_WAIT_FUNC(wait, woken_wake_function);
+@@ -6280,6 +6383,17 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
+ 		/* ret == -EAGAIN, fallback */
+ 	}
+ 
++	if (raid5_whole_disk(conf) && bio_sectors(bi)) {
++		/* a discard of a row would hit every column */
++		if (bio_op(bi) == REQ_OP_DISCARD) {
++			bio_endio(bi);
++			return true;
++		}
++		bi = raid5_whole_disk_bound(mddev, bi);
++		if (!bi)
++			return true;
++	}
++
+ 	md_write_start(mddev, bi);
+ 	/*
+ 	 * If array is degraded, better not do chunk aligned read because
+@@ -7449,6 +7563,30 @@ raid5_group_thread_cnt = __ATTR(group_thread_cnt, S_IRUGO | S_IWUSR,
+ 				raid5_show_group_thread_cnt,
+ 				raid5_store_group_thread_cnt);
+ 
++/* ALGORITHM_PARITY_N_DISK: "start sectors" of each data column, for
++ * userspace to map each one to a block device of its own
++ */
++static ssize_t
++raid5_show_columns(struct mddev *mddev, char *page)
++{
++	struct r5conf *conf;
++	int i, ret = 0;
++
++	spin_lock(&mddev->lock);
++	conf = mddev->private;
++	if (conf && raid5_whole_disk(conf))
++		for (i = 0; i < conf->raid_disks - conf->max_degraded; i++)
++			ret += sysfs_emit_at(page, ret, "%llu %llu\n",
++				(unsigned long long)i * mddev->dev_sectors,
++				(unsigned long long)
++				READ_ONCE(conf->disks[i].col_sectors));
++	spin_unlock(&mddev->lock);
++	return ret;
++}
++
++static struct md_sysfs_entry
++raid5_columns = __ATTR(columns, S_IRUGO, raid5_show_columns, NULL);
++
+ static struct attribute *raid5_attrs[] =  {
+ 	&raid5_stripecache_size.attr,
+ 	&raid5_stripecache_active.attr,
+@@ -7459,6 +7597,7 @@ static struct attribute *raid5_attrs[] =  {
+ 	&raid5_stripe_size.attr,
+ 	&r5c_journal_mode.attr,
+ 	&ppl_write_hint.attr,
++	&raid5_columns.attr,
+ 	NULL,
+ };
+ static const struct attribute_group raid5_attrs_group = {
+@@ -8002,6 +8141,8 @@ static int raid5_set_limits(struct mddev *mddev)
+ 	lim.logical_block_size = mddev->logical_block_size;
+ 	lim.io_min = mddev->chunk_sectors << 9;
+ 	lim.io_opt = lim.io_min * (conf->raid_disks - conf->max_degraded);
++	if (raid5_whole_disk(conf))
++		lim.io_opt = lim.io_min;
+ 	lim.chunk_sectors = lim.io_opt >> 9;
+ 	lim.features |= BLK_FEAT_RAID_PARTIAL_STRIPES_EXPENSIVE;
+ 	lim.discard_granularity = stripe;
+@@ -8027,6 +8168,10 @@ static int raid5_set_limits(struct mddev *mddev)
+ 	if ((lim.max_hw_sectors << 9) < lim.io_opt)
+ 		lim.max_hw_sectors = lim.io_opt >> 9;
+ 	lim.max_hw_discard_sectors = UINT_MAX;
++	if (raid5_whole_disk(conf)) {
++		conf->raid5_discard_unsupported = true;
++		lim.max_hw_discard_sectors = 0;
++	}
+ 
+ 	/* No restrictions on the number of segments in the request */
+ 	lim.max_segments = USHRT_MAX;
+@@ -8034,6 +8179,43 @@ static int raid5_set_limits(struct mddev *mddev)
+ 	return queue_limits_set(mddev->gendisk->queue, &lim);
+ }
+ 
++/*
++ * ALGORITHM_PARITY_N_DISK: data devices may be smaller than dev_sectors,
++ * parity devices may not.  The array keeps no record of a column's size
++ * apart from its device, so a column whose device is missing is taken at
++ * full size: parity treated its tail as zero, and so will a rebuild.
++ */
++static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
++{
++	int data_disks = conf->raid_disks - conf->max_degraded;
++	int i;
++
++	if (mddev->reshape_position != MaxSector ||
++	    test_bit(MD_HAS_JOURNAL, &mddev->flags) ||
++	    test_bit(MD_HAS_PPL, &mddev->flags) ||
++	    mddev->bitmap_id == ID_LLBITMAP) {
++		pr_warn("md/raid:%s: whole-disk layout supports no reshape, journal, PPL or llbitmap\n",
++			mdname(mddev));
++		return -EINVAL;
++	}
++	for (i = 0; i < conf->raid_disks; i++) {
++		struct md_rdev *rdev = conf->disks[i].rdev;
++		sector_t live = mddev->dev_sectors;
++
++		if (rdev && rdev->sectors < live) {
++			if (i >= data_disks) {
++				pr_warn("md/raid:%s: parity device %pg is smaller than the array\n",
++					mdname(mddev), rdev->bdev);
++				return -EINVAL;
++			}
++			live = rdev->sectors &
++				~((sector_t)mddev->chunk_sectors - 1);
++		}
++		conf->disks[i].col_sectors = live;
++	}
++	return 0;
++}
++
+ static int raid5_run(struct mddev *mddev)
+ {
+ 	struct r5conf *conf;
+@@ -8272,6 +8454,13 @@ static int raid5_run(struct mddev *mddev)
+ 	}
+ 	mddev->resync_max_sectors = mddev->dev_sectors;
+ 
++	if (raid5_whole_disk(conf)) {
++		ret = raid5_whole_disk_setup(mddev, conf);
++		if (ret)
++			goto abort;
++		ret = -EIO;
++	}
++
+ 	if (mddev->degraded > dirty_parity_disks &&
+ 	    mddev->resync_offset != MaxSector) {
+ 		if (test_bit(MD_HAS_PPL, &mddev->flags))
+@@ -8561,6 +8750,9 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+ 			rdev->raid_disk = disk;
+ 			if (rdev->saved_raid_disk != disk)
+ 				conf->fullsync = 1;
++			/* md_add_new_disk() let in only a full-size device */
++			if (raid5_whole_disk(conf))
++				WRITE_ONCE(p->col_sectors, mddev->dev_sectors);
+ 			WRITE_ONCE(p->rdev, rdev);
+ 
+ 			err = log_modify(conf, rdev, true);
+@@ -8605,6 +8797,9 @@ static int raid5_resize(struct mddev *mddev, sector_t sectors)
+ 	sectors &= ~((sector_t)conf->chunk_sectors - 1);
+ 	if (!sectors)
+ 		return -EINVAL;
++	/* the size is the stride between columns */
++	if (raid5_whole_disk(conf) && sectors != mddev->dev_sectors)
++		return -EINVAL;
+ 	newsize = raid5_size(mddev, sectors, mddev->raid_disks);
+ 	if (mddev->external_size &&
+ 	    mddev->array_sectors > newsize)
+@@ -9036,6 +9231,20 @@ static void *raid5_takeover_raid6(struct mddev *mddev)
+ 	return setup_conf(mddev);
+ }
+ 
++/* Neither reshape nor a layout change can keep each column on its own
++ * device, so refuse any change to or from ALGORITHM_PARITY_N_DISK.
++ */
++static bool whole_disk_change(struct mddev *mddev)
++{
++	if (mddev->layout != ALGORITHM_PARITY_N_DISK &&
++	    mddev->new_layout != ALGORITHM_PARITY_N_DISK)
++		return false;
++	return mddev->new_layout != mddev->layout ||
++		mddev->delta_disks != 0 ||
++		(mddev->new_chunk_sectors &&
++		 mddev->new_chunk_sectors != mddev->chunk_sectors);
++}
++
+ static int raid5_check_reshape(struct mddev *mddev)
+ {
+ 	/* For a 2-drive array, the layout and chunk size can be changed
+@@ -9046,6 +9255,8 @@ static int raid5_check_reshape(struct mddev *mddev)
+ 	struct r5conf *conf = mddev->private;
+ 	int new_chunk = mddev->new_chunk_sectors;
+ 
++	if (mddev->level != 4 && whole_disk_change(mddev))
++		return -EINVAL;
+ 	if (mddev->new_layout >= 0 && !algorithm_valid_raid5(mddev->new_layout))
+ 		return -EINVAL;
+ 	if (new_chunk > 0) {
+@@ -9080,6 +9291,8 @@ static int raid6_check_reshape(struct mddev *mddev)
+ {
+ 	int new_chunk = mddev->new_chunk_sectors;
+ 
++	if (whole_disk_change(mddev))
++		return -EINVAL;
+ 	if (mddev->new_layout >= 0 && !algorithm_valid_raid6(mddev->new_layout))
+ 		return -EINVAL;
+ 	if (new_chunk > 0) {
+diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
+index 1a61b474fc22..1de05ce3b2ee 100644
+--- a/drivers/md/raid5.h
++++ b/drivers/md/raid5.h
+@@ -473,6 +473,8 @@ struct disk_info {
+ 	struct md_rdev	*rdev;
+ 	struct md_rdev	*replacement;
+ 	struct page	*extra_page; /* extra page to use in prexor */
++	sector_t	col_sectors; /* ALGORITHM_PARITY_N_DISK: live part
++				      * of this data column */
+ };
+ 
+ /*
+@@ -766,10 +768,20 @@ static inline struct bio *r5_next_bio(struct r5conf *conf, struct bio *bio, sect
+ #define ALGORITHM_PARITY_0_6		20
+ #define ALGORITHM_PARITY_N_6		ALGORITHM_PARITY_N
+ 
++/* P, or P and Q, on the last devices as in ALGORITHM_PARITY_N, but the
++ * chunk is the whole member: data device i holds array sectors
++ * [i * dev_sectors, (i + 1) * dev_sectors) in order, so each data device
++ * can carry a filesystem of its own and a read touches only that device.
++ * A data device smaller than dev_sectors is a short column: the part past
++ * its end reads as zero, takes part in parity as zero and cannot be
++ * written.  Valid for RAID5 and RAID6; there is no reshape to or from it.
++ */
++#define ALGORITHM_PARITY_N_DISK		40
++
+ static inline int algorithm_valid_raid5(int layout)
+ {
+-	return (layout >= 0) &&
+-		(layout <= 5);
++	return (layout >= 0 && layout <= 5) ||
++		layout == ALGORITHM_PARITY_N_DISK;
+ }
+ static inline int algorithm_valid_raid6(int layout)
+ {
+@@ -777,7 +789,9 @@ static inline int algorithm_valid_raid6(int layout)
+ 		||
+ 		(layout >= 8 && layout <= 10)
+ 		||
+-		(layout >= 16 && layout <= 20);
++		(layout >= 16 && layout <= 20)
++		||
++		layout == ALGORITHM_PARITY_N_DISK;
+ }
+ 
+ static inline int algorithm_is_DDF(int layout)
+-- 
+2.54.0 (Apple Git-157)
+

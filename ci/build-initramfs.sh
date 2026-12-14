@@ -14,7 +14,7 @@ for a in $("$root/bin/busybox" --list); do
 done
 
 # mdadm and dmsetup are dynamically linked; bring their libraries along
-for b in "$(command -v mdadm)" "$(command -v dmsetup)"; do
+for b in "${MDADM:-$(command -v mdadm)}" "$(command -v dmsetup)"; do
 	cp "$b" "$root/sbin/"
 	ldd "$b" | awk '/=>/ {print $3} /ld-linux/ {print $1}' | while read -r lib; do
 		[ -f "$lib" ] || continue

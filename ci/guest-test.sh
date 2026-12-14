@@ -1,56 +1,12 @@
 #!/bin/sh
-# Runs inside the QEMU guest as part of /init.  Four virtio disks,
-# /dev/vda../dev/vdd, each starting out zeroed.
+# Runs inside the QEMU guest as part of /init.  Five zeroed virtio disks:
+# vda, vdc, vdd, vde are 64 MiB, vdb is 40 MiB.
 #
-# A dm-flakey device stands in for a drive that writes wrong data without
-# reporting an error: while "bad" it replaces byte 22 of every write with
-# 0x40, which on zeroed data sets bit 6, much like the drive this was
-# found on.  The array is created and the check is run with the device
-# passing writes through unchanged, so that only data, not the md
-# superblock, is corrupted.
+# The parity-last-disk layout (40) makes each data device one column of
+# the array.  Each column gets a block device of its own from md/columns
+# and dm-linear, and a filesystem of its own.
 
 fails=0
-SECTORS=$(cat /sys/block/vdd/size)
-
-dm_table() {	# name dev mode
-	if [ "$3" = bad ]; then
-		echo "0 $SECTORS flakey $2 0 0 86400 5 corrupt_bio_byte 22 w 64 0"
-	else
-		echo "0 $SECTORS linear $2 0"
-	fi
-}
-
-# There is no udev in the guest: do not wait for it, and find the node
-# through sysfs instead of /dev/mapper.
-dm_set() {	# name dev mode
-	dm_table "$1" "$2" "$3" | dmsetup reload --noudevsync "$1" &&
-		dmsetup resume --noudevsync "$1"
-}
-
-dm_node() {	# name -> dm-N
-	for d in /sys/block/dm-*; do
-		[ "$(cat $d/dm/name)" = "$1" ] && { echo "${d##*/}"; return; }
-	done
-}
-
-check_array() {	# md [action]
-	action=${2:-check}
-	echo $action > /sys/block/$1/md/sync_action
-	sleep 1
-	n=0
-	while [ "$(cat /sys/block/$1/md/sync_action)" != idle ]; do
-		n=$((n + 1))
-		[ $n -gt 300 ] && { echo "TIMEOUT waiting for check on $1"; return 1; }
-		sleep 1
-	done
-	# it ran: last_sync_action says so, not just "idle"
-	[ "$(cat /sys/block/$1/md/last_sync_action)" = $action ] ||
-		{ echo "$action did not run on $1"; return 1; }
-}
-
-dev_cnt() {	# md member-name
-	cat /sys/block/$1/md/dev-$2/mismatch_cnt
-}
 
 expect() {	# description condition-result
 	if [ "$2" = 0 ]; then
@@ -61,105 +17,254 @@ expect() {	# description condition-result
 	fi
 }
 
-member_sum() {	# md member-name: md5 of the 16 MiB written, read from the member
-	off=$(cat /sys/block/$1/md/dev-$2/offset)
-	dd if=/dev/$2 bs=512 skip=$off count=32768 2>/dev/null | md5sum | cut -d" " -f1
+ok() { [ "$@" ]; echo $?; }
+
+wait_idle() {	# md
+	sleep 2
+	n=0
+	while [ "$(cat /sys/block/$1/md/sync_action)" != idle ]; do
+		n=$((n + 1))
+		[ $n -gt 600 ] && { echo "TIMEOUT waiting for $1"; return 1; }
+		sleep 1
+	done
+}
+
+check_array() {	# md
+	echo check > /sys/block/$1/md/sync_action
+	wait_idle $1 &&
+		[ "$(cat /sys/block/$1/md/last_sync_action)" = check ]
 }
 
 wipe() {
 	for d in "$@"; do
-		dd if=/dev/zero of=$d bs=1M count=8 2>/dev/null
+		dd if=/dev/zero of=$d bs=1M count=4 2>/dev/null
 		mdadm --zero-superblock $d 2>/dev/null
 	done
 }
 
-run_case() {	# name ndisks corrupt(yes|no)
-	name=$1 ndisks=$2 corrupt=$3
-	echo "=== $name"
-	dmsetup create --noudevsync bad --table "$(dm_table bad /dev/vdd good)"
-	bad=$(dm_node bad)
-	case $ndisks in
-	4f) members="/dev/$bad /dev/vda /dev/vdb /dev/vdc"; ndisks=4 ;;
-	4) members="/dev/vda /dev/vdb /dev/vdc /dev/$bad" ;;
-	2) members="/dev/vda /dev/$bad" ;;
-	esac
-	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=$ndisks \
-		--metadata=1.2 --bitmap=none --assume-clean $members || {
-		expect "$name: create array" 1; dmsetup remove --noudevsync bad; return; }
+reads() {	# disk: read requests completed
+	set -- $(cat /sys/block/$1/stat)
+	echo $1
+}
 
-	[ "$corrupt" = yes ] && dm_set bad /dev/vdd bad
-	dd if=/dev/zero of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
+# dm-linear device per column, named col0, col1, ...
+map_columns() {	# md
+	i=0
+	while read -r start len; do
+		dmsetup create --noudevsync col$i \
+			--table "0 $len linear /dev/$1 $start" || return 1
+		i=$((i + 1))
+	done < /sys/block/$1/md/columns
+}
+
+unmap_columns() {
+	for i in 0 1 2; do
+		dmsetup remove --noudevsync col$i 2>/dev/null
+	done
+}
+
+dm_node() {	# name -> dm-N
+	for d in /sys/block/dm-*; do
+		[ "$(cat $d/dm/name)" = "$1" ] && { echo "${d##*/}"; return; }
+	done
+}
+
+fill() {	# column-index: filesystem with one file of its own
+	mke2fs -q /dev/$(dm_node col$1) >/dev/null 2>&1 || return 1
+	mkdir -p /mnt/c$1
+	mount -t ext2 /dev/$(dm_node col$1) /mnt/c$1 || return 1
+	dd if=/dev/urandom of=/mnt/c$1/f bs=64k count=64 2>/dev/null
+	md5sum < /mnt/c$1/f | cut -d" " -f1 > /run/sum$1
+	umount /mnt/c$1
+}
+
+verify() {	# column-index: file reads back
+	mount -t ext2 -o ro /dev/$(dm_node col$1) /mnt/c$1 2>/dev/null || return 1
+	echo 3 > /proc/sys/vm/drop_caches
+	s=$(md5sum < /mnt/c$1/f | cut -d" " -f1)
+	umount /mnt/c$1
+	[ "$s" = "$(cat /run/sum$1)" ]
+}
+
+whole_case() {	# level
+	lvl=$1
+	if [ $lvl = 5 ]; then
+		members="/dev/vda /dev/vdb /dev/vdc" spare=/dev/vdd n=3
+	else
+		members="/dev/vda /dev/vdb /dev/vdc /dev/vdd" spare=/dev/vde n=4
+	fi
+	name=raid$lvl
+	echo "=== $name parity-last-disk: $members"
+	mdadm --create /dev/md0 --run --quiet --level=$lvl --raid-devices=$n \
+		--layout=parity-last-disk --chunk=64 --metadata=1.2 \
+		--bitmap=internal $members ||
+		{ expect "$name: create with a short data member" 1; return; }
+	wait_idle md0
+	expect "$name: md/layout is 40" $(ok "$(cat /sys/block/md0/md/layout)" = 40)
+	expect "$name: --detail names the layout" \
+		$(mdadm --detail /dev/md0 | grep -q "Layout : parity-last-disk"; echo $?)
+	comp=$(($(cat /sys/block/md0/md/component_size) * 2))
+	cat /sys/block/md0/md/columns | sed 's/^/  column /'
+	set -- $(sed -n 2p /sys/block/md0/md/columns)
+	short=$2
+	off=$(cat /sys/block/md0/md/dev-vdb/offset)
+	want=$((($(cat /sys/block/vdb/size) - off) / 128 * 128))
+	expect "$name: column 0 is full size" \
+		$(ok "$(sed -n 1p /sys/block/md0/md/columns)" = "0 $comp")
+	expect "$name: column 1 starts one member in and ends with vdb" \
+		$(ok "$1 $2" = "$comp $want" -a $want -lt $comp)
+
+	map_columns md0 || { expect "$name: map columns" 1; return; }
+	fill 0 && fill 1
+	expect "$name: a filesystem on each column" $?
 	sync
-	[ "$corrupt" = yes ] && dm_set bad /dev/vdd good
-	# the per-device warning is rate limited (printk's default, 10 per 5 s
-	# per call site); let the previous case's burst run out first
-	sleep 6
 
-	if [ "$name" = four-way-first-bad-repair ]; then
-		zero=$(dd if=/dev/zero bs=512 count=32768 2>/dev/null | md5sum | cut -d" " -f1)
-		if check_array md0 repair && check_array md0 check; then
-			after=$(cat /sys/block/md0/md/mismatch_cnt)
-			echo "mismatch_cnt after repair=$after"
-			allzero=0
-			for m in /sys/block/md0/md/dev-*; do
-				d=${m##*/dev-}
-				sum=$(member_sum md0 $d)
-				echo "  $d data md5=$sum"
-				[ "$sum" = "$zero" ] || allzero=1
-			done
-			expect "$name: check after repair finds nothing" $([ "$after" -eq 0 ]; echo $?)
-			expect "$name: every member holds the correct data" $allzero
-		else
-			expect "$name: repair and check complete" 1
-		fi
-	elif check_array md0; then
-		total=$(cat /sys/block/md0/md/mismatch_cnt)
-		echo "array mismatch_cnt=$total"
-		for m in /sys/block/md0/md/dev-*; do
-			echo "  ${m##*/} mismatch_cnt=$(cat $m/mismatch_cnt)"
-		done
-		badcnt=$(dev_cnt md0 $bad)
-		others=0
-		for m in /sys/block/md0/md/dev-*; do
-			[ "${m##*/}" = "dev-$bad" ] && continue
-			others=$((others + $(cat $m/mismatch_cnt)))
-		done
-		case "$name" in
-		four-way-one-bad)
-			expect "$name: array count is non-zero" $([ "$total" -gt 0 ]; echo $?)
-			expect "$name: bad member is charged" $([ "$badcnt" -gt 0 ]; echo $?)
-			expect "$name: good members are not charged" $([ "$others" -eq 0 ]; echo $?)
-			expect "$name: log names the bad member" \
-				$(dmesg | grep -q "md/raid1:md0: $bad: mismatch at sector"; echo $?)
-			;;
-		two-way-one-bad)
-			expect "$name: bad member is charged" $([ "$badcnt" -gt 0 ]; echo $?)
-			expect "$name: the other member is charged too" $([ "$others" -gt 0 ]; echo $?)
-			expect "$name: log says it cannot tell" \
-				$(dmesg | grep -q "cannot tell which copy is correct"; echo $?)
-			;;
-		four-way-clean)
-			expect "$name: array count is zero" $([ "$total" -eq 0 ]; echo $?)
-			expect "$name: no member is charged" $([ "$((badcnt + others))" -eq 0 ]; echo $?)
-			;;
-		esac
+	# reading one column touches only its own device
+	echo 3 > /proc/sys/vm/drop_caches
+	for d in vda vdb vdc vdd vde; do eval "r0_$d=$(reads $d)"; done
+	dd if=/dev/$(dm_node col1) of=/dev/null bs=64k iflag=direct 2>/dev/null
+	for d in vda vdb vdc vdd vde; do
+		eval "r_$d=\$((\$(reads $d) - \$r0_$d))"
+	done
+	echo "  reads while reading column 1: vda=$r_vda vdb=$r_vdb vdc=$r_vdc vdd=$r_vdd vde=$r_vde"
+	expect "$name: reading column 1 reads vdb" $(ok $r_vdb -gt 0)
+	expect "$name: reading column 1 reads no other device" \
+		$(ok $((r_vda + r_vdc + r_vdd + r_vde)) -eq 0)
+
+	# past the end of the short column: zeros, and no writing
+	z=$(dd if=/dev/md0 bs=512 skip=$((comp + short)) count=128 2>/dev/null |
+		tr -d '\000' | wc -c)
+	expect "$name: past the short column reads zeros" $(ok "$z" -eq 0)
+	dd if=/dev/urandom of=/dev/md0 bs=512 seek=$((comp + short)) count=8 \
+		oflag=direct conv=fsync 2>/dev/null
+	expect "$name: past the short column cannot be written" $(ok $? -ne 0)
+
+	if check_array md0; then
+		expect "$name: check finds no mismatch" \
+			$(ok "$(cat /sys/block/md0/md/mismatch_cnt)" = 0)
 	else
 		expect "$name: check completes" 1
 	fi
-	echo "--- md/raid1 log (last 3, and suppression notes)"
-	dmesg | grep -E "md/raid1:md0|callbacks suppressed" | tail -3
+
+	# no reshape, layout change or resize
+	for g in --layout=parity-last --chunk=128 --raid-devices=$((n + 1)); do
+		mdadm --grow /dev/md0 $g >/dev/null 2>&1
+		expect "$name: mdadm --grow $g is refused" $(ok $? -ne 0)
+	done
+	for a in layout=5 chunk_size=131072 component_size=32768; do
+		(echo ${a#*=} > /sys/block/md0/md/${a%%=*}) 2>/dev/null
+		expect "$name: kernel refuses md/${a%%=*} <- ${a#*=}" $(ok $? -ne 0)
+	done
+	expect "$name: geometry unchanged" \
+		$(ok "$(cat /sys/block/md0/md/layout) $(($(cat /sys/block/md0/md/component_size) * 2))" = "40 $comp")
+
+	# a short device cannot take the place of a full column
+	mdadm /dev/md0 --fail /dev/vda >/dev/null 2>&1
+	expect "$name: column 0 from parity, vda failed" $(verify 0; echo $?)
+	expect "$name: column 1 still reads" $(verify 1; echo $?)
+	mount -t ext2 /dev/$(dm_node col0) /mnt/c0 &&
+		dd if=/dev/urandom of=/mnt/c0/g bs=64k count=16 2>/dev/null &&
+		md5sum < /mnt/c0/g | cut -d" " -f1 > /run/sumg && umount /mnt/c0
+	expect "$name: degraded write to column 0" $?
+	mdadm /dev/md0 --remove /dev/vda >/dev/null 2>&1
+	unmap_columns
+	mdadm /dev/md0 --add $spare >/dev/null 2>&1
+	wait_idle md0
+	expect "$name: rebuild onto $spare completes" \
+		$(ok "$(cat /sys/block/md0/md/degraded)" = 0)
+	if check_array md0; then
+		expect "$name: check after rebuild finds no mismatch" \
+			$(ok "$(cat /sys/block/md0/md/mismatch_cnt)" = 0)
+	else
+		expect "$name: check after rebuild completes" 1
+	fi
+	map_columns md0
+	mount -t ext2 -o ro /dev/$(dm_node col0) /mnt/c0 2>/dev/null &&
+		s=$(md5sum < /mnt/c0/g | cut -d" " -f1) && umount /mnt/c0
+	expect "$name: degraded write survives the rebuild" $(ok "$s" = "$(cat /run/sumg)")
+	# lose another member, so that column 0 is read through the rebuilt one
+	mdadm /dev/md0 --fail /dev/vdc >/dev/null 2>&1
+	expect "$name: column 0 through the rebuilt $spare" $(verify 0; echo $?)
+	expect "$name: column 1 after it all" $(verify 1; echo $?)
+
+	mdadm /dev/md0 --re-add /dev/vdc >/dev/null 2>&1 ||
+		mdadm /dev/md0 --add /dev/vdc >/dev/null 2>&1
+	wait_idle md0
+	unmap_columns
 	mdadm --stop /dev/md0 >/dev/null 2>&1
-	dmsetup remove --noudevsync bad
-	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
-	dmesg -c >/dev/null
+
+	# the column is the member: with md stopped, its filesystem mounts
+	# from vdb alone
+	dmsetup create --noudevsync raw --table "0 $short linear /dev/vdb $off"
+	mkdir -p /mnt/raw
+	s=
+	mount -t ext2 -o ro /dev/$(dm_node raw) /mnt/raw &&
+		s=$(md5sum < /mnt/raw/f | cut -d" " -f1) && umount /mnt/raw
+	expect "$name: column 1 reads straight off vdb, without md" \
+		$(ok "$s" = "$(cat /run/sum1)")
+	dmsetup remove --noudevsync raw
+
+	# negative control: change column 1 behind md's back, and check
+	# must see it
+	dd if=/dev/urandom of=/dev/vdb bs=512 seek=$((off + 2048)) count=8 \
+		conv=notrunc,fsync 2>/dev/null
+	if [ $lvl = 5 ]; then
+		members="$spare /dev/vdb /dev/vdc"
+	else
+		members="$spare /dev/vdb /dev/vdc /dev/vdd"
+	fi
+	mdadm --assemble /dev/md0 $members >/dev/null 2>&1
+	expect "$name: assembles with the short member" \
+		$(ok "$(cat /sys/block/md0/md/layout 2>/dev/null)" = 40)
+	if check_array md0; then
+		expect "$name: control: check sees a column changed under md" \
+			$(ok "$(cat /sys/block/md0/md/mismatch_cnt)" -gt 0)
+	else
+		expect "$name: control: check completes" 1
+	fi
+
+	unmap_columns
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd /dev/vde
+	rm -f /run/sum*
 }
 
-dmesg -c >/dev/null
-# negative control first: a clean array must report nothing
-run_case four-way-clean 4 no
-run_case four-way-one-bad 4 yes
-run_case two-way-one-bad 2 yes
-run_case four-way-first-bad-repair 4f yes
+# negative control: parity-last stripes, so the same read touches both
+# data devices; the read counting can tell the layouts apart
+control_case() {
+	echo "=== control parity-last"
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--layout=parity-last --chunk=64 --metadata=1.2 --bitmap=none \
+		--assume-clean /dev/vda /dev/vdc /dev/vdd ||
+		{ expect "control: create" 1; return; }
+	expect "control: md/columns is empty" \
+		$(ok -z "$(cat /sys/block/md0/md/columns)")
+	echo 3 > /proc/sys/vm/drop_caches
+	a=$(reads vda) c=$(reads vdc)
+	dd if=/dev/md0 of=/dev/null bs=64k count=16 iflag=direct 2>/dev/null
+	a=$(($(reads vda) - a)) c=$(($(reads vdc) - c))
+	echo "  reads of the first 1 MiB: vda=$a vdc=$c"
+	expect "control: parity-last reads both data devices" $(ok $a -gt 0 -a $c -gt 0)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdc /dev/vdd
+	# and the short member still sets the size of every member
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--layout=parity-last --chunk=64 --metadata=1.2 --bitmap=none \
+		--assume-clean /dev/vda /dev/vdb /dev/vdc >/dev/null 2>&1
+	off=$(cat /sys/block/md0/md/dev-vdb/offset)
+	comp=$(($(cat /sys/block/md0/md/component_size) * 2))
+	expect "control: parity-last is cut to the short member" \
+		$(ok $comp -le $(($(cat /sys/block/vdb/size) - off)))
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd /dev/vde
+}
+
+dmesg -n 4
+whole_case 5
+whole_case 6
+control_case
+echo "--- md log"
+dmesg | grep -E "md/raid|md:" | tail -15
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
