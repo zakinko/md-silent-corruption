@@ -1,0 +1,149 @@
+From 92864a22976576d34a2823c8415613ddf3e8d335 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 01:43:00 +0900
+Subject: [PATCH 2/2] md/raid5: add stripe_cache_drop to forget cached stripe
+ contents
+
+Idle stripes keep their pages up to date, and a later request for the
+same stripe, a "check" included, uses them instead of reading the
+members.  After a member has been written from outside md, or when
+testing how md reacts to a member returning wrong data, a check then
+compares what md wrote rather than what the members hold.  Lowering
+stripe_cache_size only frees stripes down to the new size, so it
+cannot empty the cache.
+
+Take a range in array sectors, and clear R5_UPTODATE on idle stripes
+holding data in it, under the hash lock and device_lock.  Stripes in
+use are skipped.  Refuse while reshaping, when two geometries are
+cached, and with a journal, which may keep data only in the cache.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst |  6 +++
+ drivers/md/raid5.c               | 86 ++++++++++++++++++++++++++++++++
+ 2 files changed, 92 insertions(+)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 6aa829bb2859..dffc8c69b081 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -800,6 +800,12 @@ These currently include:
+   strip_cache_active (currently raid5 only)
+       number of active entries in the stripe cache
+ 
++  stripe_cache_drop (currently raid5 only)
++      write ``start sectors``, in 512-byte sectors of the array, to have
++      the stripe cache forget what it holds for that range, so that the
++      next request reads the members again.  Stripes in use are left
++      alone.  Refused while reshaping or with a journal.
++
+   preread_bypass_threshold (currently raid5 only)
+       number of times a stripe requiring preread will be bypassed by
+       a stripe that does not require preread.  For fairness defaults
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index ba8a086ca50d..619ba869dca4 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -7379,6 +7379,91 @@ stripe_cache_active_show(struct mddev *mddev, char *page)
+ static struct md_sysfs_entry
+ raid5_stripecache_active = __ATTR_RO(stripe_cache_active);
+ 
++/*
++ * Forget the cached contents of idle stripes holding any data in
++ * [start, end) of the array, so that the next request reads the members
++ * again.  A stripe is idle when nothing holds a reference and it is not
++ * waiting to be handled, which is stable only under both the hash lock
++ * and device_lock; others are skipped.  Pages and stripes stay
++ * allocated, only R5_UPTODATE is dropped.
++ */
++static int raid5_drop_cached(struct r5conf *conf, sector_t start,
++			     sector_t end)
++{
++	struct stripe_head *sh;
++	int b, i, dropped = 0;
++
++	for (b = 0; b < NR_HASH; b++) {
++		int hash = b & STRIPE_HASH_LOCKS_MASK;
++
++		lock_device_hash_lock(conf, hash);
++		hlist_for_each_entry(sh, &conf->stripe_hashtbl[b], hash) {
++			bool hit = false;
++
++			if (atomic_read(&sh->count) ||
++			    test_bit(STRIPE_HANDLE, &sh->state) ||
++			    sh->batch_head ||
++			    sh->generation != conf->generation)
++				continue;
++			for (i = 0; i < sh->disks && !hit; i++) {
++				sector_t s;
++
++				if (i == sh->pd_idx || i == sh->qd_idx)
++					continue;
++				s = raid5_compute_blocknr(sh, i, 0);
++				hit = s < end &&
++				      s + RAID5_STRIPE_SECTORS(conf) > start;
++			}
++			if (!hit)
++				continue;
++			for (i = 0; i < sh->disks; i++)
++				clear_bit(R5_UPTODATE, &sh->dev[i].flags);
++			dropped++;
++		}
++		unlock_device_hash_lock(conf, hash);
++		cond_resched();
++	}
++	return dropped;
++}
++
++static ssize_t
++stripe_cache_drop_store(struct mddev *mddev, const char *page, size_t len)
++{
++	struct r5conf *conf;
++	unsigned long long start, sectors;
++	int err;
++
++	if (sscanf(page, "%llu %llu", &start, &sectors) != 2 || !sectors ||
++	    start + sectors < start)
++		return -EINVAL;
++
++	err = mddev_lock(mddev);
++	if (err)
++		return err;
++	conf = mddev->private;
++	if (!conf)
++		err = -ENODEV;
++	else if (mddev->reshape_position != MaxSector ||
++		 raid5_has_log(conf))
++		/*
++		 * Stripes of both geometries are cached during a reshape,
++		 * and a journal in write-back mode keeps data in the stripe
++		 * cache that is not on the members yet.
++		 */
++		err = -EBUSY;
++	else {
++		int n = raid5_drop_cached(conf, start, start + sectors);
++
++		pr_debug("md/raid:%s: dropped %d cached stripes\n",
++			 mdname(mddev), n);
++	}
++	mddev_unlock(mddev);
++	return err ?: len;
++}
++
++static struct md_sysfs_entry
++raid5_stripecache_drop = __ATTR_WO(stripe_cache_drop);
++
+ static ssize_t
+ raid5_show_group_thread_cnt(struct mddev *mddev, char *page)
+ {
+@@ -7455,6 +7540,7 @@ raid5_group_thread_cnt = __ATTR(group_thread_cnt, S_IRUGO | S_IWUSR,
+ static struct attribute *raid5_attrs[] =  {
+ 	&raid5_stripecache_size.attr,
+ 	&raid5_stripecache_active.attr,
++	&raid5_stripecache_drop.attr,
+ 	&raid5_preread_bypass_threshold.attr,
+ 	&raid5_group_thread_cnt.attr,
+ 	&raid5_skip_copy.attr,
+-- 
+2.54.0 (Apple Git-157)
+

@@ -29,11 +29,13 @@ jobs:
           - name: all-patches
             patches: '*'
             expect_fail: ''
-          # without the repair patch, repair copies from the bad first
-          # member; the test has to catch that
-          - name: without-repair-fix
+          # each patch left out in turn: the test has to notice
+          - name: without-timeout-mark
+            patches: '0002-*'
+            expect_fail: timeout-mark
+          - name: without-stripe-drop
             patches: '0001-*'
-            expect_fail: four-way-first-bad-repair
+            expect_fail: stripe-drop
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

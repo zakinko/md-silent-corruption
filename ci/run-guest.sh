@@ -1,5 +1,6 @@
 #!/bin/sh
 # Boot the kernel with four zeroed virtio disks and run the guest test.
+# QEMU_SYSTEM overrides the machine (an arm64 guest, run locally).
 # Usage: run-guest.sh <bzImage> <initramfs> <log>
 set -eu
 kernel=$1 initrd=$2 log=$3
@@ -13,10 +14,10 @@ done
 accel=tcg
 [ -w /dev/kvm ] && accel=kvm
 # shellcheck disable=SC2086
-timeout 900 qemu-system-x86_64 -machine q35,accel=$accel -cpu max -smp 2 -m 1024 \
+timeout 1800 ${QEMU_SYSTEM:-qemu-system-x86_64 -machine q35,accel=$accel -cpu max} -smp 2 -m 1024 \
 	-nographic -no-reboot \
 	-kernel "$kernel" -initrd "$initrd" \
-	-append "console=ttyS0 panic=-1 quiet loglevel=4" \
+	-append "console=${CONSOLE:-ttyS0} panic=-1 quiet loglevel=4" \
 	$drives | tee "$log"
 grep -q '^GUEST-DONE' "$log" || { echo "guest did not finish"; exit 1; }
 
