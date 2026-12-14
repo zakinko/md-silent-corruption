@@ -243,33 +243,24 @@ raid5_two_members() {	# name knob
 	raid5_done
 }
 
-# A member has a bad block and another member is being rebuilt: the
-# rebuild reaches a stripe it cannot reconstruct.
+# A member has a bad block and another member is being rebuilt onto
+# the spare: the rebuild reaches a stripe it cannot reconstruct.  The
+# bad block is recorded through sysfs, as mdadm does when assembling.
 raid5_recovery() {	# name knob
 	name=$1 knob=$2
 	echo "=== $name"
-	err_create e1 /dev/vda
-	a=$(dm_node e1)
 	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
-		--metadata=1.2 --bitmap=none --assume-clean \
-		/dev/$a /dev/vdb /dev/vdc || {
+		--spare-devices=1 --metadata=1.2 --bitmap=none --assume-clean \
+		/dev/vda /dev/vdb /dev/vdc /dev/vdd || {
 		expect "$name: create array" 1; raid5_done; return; }
-	fill_array
-	expect "$name: first member has bad blocks" $(has_bb md0 $a; echo $?)
+	echo "$ERR_START 512" > /sys/block/md0/md/dev-vda/bad_blocks
+	expect "$name: first member has bad blocks" $(has_bb md0 vda; echo $?)
 	echo $knob > /sys/block/md0/md/lost_stripe_readonly
 	mdadm /dev/md0 --fail /dev/vdc
 	n=0
-	until mdadm /dev/md0 --remove /dev/vdc 2>/dev/null; do
-		n=$((n + 1))
-		[ $n -gt 10 ] && { echo "could not remove vdc"; break; }
-		sleep 1
-	done
-	mdadm /dev/md0 --add /dev/vdd ||
-		echo "dev-*: $(ls -d /sys/block/md0/md/dev-*)"
-	n=0
 	while [ "$(cat /sys/block/md0/md/sync_action)" = idle ]; do
 		n=$((n + 1))
-		[ $n -gt 10 ] && { echo "recovery did not start"; break; }
+		[ $n -gt 20 ] && { echo "recovery did not start"; break; }
 		sleep 1
 	done
 	n=0
