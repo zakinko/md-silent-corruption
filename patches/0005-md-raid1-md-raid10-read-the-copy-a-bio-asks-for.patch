@@ -1,0 +1,226 @@
+From 18cc6943595de6647a91f7fd0a5d7f7e8a8d2705 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 00:36:58 +0900
+Subject: [PATCH 2/3] md/raid1, md/raid10: read the copy a bio asks for
+
+Honour bi_read_copy: copy n is mirror n - 1 on raid1, and the n-th
+copy in the order raid10_find_phys() lays them out on raid10.  A copy
+that is missing, faulty, not yet recovered or starts on a bad block
+fails the read.
+
+A read error on such a read is returned as is.  Retrying, or fixing
+the block from another copy, would hand back the other copy's data in
+its place, which is what the caller is trying to get away from; and
+the copy may be bad only in the sense the file system's checksum sees,
+so the member is not failed for it.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst | 16 ++++++++++
+ drivers/md/raid1.c               | 42 ++++++++++++++++++++++++-
+ drivers/md/raid10.c              | 53 ++++++++++++++++++++++++++++++--
+ 3 files changed, 108 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 9eed12c73631..38c912c4cce0 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -177,6 +177,22 @@ Once started with RUN_ARRAY, uninitialized spares can be added with
+ HOT_ADD_DISK.
+ 
+ 
++Reading one copy
++----------------
++
++A file system that finds a checksum mismatch in what it read can ask
++for another copy of the same blocks by setting ``bi_read_copy`` in the
++read bio, from 1 up to the device's ``queue/max_read_copies``.  A copy
++that cannot be read fails the bio; it is not retried from, or repaired
++with, another copy, and the member is not failed for it.
++
++=========  ====================  ==============================
++level      max_read_copies       copy n is
++=========  ====================  ==============================
++raid1      raid_disks            mirror n - 1
++raid10     copies                the n-th copy in layout order
++=========  ====================  ==============================
++
+ MD devices in sysfs
+ -------------------
+ 
+diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
+index 9543784856d8..02893d14b224 100644
+--- a/drivers/md/raid1.c
++++ b/drivers/md/raid1.c
+@@ -401,7 +401,12 @@ static void raid1_end_read_request(struct bio *bio)
+ 		/* This was a fail-fast read so we definitely
+ 		 * want to retry */
+ 		;
+-	} else if (!raid1_should_handle_error(bio)) {
++	} else if (!raid1_should_handle_error(bio) ||
++		   r1_bio->master_bio->bi_read_copy) {
++		/*
++		 * A read of one copy must not be retried, or repaired, from
++		 * another: that would return the other copy in its place.
++		 */
+ 		uptodate = 1;
+ 	} else {
+ 		/* If all other devices have failed, we want to return
+@@ -642,6 +647,36 @@ static bool rdev_in_recovery(struct md_rdev *rdev, struct r1bio *r1_bio)
+ 	       rdev->recovery_offset < r1_bio->sector + r1_bio->sectors;
+ }
+ 
++/*
++ * The caller asked for one copy by number: mirror n - 1.  There is no
++ * falling back to another mirror, since the caller is looking for data
++ * that differs from what the other copies returned.
++ */
++static int choose_copy_rdev(struct r1conf *conf, struct r1bio *r1_bio,
++			    int *max_sectors)
++{
++	int disk = r1_bio->master_bio->bi_read_copy - 1;
++	int len = r1_bio->sectors;
++	struct md_rdev *rdev;
++	int read_len;
++
++	if (disk >= conf->raid_disks || r1_bio->bios[disk] == IO_BLOCKED)
++		return -1;
++
++	rdev = conf->mirrors[disk].rdev;
++	if (!rdev || test_bit(Faulty, &rdev->flags) ||
++	    rdev_in_recovery(rdev, r1_bio))
++		return -1;
++
++	read_len = raid1_check_read_range(rdev, r1_bio->sector, &len);
++	if (read_len <= 0)
++		return -1;
++
++	update_read_sectors(conf, disk, r1_bio->sector, read_len);
++	*max_sectors = read_len;
++	return disk;
++}
++
+ static int choose_bb_rdev(struct r1conf *conf, struct r1bio *r1_bio,
+ 			  int *max_sectors)
+ {
+@@ -889,6 +924,9 @@ static int read_balance(struct r1conf *conf, struct r1bio *r1_bio,
+ 
+ 	clear_bit(R1BIO_FailFast, &r1_bio->state);
+ 
++	if (r1_bio->master_bio->bi_read_copy)
++		return choose_copy_rdev(conf, r1_bio, max_sectors);
++
+ 	if (raid1_should_read_first(conf->mddev, r1_bio->sector,
+ 				    r1_bio->sectors))
+ 		return choose_first_rdev(conf, r1_bio, max_sectors);
+@@ -1387,6 +1425,7 @@ static void raid1_read_request(struct mddev *mddev, struct bio *bio,
+ 	}
+ 	read_bio = bio_alloc_clone(mirror->rdev->bdev, bio, gfp,
+ 				   &mddev->bio_set);
++	read_bio->bi_read_copy = 0;
+ 	r1_bio->bios[rdisk] = read_bio;
+ 
+ 	read_bio->bi_iter.bi_sector = r1_bio->sector +
+@@ -3264,6 +3303,7 @@ static int raid1_set_limits(struct mddev *mddev)
+ 	lim.logical_block_size = mddev->logical_block_size;
+ 	lim.features |= BLK_FEAT_ATOMIC_WRITES;
+ 	lim.features |= BLK_FEAT_PCI_P2PDMA;
++	lim.max_read_copies = min_t(int, mddev->raid_disks, U8_MAX);
+ 	err = mddev_stack_rdev_limits(mddev, &lim, MDDEV_STACK_INTEGRITY);
+ 	if (err)
+ 		return err;
+diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
+index 68f42cad32a5..168118fad9be 100644
+--- a/drivers/md/raid10.c
++++ b/drivers/md/raid10.c
+@@ -415,7 +415,12 @@ static void raid10_end_read_request(struct bio *bio)
+ 		 * wait for the 'master' bio.
+ 		 */
+ 		set_bit(R10BIO_Uptodate, &r10_bio->state);
+-	} else if (!raid1_should_handle_error(bio)) {
++	} else if (!raid1_should_handle_error(bio) ||
++		   r10_bio->master_bio->bi_read_copy) {
++		/*
++		 * A read of one copy must not be retried, or repaired, from
++		 * another: that would return the other copy in its place.
++		 */
+ 		uptodate = 1;
+ 	} else {
+ 		/* If all other devices that store this block have
+@@ -731,6 +736,44 @@ static sector_t raid10_find_virt(struct r10conf *conf, sector_t sector, int dev)
+  * FIXME: possibly should rethink readbalancing and do it differently
+  * depending on near_copies / far_copies geometry.
+  */
++/*
++ * The caller asked for one copy by number: slot n - 1 in the order
++ * raid10_find_phys() lays the copies out.  There is no falling back to
++ * another copy, since the caller is looking for data that differs from
++ * what the other copies returned.
++ */
++static struct md_rdev *choose_copy_rdev(struct r10conf *conf,
++					struct r10bio *r10_bio, int copy,
++					int *max_sectors)
++{
++	int slot = copy - 1;
++	int sectors = r10_bio->sectors;
++	sector_t dev_sector, first_bad, bad_sectors;
++	struct md_rdev *rdev;
++
++	raid10_find_phys(conf, r10_bio);
++	if (slot >= conf->copies || r10_bio->devs[slot].bio == IO_BLOCKED)
++		return NULL;
++
++	rdev = conf->mirrors[r10_bio->devs[slot].devnum].rdev;
++	dev_sector = r10_bio->devs[slot].addr;
++	if (!rdev || test_bit(Faulty, &rdev->flags) ||
++	    (!test_bit(In_sync, &rdev->flags) &&
++	     dev_sector + sectors > rdev->recovery_offset))
++		return NULL;
++
++	if (is_badblock(rdev, dev_sector, sectors, &first_bad, &bad_sectors)) {
++		if (first_bad <= dev_sector)
++			return NULL;
++		sectors = first_bad - dev_sector;
++	}
++
++	atomic_inc(&rdev->nr_pending);
++	r10_bio->read_slot = slot;
++	*max_sectors = sectors;
++	return rdev;
++}
++
+ static struct md_rdev *read_balance(struct r10conf *conf,
+ 				    struct r10bio *r10_bio,
+ 				    int *max_sectors)
+@@ -1169,7 +1212,11 @@ static void raid10_read_request(struct mddev *mddev, struct bio *bio,
+ 
+ 	regular_request_wait(mddev, conf, bio, r10_bio->sectors);
+ 
+-	rdev = read_balance(conf, r10_bio, &max_sectors);
++	if (bio->bi_read_copy)
++		rdev = choose_copy_rdev(conf, r10_bio, bio->bi_read_copy,
++					&max_sectors);
++	else
++		rdev = read_balance(conf, r10_bio, &max_sectors);
+ 	if (!rdev) {
+ 		if (err_rdev) {
+ 			pr_crit_ratelimited("md/raid10:%s: %s: unrecoverable I/O read error for block %llu\n",
+@@ -1204,6 +1251,7 @@ static void raid10_read_request(struct mddev *mddev, struct bio *bio,
+ 		r10_bio->master_bio = bio;
+ 	}
+ 	read_bio = bio_alloc_clone(rdev->bdev, bio, gfp, &mddev->bio_set);
++	read_bio->bi_read_copy = 0;
+ 
+ 	r10_bio->devs[slot].bio = read_bio;
+ 	r10_bio->devs[slot].rdev = rdev;
+@@ -3899,6 +3947,7 @@ static int raid10_set_queue_limits(struct mddev *mddev)
+ 	lim.io_opt = lim.io_min * raid10_nr_stripes(conf);
+ 	lim.features |= BLK_FEAT_ATOMIC_WRITES;
+ 	lim.features |= BLK_FEAT_PCI_P2PDMA;
++	lim.max_read_copies = min_t(int, conf->copies, U8_MAX);
+ 	err = mddev_stack_rdev_limits(mddev, &lim, MDDEV_STACK_INTEGRITY);
+ 	if (err)
+ 		return err;
+-- 
+2.54.0 (Apple Git-157)
+

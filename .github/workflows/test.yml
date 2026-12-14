@@ -87,6 +87,12 @@ jobs:
           make -s olddefconfig
           make -s -j"$(nproc)" CC="ccache gcc" bzImage
           ls -l arch/x86/boot/bzImage
+          # the read-copy test module, where the kernel has bi_read_copy
+          if grep -q bi_read_copy include/linux/blk_types.h; then
+            make -s -j"$(nproc)" CC="ccache gcc" modules
+            make -s CC="ccache gcc" M="$GITHUB_WORKSPACE/ci/readcopy" modules
+            ls -l ../ci/readcopy/readcopy.ko
+          fi
 
       - name: Build initramfs
         run: sh ci/build-initramfs.sh initramfs.cpio.gz

@@ -326,6 +326,104 @@ run_raid5_case raid5-bbl-rescue 1.2 yes
 run_raid5_case raid5-nobbl 0.90 no
 run_raid5_case raid5-nobbl-rescue 0.90 yes
 
+# Reading one copy (bio->bi_read_copy), as a file system would after a
+# checksum mismatch.  One member, or two for RAID6, corrupts byte 22 of
+# every write while the array is filled with 'x' (0x78); readcopy.ko
+# reads the 4 KiB block at sector 0 with the given copy number and logs
+# bytes 20..24.  Sector 0 lives on the first member for RAID1, RAID10
+# and RAID5, and on the second for RAID6, whose P is on the fourth.
+GOOD=7878787878 BAD=7878407878
+
+readcopy() {	# dev copy -> "status bytes"
+	dmesg -c >/dev/null
+	insmod /readcopy.ko dev=$1 sector=0 copy=$2 2>/dev/null
+	dmesg | sed -n 's/.*readcopy: .* status \(-*[0-9]*\) bytes20 \([0-9a-f]*\)$/\1 \2/p' | tail -1
+}
+
+copy_is() {	# name dev copy expected what
+	r=$(readcopy $2 $3)
+	echo "  copy $3 of $2: $r"
+	expect "$1: copy $3 $5" $([ "$r" = "$4" ]; echo $?)
+}
+
+copy_case() {	# name level members (BAD and BAD2 stand for the dm devices)
+	name=$1 level=$2 members=$3
+	echo "=== $name"
+	dmsetup create --noudevsync bad --table "$(dm_table bad /dev/vdd good)"
+	b=/dev/$(dm_node bad) b2=
+	case $members in
+	*BAD2*)
+		dmsetup create --noudevsync bad2 --table "$(dm_table bad2 /dev/vdc good)"
+		b2=/dev/$(dm_node bad2) ;;
+	esac
+	members=$(echo $members | sed "s|BAD2|$b2|; s|BAD|$b|")
+	n=$(echo $members | wc -w)
+	if mdadm --create /dev/md0 --run --quiet --level=$level --raid-devices=$n \
+		--metadata=1.2 --bitmap=none --assume-clean $members; then
+		dm_set bad /dev/vdd bad
+		[ -n "$b2" ] && dm_set bad2 /dev/vdc bad
+		dd if=$W/x of=/dev/md0 bs=64k count=16 oflag=direct 2>/dev/null
+		sync
+		dm_set bad /dev/vdd good
+		[ -n "$b2" ] && dm_set bad2 /dev/vdc good
+		max=$(cat /sys/block/md0/queue/max_read_copies)
+		echo "  max_read_copies=$max"
+		copy_checks
+		mdadm --stop /dev/md0 >/dev/null 2>&1
+	else
+		expect "$name: create array" 1
+	fi
+	dmsetup remove --noudevsync bad
+	[ -n "$b2" ] && dmsetup remove --noudevsync bad2
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	dmesg -c >/dev/null
+}
+
+copy_checks() {
+	case $level in
+	1|10) copies=2 ;;
+	5) copies=2 ;;
+	6) copies=3 ;;
+	esac
+	expect "$name: max_read_copies is $copies" $([ "$max" = $copies ]; echo $?)
+	# negative control: the bad copy is really there, and copy 1 reads it
+	copy_is $name /dev/md0 1 "0 $BAD" "returns the corrupted data"
+	case $level in
+	6)
+		# P is bad too, so the block rebuilt from P is wrong as well
+		copy_is $name /dev/md0 2 "0 7878387878" "is rebuilt from the bad P"
+		copy_is $name /dev/md0 3 "0 $GOOD" "is rebuilt from Q and is good"
+		;;
+	*)
+		copy_is $name /dev/md0 2 "0 $GOOD" "returns the good data"
+		;;
+	esac
+	copy_is $name /dev/md0 $((copies + 1)) "-22 0000000000" "is refused"
+	# nothing was written back: the bad member still holds the bad byte
+	off=$(cat /sys/block/md0/md/dev-${b#/dev/}/offset)
+	byte=$(dd if=$b bs=512 skip=$off count=1 2>/dev/null | od -An -tx1 -j22 -N1 | tr -d ' ')
+	expect "$name: the bad member is left as it was" $([ "$byte" = 40 ]; echo $?)
+	if [ $level = 5 ]; then
+		# a copy rebuilt from parity needs every member
+		mdadm /dev/md0 --fail /dev/vdb >/dev/null 2>&1
+		copy_is $name /dev/md0 2 "-5 0000000000" "fails once the array is degraded"
+	fi
+}
+
+if [ -f /readcopy.ko ]; then
+	dd if=/dev/zero bs=64k count=16 2>/dev/null | tr '\000' x > $W/x
+	copy_case copy-raid1 1 "BAD /dev/vda"
+	copy_case copy-raid10 10 "BAD /dev/vda /dev/vdb /dev/vdc"
+	copy_case copy-raid5 5 "BAD /dev/vda /dev/vdb /dev/vdc"
+	copy_case copy-raid6 6 "/dev/vda BAD /dev/vdb BAD2"
+	# negative control: a device that cannot choose refuses the request
+	echo "=== copy-unsupported"
+	copy_is copy-unsupported /dev/vda 1 "-22 0000000000" "is refused by a plain disk"
+	copy_is copy-unsupported /dev/vda 0 "0 0000000000" "0 reads as before"
+else
+	echo "=== copy cases skipped: this kernel has no bi_read_copy"
+fi
+
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
 else

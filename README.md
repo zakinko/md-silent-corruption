@@ -36,3 +36,13 @@ odd one out, although three of them agreed.
   - without one and with `md/rescue` set, the member is kept for reads
     only: the rest reads back, writes are refused and a check changes
     nothing.
+- reading one copy (`bio->bi_read_copy`, patches 0004-0006): one member
+  of a RAID1, RAID10 and RAID5, and a data member and P of a RAID6,
+  corrupt writes.  `ci/readcopy/readcopy.ko` reads sector 0 with each
+  copy number, as a file system would after a checksum mismatch:
+  - copy 1 returns the corrupted data (negative control), the next copy
+    the good data, on RAID6 copy 2 is rebuilt from the bad P and copy 3
+    from Q is good;
+  - a copy number past `queue/max_read_copies` is refused, as is any
+    copy on a plain disk, and on a degraded RAID5;
+  - the bad member still holds the bad byte: nothing was written.

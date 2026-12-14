@@ -24,6 +24,7 @@ for b in "$(command -v mdadm)" "$(command -v dmsetup)"; do
 done
 
 cp "$here/guest-test.sh" "$root/guest-test.sh"
+[ -f "$here/readcopy/readcopy.ko" ] && cp "$here/readcopy/readcopy.ko" "$root/"
 cat > "$root/init" <<'EOF'
 #!/bin/sh
 export PATH=/sbin:/bin

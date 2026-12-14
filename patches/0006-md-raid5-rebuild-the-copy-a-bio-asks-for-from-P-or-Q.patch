@@ -1,0 +1,276 @@
+From 0cd48f8d83104f70a9273d989dc90a20bd181c30 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 00:36:58 +0900
+Subject: [PATCH 3/3] md/raid5: rebuild the copy a bio asks for from P or Q
+
+Give raid4/5 two copies and raid6 three: copy 1 is the data block as
+the member holds it, copy 2 is rebuilt from P and the other data, and
+copy 3 is rebuilt from Q.  The stripe treats the data block, and for
+copy 3 also P, as missing while the read is pending, so the existing
+degraded-read path does the rebuilding, async_raid6_datap_recov()
+included, and nothing is written.
+
+The stripe cache would hide a member that returns wrong data, so such a
+read starts only on an idle, clean stripe, drops the cached blocks and
+keeps other requests off until it is answered.  It is refused while
+the array is degraded, broken (see 'rescue'), reshaping or syncing, or
+has a write-back journal, since the copies cannot all be told apart
+then.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst |   5 ++
+ drivers/md/raid5.c               | 128 ++++++++++++++++++++++++++++++-
+ drivers/md/raid5.h               |   4 +
+ 3 files changed, 135 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 38c912c4cce0..1f3dda2df342 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -191,8 +191,13 @@ level      max_read_copies       copy n is
+ =========  ====================  ==============================
+ raid1      raid_disks            mirror n - 1
+ raid10     copies                the n-th copy in layout order
++raid4/5    2                     1: the data, 2: rebuilt from P
++raid6      3                     ... 3: rebuilt from Q
+ =========  ====================  ==============================
+ 
++On raid4/5/6 such reads fail while the array is degraded, broken,
++reshaping, recovering, resyncing or has a journal.  Nothing is written.
++
+ MD devices in sysfs
+ -------------------
+ 
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 48bfee0c70d3..43b7b974b571 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -596,6 +596,8 @@ retry:
+ 	sh->sector = sector;
+ 	stripe_set_idx(sector, conf, previous, sh);
+ 	sh->state = 0;
++	sh->read_copy = 0;
++	sh->read_copy_armed = false;
+ 
+ 	for (i = sh->disks; i--; ) {
+ 		struct r5dev *dev = &sh->dev[i];
+@@ -3520,6 +3522,42 @@ schedule_reconstruction(struct stripe_head *sh, struct stripe_head_state *s,
+ 		s->locked, s->ops_request);
+ }
+ 
++/*
++ * A read of copy 2 (rebuilt from P) or 3 (rebuilt from Q) treats the data
++ * block, and for copy 3 also P, as missing for as long as it is pending,
++ * and a read of copy 1 must not be served from the stripe cache.  Keep
++ * every other request off the stripe meanwhile, and start only on a
++ * stripe with nothing in flight, so that what the cache holds is what
++ * the members hold.
++ */
++static bool read_copy_conflicts(struct stripe_head *sh, struct bio *bi,
++				int dd_idx, int forwrite)
++{
++	int i;
++
++	if (sh->read_copy)
++		return forwrite || bi->bi_read_copy != sh->read_copy ||
++		       dd_idx != sh->read_copy_idx;
++
++	if (sh->dev[dd_idx].toread || sh->check_state ||
++	    sh->reconstruct_state ||
++	    test_bit(STRIPE_SYNCING, &sh->state) ||
++	    test_bit(STRIPE_SYNC_REQUESTED, &sh->state) ||
++	    test_bit(STRIPE_BIOFILL_RUN, &sh->state) ||
++	    test_bit(STRIPE_COMPUTE_RUN, &sh->state))
++		return true;
++
++	for (i = 0; i < sh->disks; i++) {
++		struct r5dev *dev = &sh->dev[i];
++
++		if (dev->towrite || dev->written ||
++		    test_bit(R5_LOCKED, &dev->flags) ||
++		    test_bit(R5_Wantcompute, &dev->flags))
++			return true;
++	}
++	return false;
++}
++
+ static bool stripe_bio_overlaps(struct stripe_head *sh, struct bio *bi,
+ 				int dd_idx, int forwrite)
+ {
+@@ -3533,6 +3571,10 @@ static bool stripe_bio_overlaps(struct stripe_head *sh, struct bio *bi,
+ 	if (sh->batch_head)
+ 		return true;
+ 
++	if ((sh->read_copy || bi->bi_read_copy) &&
++	    read_copy_conflicts(sh, bi, dd_idx, forwrite))
++		return true;
++
+ 	if (forwrite)
+ 		bip = &sh->dev[dd_idx].towrite;
+ 	else
+@@ -3593,6 +3635,10 @@ static void __add_stripe_bio(struct stripe_head *sh, struct bio *bi,
+ 			firstwrite = 1;
+ 	} else {
+ 		bip = &sh->dev[dd_idx].toread;
++		if (bi->bi_read_copy && !sh->read_copy) {
++			sh->read_copy = bi->bi_read_copy;
++			sh->read_copy_idx = dd_idx;
++		}
+ 	}
+ 
+ 	while (*bip && (*bip)->bi_iter.bi_sector < bi->bi_iter.bi_sector)
+@@ -4758,6 +4804,59 @@ static void handle_stripe_expansion(struct r5conf *conf, struct stripe_head *sh)
+ 	async_tx_quiesce(&tx);
+ }
+ 
++/* Is block i to be rebuilt, rather than read, for a pending read_copy? */
++static bool read_copy_missing(struct stripe_head *sh, int i)
++{
++	if (!sh->read_copy_armed || sh->read_copy < 2 ||
++	    test_bit(STRIPE_SYNCING, &sh->state))
++		return false;
++	return i == sh->read_copy_idx ||
++	       (sh->read_copy == 3 && i == sh->pd_idx);
++}
++
++/*
++ * Called with STRIPE_ACTIVE held.  On the first pass drop the stripe
++ * cache: a member that returns wrong data is the reason for the read,
++ * and the cache would hide it.  The stripe is idle and clean, see
++ * read_copy_conflicts().  Once the read has been answered, drop what was
++ * rebuilt, which the members do not hold, and let the waiting requests
++ * in.
++ */
++static void update_read_copy(struct stripe_head *sh)
++{
++	struct r5dev *target = &sh->dev[sh->read_copy_idx];
++	int i;
++
++	if (!sh->read_copy_armed) {
++		for (i = 0; i < sh->disks; i++)
++			clear_bit(R5_UPTODATE, &sh->dev[i].flags);
++		sh->read_copy_armed = true;
++		return;
++	}
++
++	spin_lock_irq(&sh->stripe_lock);
++	if (target->toread || target->read ||
++	    test_bit(R5_Wantfill, &target->flags) ||
++	    test_bit(STRIPE_BIOFILL_RUN, &sh->state)) {
++		spin_unlock_irq(&sh->stripe_lock);
++		return;
++	}
++	for (i = 0; i < sh->disks; i++) {
++		if (!read_copy_missing(sh, i))
++			continue;
++		if (!test_bit(R5_LOCKED, &sh->dev[i].flags) &&
++		    !sh->dev[i].towrite && !sh->dev[i].written)
++			clear_bit(R5_UPTODATE, &sh->dev[i].flags);
++	}
++	sh->read_copy = 0;
++	sh->read_copy_armed = false;
++	spin_unlock_irq(&sh->stripe_lock);
++
++	for (i = 0; i < sh->disks; i++)
++		if (test_and_clear_bit(R5_Overlap, &sh->dev[i].flags))
++			wake_up_bit(&sh->dev[i].flags, R5_Overlap);
++}
++
+ static void analyse_stripe(struct stripe_head *sh, struct stripe_head_state *s)
+ {
+ 	struct r5conf *conf = sh->raid_conf;
+@@ -4774,6 +4873,9 @@ static void analyse_stripe(struct stripe_head *sh, struct stripe_head_state *s)
+ 	s->failed_num[1] = -1;
+ 	s->log_failed = r5l_log_disk_error(conf);
+ 
++	if (sh->read_copy)
++		update_read_copy(sh);
++
+ 	/* Now to look around and see what can be done */
+ 	for (i=disks; i--; ) {
+ 		struct md_rdev *rdev;
+@@ -4921,6 +5023,8 @@ static void analyse_stripe(struct stripe_head *sh, struct stripe_head_state *s)
+ 		}
+ 		if (test_bit(R5_ReadError, &dev->flags))
+ 			clear_bit(R5_Insync, &dev->flags);
++		if (read_copy_missing(sh, i))
++			clear_bit(R5_Insync, &dev->flags);
+ 		if (!test_bit(R5_Insync, &dev->flags)) {
+ 			if (s->failed < 2)
+ 				s->failed_num[s->failed] = i;
+@@ -5465,6 +5569,9 @@ finish:
+ 			md_wakeup_thread(conf->mddev->thread);
+ 	}
+ 
++	if (sh->read_copy && sh->read_copy_armed)
++		update_read_copy(sh);
++
+ 	clear_bit_unlock(STRIPE_ACTIVE, &sh->state);
+ }
+ 
+@@ -5922,7 +6029,8 @@ static void make_discard_request(struct mddev *mddev, struct bio *bi)
+ 		for (d = 0; d < conf->raid_disks; d++) {
+ 			if (d == sh->pd_idx || d == sh->qd_idx)
+ 				continue;
+-			if (sh->dev[d].towrite || sh->dev[d].toread) {
++			if (sh->dev[d].towrite || sh->dev[d].toread ||
++			    (sh->read_copy && d == sh->read_copy_idx)) {
+ 				set_bit(R5_Overlap, &sh->dev[d].flags);
+ 				spin_unlock_irq(&sh->stripe_lock);
+ 				raid5_release_stripe(sh);
+@@ -6318,12 +6426,27 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
+ 	}
+ 
+ 	md_write_start(mddev, bi);
++
++	/*
++	 * Copies 2 and 3 are rebuilt as if the member holding the data were
++	 * missing, which needs all the others; and with a write-back journal
++	 * the stripe cache may hold data the members do not.
++	 */
++	if (unlikely(bi->bi_read_copy) &&
++	    (mddev->degraded || mddev->reshape_position != MaxSector ||
++	     test_bit(MD_BROKEN, &mddev->flags) ||
++	     test_bit(MD_RECOVERY_RUNNING, &mddev->recovery) ||
++	     raid5_has_log(conf))) {
++		bio_io_error(bi);
++		return true;
++	}
++
+ 	/*
+ 	 * If array is degraded, better not do chunk aligned read because
+ 	 * later we might have to read it again in order to reconstruct
+ 	 * data on failed drives.
+ 	 */
+-	if (rw == READ && mddev->degraded == 0 &&
++	if (rw == READ && mddev->degraded == 0 && !bi->bi_read_copy &&
+ 	    mddev->reshape_position == MaxSector) {
+ 		bi = chunk_aligned_read(mddev, bi);
+ 		if (!bi)
+@@ -8081,6 +8204,7 @@ static int raid5_set_limits(struct mddev *mddev)
+ 	lim.io_opt = lim.io_min * (conf->raid_disks - conf->max_degraded);
+ 	lim.chunk_sectors = lim.io_opt >> 9;
+ 	lim.features |= BLK_FEAT_RAID_PARTIAL_STRIPES_EXPENSIVE;
++	lim.max_read_copies = conf->max_degraded + 1;
+ 	lim.discard_granularity = stripe;
+ 	lim.max_write_zeroes_sectors = 0;
+ 	lim.max_hw_wzeroes_unmap_sectors = 0;
+diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
+index 3523964c04a6..937a6d4ac858 100644
+--- a/drivers/md/raid5.h
++++ b/drivers/md/raid5.h
+@@ -220,6 +220,10 @@ struct stripe_head {
+ 						  */
+ 	enum check_states	check_state;
+ 	enum reconstruct_states reconstruct_state;
++	/* a read of one copy (bio->bi_read_copy) is pending on this stripe */
++	u8			read_copy;
++	bool			read_copy_armed;
++	short			read_copy_idx;
+ 	spinlock_t		stripe_lock;
+ 	int			cpu;
+ 	struct r5worker_group	*group;
+-- 
+2.54.0 (Apple Git-157)
+
