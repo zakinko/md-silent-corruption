@@ -1,0 +1,79 @@
+From 7912546bcb0ed62b9ab8c179277ffafcb417b106 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 14 Dec 2026 17:19:45 +0900
+Subject: [PATCH] md/raid5: show whether discard reaches the members
+
+Since 90573092673c ("md/raid5: validate discard support at request
+time") a raid5 array advertises an unlimited discard size whether or
+not it will pass discards on, and decides per request from
+raid5_discard_unsupported.  queue/discard_max_bytes therefore no longer
+tells an administrator whether TRIM is effective; the answer depends on
+devices_handle_discard_safely as it was when the array started and on
+the members' limits, neither of which can be read back for the array.
+
+Add a read-only discard_supported attribute that reports it.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst |  7 +++++++
+ drivers/md/raid5.c               | 19 +++++++++++++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index d0abc6355cfd..4e31cfd2d61a 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -822,6 +822,13 @@ These currently include:
+   ppl_write_hint
+       NVMe stream ID to be set for each PPL write request.
+ 
++  discard_supported (currently raid5 only)
++      1 if discard requests are passed to the members, 0 if they are
++      completed without reaching them.  The array advertises discard either way; it is passed
++      on only when the raid456 parameter devices_handle_discard_safely
++      was set when the array was started and every member can discard
++      a whole stripe.
++
+   seq_read_size (currently raid1 only)
+       Bytes read sequentially from one mirror before the next read of
+       the run goes to an idle mirror instead, a multiple of 512.  Only
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index d52adf81065a..5e31de2a3039 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -7436,6 +7436,24 @@ raid5_group_thread_cnt = __ATTR(group_thread_cnt, S_IRUGO | S_IWUSR,
+ 				raid5_show_group_thread_cnt,
+ 				raid5_store_group_thread_cnt);
+ 
++static ssize_t
++raid5_show_discard_supported(struct mddev *mddev, char *page)
++{
++	struct r5conf *conf;
++	int ret = 0;
++
++	spin_lock(&mddev->lock);
++	conf = mddev->private;
++	if (conf)
++		ret = sprintf(page, "%d\n", !conf->raid5_discard_unsupported);
++	spin_unlock(&mddev->lock);
++	return ret;
++}
++
++static struct md_sysfs_entry
++raid5_discard_supported = __ATTR(discard_supported, 0444,
++				 raid5_show_discard_supported, NULL);
++
+ static struct attribute *raid5_attrs[] =  {
+ 	&raid5_stripecache_size.attr,
+ 	&raid5_stripecache_active.attr,
+@@ -7446,6 +7464,7 @@ static struct attribute *raid5_attrs[] =  {
+ 	&raid5_stripe_size.attr,
+ 	&r5c_journal_mode.attr,
+ 	&ppl_write_hint.attr,
++	&raid5_discard_supported.attr,
+ 	NULL,
+ };
+ static const struct attribute_group raid5_attrs_group = {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -30,3 +30,5 @@ odd one out, although three of them agreed.
   stays on one member (the disks report no optimal I/O size); set to 4 MiB
   and 1 MiB, a 6 MiB read splits 4:2 and 3:3 between the members, counted
   from each disk's `stat`.
+- three-disk raid5: `discard_supported` is 0 with the raid456 parameter
+  `devices_handle_discard_safely` off and 1 with it on.

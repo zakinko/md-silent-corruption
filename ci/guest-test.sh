@@ -177,6 +177,10 @@ seq_case() {	# seq_read_size(bytes) offset(MiB) expect-vda(MiB) expect-vdb(MiB)
 
 run_seq_read() {
 	echo "=== two-way-seq-read"
+	# raid1 only moves a sequential read on non-rotational members, and
+	# QEMU's virtio disks say they rotate; md reads this when the
+	# members are added, so set it before creating the array
+	for d in vda vdb; do echo 0 > /sys/block/$d/queue/rotational; done
 	echo "rotational: vda=$(cat /sys/block/vda/queue/rotational)" \
 		"vdb=$(cat /sys/block/vdb/queue/rotational)" \
 		"io_opt: vda=$(cat /sys/block/vda/queue/optimal_io_size)"
@@ -194,6 +198,29 @@ run_seq_read() {
 	seq_case 1048576 32 3 3
 	mdadm --stop /dev/md0 >/dev/null 2>&1
 	wipe /dev/vda /dev/vdb
+	for d in vda vdb; do echo 1 > /sys/block/$d/queue/rotational; done
+}
+
+run_raid5_discard() {
+	echo "=== raid5-discard"
+	p=/sys/module/raid456/parameters/devices_handle_discard_safely
+	echo "member discard_max_bytes=$(cat /sys/block/vda/queue/discard_max_bytes)"
+	for safe in N Y; do
+		echo $safe > $p
+		mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+			--chunk=64 --metadata=1.2 --bitmap=none --assume-clean \
+			/dev/vda /dev/vdb /dev/vdc || {
+			expect "raid5-discard $safe: create array" 1; continue; }
+		got=$(cat /sys/block/md0/md/discard_supported)
+		echo "devices_handle_discard_safely=$safe discard_supported=$got" \
+			"md0 discard_max_bytes=$(cat /sys/block/md0/queue/discard_max_bytes)"
+		want=0; [ $safe = Y ] && want=1
+		expect "raid5-discard $safe: discard_supported is $want" \
+			$([ "$got" = $want ]; echo $?)
+		mdadm --stop /dev/md0 >/dev/null 2>&1
+		wipe /dev/vda /dev/vdb /dev/vdc
+	done
+	echo N > $p
 }
 
 dmesg -c >/dev/null
@@ -203,6 +230,7 @@ run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
 run_seq_read
+run_raid5_discard
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
