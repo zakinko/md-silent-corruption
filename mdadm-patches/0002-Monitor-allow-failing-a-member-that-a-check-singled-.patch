@@ -1,4 +1,4 @@
-From 1f67d411c1d0538af8030fc4c72496b029b25fac Mon Sep 17 00:00:00 2001
+From 5b550ae81317b7fb4cc871afdab6251bc2df7194 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:06:54 +0900
 Subject: [PATCH 2/2] Monitor: allow failing a member that a check singled out
@@ -20,8 +20,8 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.conf.5.in | 22 ++++++++++++++++++++++
  mdadm.h         |  1 +
  mdmonitor.c     | 47 +++++++++++++++++++++++++++++++++++++++++++++++
- policy.c        |  4 +++-
- 4 files changed, 73 insertions(+), 1 deletion(-)
+ policy.c        |  7 +++++--
+ 4 files changed, 75 insertions(+), 2 deletions(-)
 
 diff --git a/mdadm.conf.5.in b/mdadm.conf.5.in
 index 69434e2c..527c7dd3 100644
@@ -141,10 +141,20 @@ index f5c7dc72..36603c21 100644
  			alert(EVENT_REBUILD_FINISHED, NULL, 0, dev, NULL);
  		if (sra)
 diff --git a/policy.c b/policy.c
-index cd0e6391..4e58ebe9 100644
+index cd0e6391..cffed1a1 100644
 --- a/policy.c
 +++ b/policy.c
-@@ -596,6 +596,7 @@ char pol_metadata[] = "metadata";
+@@ -366,7 +366,8 @@ static void pol_merge(struct dev_policy **pol, struct rule *rule)
+ 	for (r = rule; r ; r = r->next)
+ 		if (r->name == pol_act ||
+ 		    r->name == pol_domain ||
+-		    r->name == pol_auto)
++		    r->name == pol_auto ||
++		    r->name == pol_mismatch)
+ 			pol_new(pol, r->name, r->value, metadata);
+ }
+ 
+@@ -596,6 +597,7 @@ char pol_metadata[] = "metadata";
  char pol_act[] = "action";
  char pol_domain[] = "domain";
  char pol_auto[] = "auto";
@@ -152,7 +162,7 @@ index cd0e6391..4e58ebe9 100644
  
  static int try_rule(char *w, char *name, struct rule **rp)
  {
-@@ -631,7 +632,8 @@ void policyline(char *line, char *type)
+@@ -631,7 +633,8 @@ void policyline(char *line, char *type)
  			 ! try_rule(w, pol_metadata, &pr->rule) &&
  			 ! try_rule(w, pol_act, &pr->rule) &&
  			 ! try_rule(w, pol_domain, &pr->rule) &&
