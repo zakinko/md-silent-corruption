@@ -1,0 +1,163 @@
+From 7e0a80fbd9dd15b46bc977d0fdd14ec33ad02a2c Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 14 Dec 2026 17:21:43 +0900
+Subject: [PATCH 5/6] md/raid10: support write_verify
+
+Let write_verify sample RAID10 writes as it does RAID1 writes.  After a
+device, or its replacement, completes its copy of a sampled write, the
+copy is read back with md_verify_queue() and compared with the master
+bio before the device's part of the r10bio is finished.
+
+RAID10 has no write-behind, so the master bio is the only source of the
+data and is not completed until every copy is done.  The r10bio keeps
+its barrier meanwhile.  The device address is the one the write used,
+including the data offset chosen for a reshape in progress.  As with
+RAID1, the array asks for stable pages while write_verify is set.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst |  2 +-
+ drivers/md/md.c                  |  3 +-
+ drivers/md/raid10.c              | 58 ++++++++++++++++++++++++++++++++
+ drivers/md/raid10.h              |  2 ++
+ 4 files changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index a29d3d43bac8..22e0cb94c754 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -740,7 +740,7 @@ also have
+       by a factor of the number of sectors in a page.
+ 
+    write_verify
+-      For RAID1 only.  When set to N, one write in every N is read
++      For RAID1 and RAID10.  When set to N, one write in every N is read
+       back from each device after the device has completed it, and
+       compared with the data that was written.  Sectors that differ
+       are added to that device's ``mismatch_cnt`` and logged, rate
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index aad2a654ecaa..e4a274cd8bbd 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -6126,7 +6126,8 @@ EXPORT_SYMBOL_GPL(md_verify_queue);
+ 
+ static bool write_verify_supported(struct mddev *mddev)
+ {
+-	return mddev->pers && mddev->pers->head.id == ID_RAID1;
++	return mddev->pers && (mddev->pers->head.id == ID_RAID1 ||
++			       mddev->pers->head.id == ID_RAID10);
+ }
+ 
+ static ssize_t write_verify_show(struct mddev *mddev, char *page)
+diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
+index 066c43154497..47974a30bfce 100644
+--- a/drivers/md/raid10.c
++++ b/drivers/md/raid10.c
+@@ -465,6 +465,54 @@ static void one_write_done(struct r10bio *r10_bio)
+ 	}
+ }
+ 
++static sector_t choose_data_offset(struct r10bio *r10_bio,
++				   struct md_rdev *rdev);
++
++struct raid10_verify {
++	struct md_verify	v;
++	struct r10bio		*r10_bio;
++	bool			dec_rdev;
++};
++
++static void raid10_verify_done(struct md_verify *v)
++{
++	struct raid10_verify *rv = container_of(v, struct raid10_verify, v);
++	struct mddev *mddev = rv->r10_bio->mddev;
++
++	one_write_done(rv->r10_bio);
++	if (rv->dec_rdev)
++		rdev_dec_pending(v->rdev, mddev);
++	kfree(rv);
++}
++
++/*
++ * Read back what a device was just given and compare it with the data,
++ * before the device's part of the write is finished.  Until then the
++ * master bio is not completed, so its data is still there, and the
++ * r10bio keeps its barrier, so resync cannot run under the read.
++ */
++static bool raid10_start_verify(struct r10bio *r10_bio, struct md_rdev *rdev,
++				int slot, bool dec_rdev)
++{
++	struct bio *src = r10_bio->master_bio;
++	struct raid10_verify *rv;
++
++	rv = kmalloc_obj(*rv, GFP_ATOMIC | __GFP_NOWARN);
++	if (!rv)
++		return false;
++	rv->r10_bio = r10_bio;
++	rv->dec_rdev = dec_rdev;
++	rv->v.rdev = rdev;
++	rv->v.bvecs = src->bi_io_vec;
++	rv->v.iter = src->bi_iter;
++	rv->v.dev_sector = r10_bio->devs[slot].addr +
++			   choose_data_offset(r10_bio, rdev);
++	rv->v.sector = r10_bio->devs[slot].addr;
++	rv->v.done = raid10_verify_done;
++	md_verify_queue(&rv->v);
++	return true;
++}
++
+ static void raid10_end_write_request(struct bio *bio)
+ {
+ 	struct r10bio *r10_bio = bio->bi_private;
+@@ -552,6 +600,11 @@ static void raid10_end_write_request(struct bio *bio)
+ 		}
+ 	}
+ 
++	if (!bio->bi_status && test_bit(R10BIO_Verify, &r10_bio->state) &&
++	    test_bit(In_sync, &rdev->flags) && !test_bit(Faulty, &rdev->flags) &&
++	    raid10_start_verify(r10_bio, rdev, slot, dec_rdev))
++		goto out;
++
+ 	/*
+ 	 *
+ 	 * Let's see if all mirrored write operations have finished
+@@ -560,6 +613,7 @@ static void raid10_end_write_request(struct bio *bio)
+ 	one_write_done(r10_bio);
+ 	if (dec_rdev)
+ 		rdev_dec_pending(rdev, conf->mddev);
++out:
+ 	if (to_put)
+ 		bio_put(to_put);
+ }
+@@ -1450,6 +1504,8 @@ static bool raid10_write_request(struct mddev *mddev, struct bio *bio,
+ 	md_account_bio(mddev, &bio);
+ 	r10_bio->master_bio = bio;
+ 	atomic_set(&r10_bio->remaining, 1);
++	if (bio_op(bio) == REQ_OP_WRITE && md_write_verify_sample(mddev))
++		set_bit(R10BIO_Verify, &r10_bio->state);
+ 
+ 	for (i = 0; i < conf->copies; i++) {
+ 		if (r10_bio->devs[i].bio)
+@@ -3899,6 +3955,8 @@ static int raid10_set_queue_limits(struct mddev *mddev)
+ 	lim.io_opt = lim.io_min * raid10_nr_stripes(conf);
+ 	lim.features |= BLK_FEAT_ATOMIC_WRITES;
+ 	lim.features |= BLK_FEAT_PCI_P2PDMA;
++	if (READ_ONCE(mddev->write_verify))
++		lim.features |= BLK_FEAT_STABLE_WRITES;
+ 	err = mddev_stack_rdev_limits(mddev, &lim, MDDEV_STACK_INTEGRITY);
+ 	if (err)
+ 		return err;
+diff --git a/drivers/md/raid10.h b/drivers/md/raid10.h
+index b711626a5db7..b4e5d4e4c3ef 100644
+--- a/drivers/md/raid10.h
++++ b/drivers/md/raid10.h
+@@ -175,5 +175,7 @@ enum r10bio_state {
+ /* failfast devices did receive failfast requests. */
+ 	R10BIO_FailFast,
+ 	R10BIO_Discard,
++/* Read the data back from each device after writing it, see write_verify */
++	R10BIO_Verify,
+ };
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

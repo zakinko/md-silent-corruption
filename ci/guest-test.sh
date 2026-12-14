@@ -165,22 +165,32 @@ end_case() {
 
 # write_verify: the bad member must be charged as the data is written,
 # with no check, including on a two-way mirror where check cannot tell.
-run_wv_case() {	# name verify corrupt(yes|no) behind(yes|no)
-	name=$1 verify=$2 corrupt=$3 behind=$4
+run_wv_case() {	# name level verify corrupt(yes|no) [behind|skipcopy]
+	name=$1 level=$2 verify=$3 corrupt=$4 extra=$5
 	echo "=== $name"
 	dmsetup create --noudevsync bad --table "$(dm_table bad /dev/vdd good)"
 	bad=$(dm_node bad)
-	if [ "$behind" = yes ]; then
-		opts="--bitmap=internal --write-behind=256"
-		members="/dev/vda --write-mostly /dev/$bad"
-	else
-		opts="--bitmap=none"
-		members="/dev/vda /dev/$bad"
-	fi
+	opts="--bitmap=none"
+	case $level in
+	1)	if [ "$extra" = behind ]; then
+			opts="--bitmap=internal --write-behind=256"
+			members="/dev/vda --write-mostly /dev/$bad"
+		else
+			members="/dev/vda /dev/$bad"
+		fi
+		lv="--level=1 --raid-devices=2" ;;
+	10n2)	lv="--level=10 --layout=n2 --raid-devices=2"
+		members="/dev/vda /dev/$bad" ;;
+	10n3)	lv="--level=10 --layout=n3 --raid-devices=3"
+		members="/dev/vda /dev/vdb /dev/$bad" ;;
+	5|6)	lv="--level=$level --raid-devices=4"
+		members="/dev/vda /dev/vdb /dev/vdc /dev/$bad" ;;
+	esac
 	# shellcheck disable=SC2086
-	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+	mdadm --create /dev/md0 --run --quiet $lv \
 		--metadata=1.2 $opts --assume-clean $members || {
 		expect "$name: create array" 1; dmsetup remove --noudevsync bad; return; }
+	[ "$extra" = skipcopy ] && echo 1 > /sys/block/md0/md/skip_copy
 	# a kernel without the attribute behaves as 0
 	echo $verify > /sys/block/md0/md/write_verify 2>/dev/null ||
 		[ "$verify" = 0 ] || expect "$name: set write_verify" 1
@@ -192,17 +202,21 @@ run_wv_case() {	# name verify corrupt(yes|no) behind(yes|no)
 	sync
 	[ "$corrupt" = yes ] && dm_set bad /dev/vdd good
 	# write-behind returns before the write-mostly member is done
-	[ "$behind" = yes ] && sleep 2
+	[ "$extra" = behind ] && sleep 2
 	sleep 6
 
 	badcnt=$(dev_cnt md0 $bad)
-	others=$(dev_cnt md0 vda)
-	echo "  dev-$bad mismatch_cnt=$badcnt  dev-vda mismatch_cnt=$others"
+	others=0
+	for m in /sys/block/md0/md/dev-*; do
+		echo "  ${m##*/} mismatch_cnt=$(cat $m/mismatch_cnt)"
+		[ "${m##*/}" = "dev-$bad" ] && continue
+		others=$((others + $(cat $m/mismatch_cnt)))
+	done
 	if [ "$corrupt" = yes ] && [ "$verify" != 0 ]; then
 		expect "$name: bad member is charged on write" $([ "$badcnt" -gt 0 ]; echo $?)
-		expect "$name: good member is not charged" $([ "$others" -eq 0 ]; echo $?)
+		expect "$name: good members are not charged" $([ "$others" -eq 0 ]; echo $?)
 		expect "$name: log names the bad member" \
-			$(dmesg | grep -q "md/raid1:md0: $bad: data read back after write differs"; echo $?)
+			$(dmesg | grep -q "md0: $bad: data read back after write differs"; echo $?)
 	else
 		expect "$name: no member is charged" $([ "$((badcnt + others))" -eq 0 ]; echo $?)
 	fi
@@ -218,11 +232,18 @@ run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
 # write_verify: off with a bad member, and on with no bad member, must
 # charge nothing; on with a bad member must charge it right away
-run_wv_case wv-off-two-way-one-bad 0 yes no
-run_wv_case wv-two-way-clean 1 no no
-run_wv_case wv-two-way-one-bad 1 yes no
-run_wv_case wv-sampled-two-way-one-bad 4 yes no
-run_wv_case wv-write-behind-one-bad 1 yes yes
+run_wv_case wv-off-two-way-one-bad 1 0 yes
+run_wv_case wv-two-way-clean 1 1 no
+run_wv_case wv-two-way-one-bad 1 1 yes
+run_wv_case wv-sampled-two-way-one-bad 1 4 yes
+run_wv_case wv-write-behind-one-bad 1 1 yes behind
+run_wv_case wv-raid10-n2-one-bad 10n2 1 yes
+run_wv_case wv-raid10-n3-one-bad 10n3 1 yes
+run_wv_case wv-off-raid5-one-bad 5 0 yes
+run_wv_case wv-raid5-clean 5 1 no
+run_wv_case wv-raid5-one-bad 5 1 yes
+run_wv_case wv-raid5-skip-copy-one-bad 5 1 yes skipcopy
+run_wv_case wv-raid6-one-bad 6 1 yes
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"

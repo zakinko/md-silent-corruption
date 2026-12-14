@@ -36,6 +36,15 @@ jobs:
             expect_fail: >-
               four-way-first-bad-repair wv-two-way-clean wv-two-way-one-bad
               wv-sampled-two-way-one-bad wv-write-behind-one-bad
+              wv-raid10-n2-one-bad wv-raid10-n3-one-bad wv-raid5-clean
+              wv-raid5-one-bad wv-raid5-skip-copy-one-bad wv-raid6-one-bad
+          # with write_verify for raid1 only, raid10 and raid456 do not
+          # charge the bad member
+          - name: raid1-write-verify-only
+            patches: '000[1-4]-*'
+            expect_fail: >-
+              wv-raid10-n2-one-bad wv-raid10-n3-one-bad wv-raid5-clean
+              wv-raid5-one-bad wv-raid5-skip-copy-one-bad wv-raid6-one-bad
           # without write_verify, a bad member of a two-way mirror is not
           # charged as it is written
           - name: without-write-verify
@@ -43,6 +52,8 @@ jobs:
             expect_fail: >-
               wv-two-way-clean wv-two-way-one-bad
               wv-sampled-two-way-one-bad wv-write-behind-one-bad
+              wv-raid10-n2-one-bad wv-raid10-n3-one-bad wv-raid5-clean
+              wv-raid5-one-bad wv-raid5-skip-copy-one-bad wv-raid6-one-bad
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

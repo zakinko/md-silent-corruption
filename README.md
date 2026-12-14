@@ -33,6 +33,10 @@ odd one out, although three of them agreed.
   with it on (every write, and 1 in 4) and one member corrupting writes,
   that member alone is charged as the data is written, without a check;
   the same with the corrupting member write-mostly under write-behind.
+- `md/write_verify` (patches 5 and 6) on RAID10 (near 2 on two disks,
+  near 3 on three), RAID5 (with and without `skip_copy`) and RAID6 on
+  four disks: the corrupting member alone is charged on write; off, or
+  without corruption, nothing is.
 
 The kernel is built with KASAN, and a case fails if the kernel log shows
 a KASAN report, a BUG or a WARNING.
