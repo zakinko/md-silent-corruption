@@ -199,6 +199,94 @@ run_seq_read() {
 	mdadm --stop /dev/md0 >/dev/null 2>&1
 	wipe /dev/vda /dev/vdb
 	for d in vda vdb; do echo 1 > /sys/block/$d/queue/rotational; done
+
+	echo "=== two-way-seq-read-rotational"
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
+		expect "two-way-seq-read-rotational: create array" 1; return; }
+	echo "rotational: vda=$(cat /sys/block/vda/queue/rotational)" \
+		"vdb=$(cat /sys/block/vdb/queue/rotational)"
+	# negative control: unset, rotational mirrors keep the read on one
+	# disk as they always have
+	seq_case 0 1 6 0
+	seq_case 1048576 16 3 3
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb
+}
+
+now_ms() {	# milliseconds since boot, to 10 ms
+	set -- $(cat /proc/uptime)
+	echo $(( ${1%.*} * 1000 + 1${1#*.} * 10 - 1000 ))
+}
+
+throttle_case() {	# label read|write delay(ms) speed_min want(fast|slow)
+	label=$1 dir=$2 delay=$3 min=$4 want=$5
+	echo 64 > /sys/block/md0/md/sync_throttle_size
+	echo $delay > /sys/block/md0/md/sync_throttle_delay
+	echo $min > /sys/block/md0/md/sync_speed_min
+	t0=$(now_ms)
+	# 16 direct IOs of 64 KiB, each one sync_throttle_size
+	if [ $dir = write ]; then
+		dd if=/dev/zero of=/dev/md0 bs=64k seek=640 count=16 \
+			oflag=direct 2>/dev/null
+	else
+		dd if=/dev/md0 of=/dev/null bs=64k skip=640 count=16 \
+			iflag=direct 2>/dev/null
+	fi
+	ms=$(( $(now_ms) - t0 ))
+	echo "$label: $dir delay=$delay speed_min=$min" \
+		"sync_action=$(cat /sys/block/md0/md/sync_action)" \
+		"sync_speed=$(cat /sys/block/md0/md/sync_speed) took ${ms} ms"
+	if [ $want = slow ]; then
+		# 16 waits of $delay, less a little for timer granularity
+		expect "throttle $label $dir: held about 16 x $delay ms" \
+			$([ $ms -ge $((delay * 15)) ]; echo $?)
+	else
+		expect "throttle $label $dir: not held" \
+			$([ $ms -lt 1000 ]; echo $?)
+	fi
+}
+
+run_sync_throttle() {
+	echo "=== sync-throttle"
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
+		expect "sync-throttle: create array" 1; return; }
+	md=/sys/block/md0/md
+	expect "sync-throttle: defaults are 0" \
+		$([ "$(cat $md/sync_throttle_size)" = 0 ] &&
+		  [ "$(cat $md/sync_throttle_delay)" = 0 ]; echo $?)
+	expect "sync-throttle: a delay over 1000 ms is refused" \
+		$(! echo 1001 > $md/sync_throttle_delay 2>/dev/null; echo $?)
+
+	# no sync running: nothing is held, however slow the "sync" is
+	for dir in write read; do
+		throttle_case idle $dir 200 1000000 fast
+	done
+
+	# start a check and park it at 16 MiB with sync_max, so that it
+	# stays running, below any large speed_min and above a speed_min of 1
+	echo 32768 > $md/sync_max
+	echo check > $md/sync_action
+	n=0
+	while [ "$(cat $md/sync_completed | cut -d' ' -f1)" != 32768 ]; do
+		n=$((n + 1))
+		[ $n -gt 60 ] && break
+		sleep 1
+	done
+	echo "check parked at: $(cat $md/sync_completed), sync_action=$(cat $md/sync_action)"
+	for dir in write read; do
+		# negative control: delay 0 leaves user IO alone during the check
+		throttle_case check-off $dir 0 1000000 fast
+		throttle_case check-slow $dir 200 1000000 slow
+		# the check has done 16 MiB, faster than 1 K/sec: no wait
+		throttle_case check-fast $dir 200 1 fast
+	done
+
+	echo idle > $md/sync_action
+	echo system > $md/sync_speed_min
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb
 }
 
 run_raid5_discard() {
@@ -230,6 +318,7 @@ run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
 run_seq_read
+run_sync_throttle
 run_raid5_discard
 
 if [ $fails -eq 0 ]; then

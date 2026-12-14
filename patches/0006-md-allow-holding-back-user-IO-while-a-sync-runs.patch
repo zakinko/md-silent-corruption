@@ -1,0 +1,221 @@
+From dab0a642f6c203f14cb50d6693cfb91d87054b78 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Mon, 14 Dec 2026 23:36:21 +0900
+Subject: [PATCH 6/6] md: allow holding back user IO while a sync runs
+
+md_do_sync() treats sync_speed_min as a floor it guarantees, and above
+it only ever slows itself for user IO.  On an array that is never idle
+a rebuild can then run at the floor for days, and there is no way to
+ask for the opposite trade: a shorter window of reduced redundancy at
+some cost to user IO.
+
+Add sync_throttle_size, in KiB, and sync_throttle_delay, in msecs.
+While a resync, recovery or check runs, one user bio in every
+sync_throttle_size KiB waits in md_submit_bio() until the sync is
+faster than sync_speed_min or the delay runs out.  The units follow
+sync_speed_min and the delay is capped at a second.  Sync IO does not
+pass through md_submit_bio(), nothing waits when no sync is running,
+and either attribute at 0, the default, turns this off.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Documentation/admin-guide/md.rst |   9 +++
+ drivers/md/md.c                  | 106 +++++++++++++++++++++++++++++--
+ drivers/md/md.h                  |   7 ++
+ 3 files changed, 116 insertions(+), 6 deletions(-)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 4e31cfd2d61a..00cc1a7022dc 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -757,6 +757,15 @@ also have
+      followed by ``(local)`` or ``(system)`` depending on whether it is
+      a locally set or system-wide value.
+ 
++   sync_throttle_size, sync_throttle_delay
++     While a resync, recovery or check is running, one request in every
++     ``sync_throttle_size`` kibibytes of normal IO to the array is held
++     for up to ``sync_throttle_delay`` milliseconds, or until the sync is
++     faster than ``sync_speed_min``, whichever comes first.  This lets a
++     sync finish sooner on a busy array at the cost of normal IO.  Both
++     default to 0, and nothing is held unless both are non-zero.  The
++     delay can be at most 1000.
++
+    sync_completed
+      This shows the number of sectors that have been completed of
+      whatever the current sync_action is, followed by the number of
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index a6b5c32c4554..75bfdd7a4b7a 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -440,6 +440,52 @@ check_suspended:
+ }
+ EXPORT_SYMBOL(md_handle_request);
+ 
++static bool md_sync_running(struct mddev *mddev)
++{
++	return test_bit(MD_RECOVERY_RUNNING, &mddev->recovery) &&
++	       !test_bit(MD_RECOVERY_RESHAPE, &mddev->recovery) &&
++	       mddev->curr_resync > MD_RESYNC_ACTIVE;
++}
++
++/* the same figure sync_speed shows, in K/sec */
++static unsigned long md_current_sync_speed(struct mddev *mddev)
++{
++	unsigned long resync, dt, db;
++
++	resync = mddev->curr_mark_cnt - atomic_read(&mddev->recovery_active);
++	dt = (jiffies - mddev->resync_mark) / HZ;
++	if (!dt)
++		dt++;
++	db = resync - mddev->resync_mark_cnt;
++	return db / dt / 2;
++}
++
++/*
++ * While a resync, recovery or check is running, make one user bio in every
++ * sync_throttle_size KiB wait, until the sync is faster than speed_min or
++ * sync_throttle_delay has passed.  md_do_sync() only ever holds itself back
++ * for user IO; this lets the administrator trade the other way.
++ */
++static void md_sync_throttle(struct mddev *mddev, struct bio *bio)
++{
++	unsigned int size = READ_ONCE(mddev->sync_throttle_size);
++	unsigned int delay = READ_ONCE(mddev->sync_throttle_delay);
++
++	if (!size || !delay || !bio_sectors(bio) ||
++	    (bio->bi_opf & REQ_NOWAIT) || !md_sync_running(mddev))
++		return;
++
++	if (atomic_add_return(bio_sectors(bio), &mddev->sync_throttle_cnt) <
++	    size * 2)
++		return;
++	atomic_set(&mddev->sync_throttle_cnt, 0);
++
++	wait_event_timeout(mddev->recovery_wait,
++			   !md_sync_running(mddev) ||
++			   md_current_sync_speed(mddev) > speed_min(mddev),
++			   msecs_to_jiffies(delay));
++}
++
+ static void md_submit_bio(struct bio *bio)
+ {
+ 	const int rw = bio_data_dir(bio);
+@@ -469,6 +515,7 @@ static void md_submit_bio(struct bio *bio)
+ 	/* bio could be mergeable after passing to underlayer */
+ 	bio->bi_opf &= ~REQ_NOMERGE;
+ 
++	md_sync_throttle(mddev, bio);
+ 	md_handle_request(mddev, bio);
+ }
+ 
+@@ -5506,6 +5553,55 @@ sync_io_depth_store(struct mddev *mddev, const char *buf, size_t len)
+ static struct md_sysfs_entry md_sync_io_depth =
+ __ATTR_RW(sync_io_depth);
+ 
++static ssize_t
++sync_throttle_size_show(struct mddev *mddev, char *page)
++{
++	return sprintf(page, "%u\n", READ_ONCE(mddev->sync_throttle_size));
++}
++
++static ssize_t
++sync_throttle_size_store(struct mddev *mddev, const char *buf, size_t len)
++{
++	unsigned int size;
++	int rv;
++
++	rv = kstrtouint(buf, 10, &size);
++	if (rv < 0)
++		return rv;
++	if (size > INT_MAX / 2)
++		return -EINVAL;
++	WRITE_ONCE(mddev->sync_throttle_size, size);
++	return len;
++}
++
++static struct md_sysfs_entry md_sync_throttle_size =
++__ATTR_RW(sync_throttle_size);
++
++static ssize_t
++sync_throttle_delay_show(struct mddev *mddev, char *page)
++{
++	return sprintf(page, "%u\n", READ_ONCE(mddev->sync_throttle_delay));
++}
++
++static ssize_t
++sync_throttle_delay_store(struct mddev *mddev, const char *buf, size_t len)
++{
++	unsigned int delay;
++	int rv;
++
++	rv = kstrtouint(buf, 10, &delay);
++	if (rv < 0)
++		return rv;
++	/* one bio should not be held long enough to look like a hang */
++	if (delay > MSEC_PER_SEC)
++		return -EINVAL;
++	WRITE_ONCE(mddev->sync_throttle_delay, delay);
++	return len;
++}
++
++static struct md_sysfs_entry md_sync_throttle_delay =
++__ATTR_RW(sync_throttle_delay);
++
+ static ssize_t
+ degraded_show(struct mddev *mddev, char *page)
+ {
+@@ -5546,14 +5642,9 @@ __ATTR(sync_force_parallel, S_IRUGO|S_IWUSR,
+ static ssize_t
+ sync_speed_show(struct mddev *mddev, char *page)
+ {
+-	unsigned long resync, dt, db;
+ 	if (mddev->curr_resync == MD_RESYNC_NONE)
+ 		return sprintf(page, "none\n");
+-	resync = mddev->curr_mark_cnt - atomic_read(&mddev->recovery_active);
+-	dt = (jiffies - mddev->resync_mark) / HZ;
+-	if (!dt) dt++;
+-	db = resync - mddev->resync_mark_cnt;
+-	return sprintf(page, "%lu\n", db/dt/2); /* K/sec */
++	return sprintf(page, "%lu\n", md_current_sync_speed(mddev)); /* K/sec */
+ }
+ 
+ static struct md_sysfs_entry md_sync_speed = __ATTR_RO(sync_speed);
+@@ -6123,6 +6214,8 @@ static struct attribute *md_redundancy_attrs[] = {
+ 	&md_sync_min.attr,
+ 	&md_sync_max.attr,
+ 	&md_sync_io_depth.attr,
++	&md_sync_throttle_size.attr,
++	&md_sync_throttle_delay.attr,
+ 	&md_sync_speed.attr,
+ 	&md_sync_force_parallel.attr,
+ 	&md_sync_completed.attr,
+@@ -7053,6 +7146,7 @@ static void md_clean(struct mddev *mddev)
+ 	atomic64_set(&mddev->resync_mismatches, 0);
+ 	mddev->suspend_lo = mddev->suspend_hi = 0;
+ 	mddev->sync_speed_min = mddev->sync_speed_max = 0;
++	mddev->sync_throttle_size = mddev->sync_throttle_delay = 0;
+ 	mddev->recovery = 0;
+ 	mddev->in_sync = 0;
+ 	mddev->changed = 0;
+diff --git a/drivers/md/md.h b/drivers/md/md.h
+index 324ed441d856..ce98813074df 100644
+--- a/drivers/md/md.h
++++ b/drivers/md/md.h
+@@ -507,6 +507,13 @@ struct mddev {
+ 	int				sync_speed_min;
+ 	int				sync_speed_max;
+ 	int				sync_io_depth;
++	/*
++	 * while a resync, recovery or check runs, hold back user IO for up
++	 * to sync_throttle_delay msecs once every sync_throttle_size KiB
++	 */
++	unsigned int			sync_throttle_size;
++	unsigned int			sync_throttle_delay;
++	atomic_t			sync_throttle_cnt;
+ 
+ 	/* resync even though the same disks are shared among md-devices */
+ 	int				parallel_resync;
+-- 
+2.54.0 (Apple Git-157)
+
