@@ -332,7 +332,7 @@ run_raid5_case raid5-nobbl-rescue 0.90 yes
 # reads the 4 KiB block at sector 0 with the given copy number and logs
 # bytes 20..24.  Sector 0 lives on the first member for RAID1, RAID10
 # and RAID5, and on the second for RAID6, whose P is on the fourth.
-GOOD=7878787878 BAD=7878407878
+GOOD=7878787878 BAD=7840787878
 
 readcopy() {	# dev copy -> "status bytes"
 	dmesg -c >/dev/null
@@ -391,7 +391,7 @@ copy_checks() {
 	case $level in
 	6)
 		# P is bad too, so the block rebuilt from P is wrong as well
-		copy_is $name /dev/md0 2 "0 7878387878" "is rebuilt from the bad P"
+		copy_is $name /dev/md0 2 "0 7838787878" "is rebuilt from the bad P"
 		copy_is $name /dev/md0 3 "0 $GOOD" "is rebuilt from Q and is good"
 		;;
 	*)
@@ -401,7 +401,7 @@ copy_checks() {
 	copy_is $name /dev/md0 $((copies + 1)) "-22 0000000000" "is refused"
 	# nothing was written back: the bad member still holds the bad byte
 	off=$(cat /sys/block/md0/md/dev-${b#/dev/}/offset)
-	byte=$(dd if=$b bs=512 skip=$off count=1 2>/dev/null | od -An -tx1 -j22 -N1 | tr -d ' ')
+	byte=$(dd if=$b bs=512 skip=$off count=1 2>/dev/null | od -An -tx1 -j21 -N1 | tr -d ' ')
 	expect "$name: the bad member is left as it was" $([ "$byte" = 40 ]; echo $?)
 	if [ $level = 5 ]; then
 		# a copy rebuilt from parity needs every member
