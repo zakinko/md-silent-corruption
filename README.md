@@ -26,3 +26,13 @@ odd one out, although three of them agreed.
   charged, and the log names it.
 - two-way mirror, one member corrupting writes: both members are charged,
   since there is no majority.
+- raid5, two members with bad blocks over the same stripe, and a rebuild
+  that reaches a stripe it cannot reconstruct: with `lost_stripe_readonly`
+  set, `stripe_lost` is set, writes are refused and recovery is frozen;
+  with it clear, nothing changes.
+- raid5 under `mdadm --monitor` with `POLICY badblocks=replace`: a member
+  that gains bad blocks is reported, replaced from a spare or failed; two
+  members with bad blocks and no spare stop writes; a member that gains
+  bad blocks during a rebuild is failed onto the spare left after it.
+  Without the policy, only the event.  The `without-mdadm-badblocks` job
+  shows these cases fail with mdadm lacking the patch.
