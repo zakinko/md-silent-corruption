@@ -29,11 +29,12 @@ jobs:
           - name: all-patches
             patches: '*'
             expect_fail: ''
-          # without the repair patch, repair copies from the bad first
-          # member; the test has to catch that
+          # without the repair patches, repair copies from the bad first
+          # member and writes stale pages over a known bad block; the
+          # test has to catch both
           - name: without-repair-fix
             patches: '0001-*'
-            expect_fail: four-way-first-bad-repair three-way-first-bad-repair
+            expect_fail: four-way-first-bad-repair three-way-first-bad-repair two-way-badblock-repair
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

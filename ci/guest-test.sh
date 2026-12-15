@@ -191,6 +191,40 @@ run_case() {	# name ndisks corrupt(yes|no|abc)
 	dmesg -c >/dev/null
 }
 
+badblock_case() {	# name
+	# An In_sync member with a known bad block is not read by repair
+	# but written, to clear the bad block.  The write has to carry the
+	# data of the range, not whatever the bio's pages last held.
+	name=$1
+	echo "=== $name"
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
+		expect "$name: create array" 1; return; }
+	dd if=/dev/urandom of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
+	sync
+	want=$(dd if=/dev/md0 bs=512 count=32768 iflag=direct 2>/dev/null | md5sum | cut -d" " -f1)
+	# bad_blocks takes sectors of the member, data_offset included
+	off=$(cat /sys/block/md0/md/dev-vdb/offset)
+	echo "$((off + 8192)) 8" > /sys/block/md0/md/dev-vdb/bad_blocks
+	echo "bad_blocks vdb: $(cat /sys/block/md0/md/dev-vdb/bad_blocks)"
+	if check_array md0 repair; then
+		left=$(cat /sys/block/md0/md/dev-vdb/bad_blocks)
+		same=0
+		for d in vda vdb; do
+			sum=$(member_sum md0 $d)
+			echo "  $d data md5=$sum"
+			[ "$sum" = "$want" ] || same=1
+		done
+		expect "$name: bad block is cleared" $([ -z "$left" ]; echo $?)
+		expect "$name: every member holds the correct data" $same
+	else
+		expect "$name: repair completes" 1
+	fi
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb
+	dmesg -c >/dev/null
+}
+
 dmesg -c >/dev/null
 # negative control first: a clean array must report nothing
 run_case four-way-clean 4 no
@@ -199,6 +233,7 @@ run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
 run_case three-way-first-bad-repair 3f yes
 run_case four-way-no-majority-repair 4 abc
+badblock_case two-way-badblock-repair
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
