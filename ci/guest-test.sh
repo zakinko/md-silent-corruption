@@ -241,11 +241,15 @@ rebuild_case() {	# bitmap
 		--metadata=1.2 --bitmap=$bm /dev/vda /dev/vdb ||
 		{ expect "$name: create array" 1; return; }
 	wait_idle md0
-	# written at 0..4 MiB, written then discarded at 32..36 MiB,
-	# never written at 16..20 MiB
+	# written at 0..4 MiB, written then discarded at 8..12 MiB, never
+	# written at 40..44 MiB.  llbitmap keeps one byte per 64 KiB chunk
+	# and, once a 512-byte sector of the bitmap is dirty, marks all of
+	# its 512 chunks dirty (llbitmap_infect_dirty_bits), so a write
+	# anywhere in 0..32 MiB dirties the whole of it.  The never-written
+	# range must lie in the other half of this 63 MiB array.
 	dd if=/dev/urandom of=/dev/md0 bs=1M count=4 oflag=direct 2>/dev/null
-	dd if=/dev/urandom of=/dev/md0 bs=1M seek=32 count=4 oflag=direct 2>/dev/null
-	blkdiscard -o $((32 << 20)) -l $((4 << 20)) /dev/md0
+	dd if=/dev/urandom of=/dev/md0 bs=1M seek=8 count=4 oflag=direct 2>/dev/null
+	blkdiscard -o $((8 << 20)) -l $((4 << 20)) /dev/md0
 	expect "$name: discard accepted" $?
 	mdadm /dev/md0 --fail /dev/vdb --remove /dev/vdb >/dev/null 2>&1
 	dd if=/dev/zero bs=1M count=64 2>/dev/null | tr '\000' '\377' |
@@ -255,8 +259,8 @@ rebuild_case() {	# bitmap
 	wait_idle md0
 	ff=$(ff_sum 4)
 	w=$(region_sum md0 vdc 0 4)
-	u=$(region_sum md0 vdc 16 4)
-	d=$(region_sum md0 vdc 32 4)
+	u=$(region_sum md0 vdc 40 4)
+	d=$(region_sum md0 vdc 8 4)
 	echo "  degraded=$(cat /sys/block/md0/md/degraded) written=$w unwritten=$u discarded=$d ff=$ff"
 	expect "$name: the written range is rebuilt" \
 		$([ "$w" = "$(region_sum md0 vda 0 4)" ]; echo $?)
