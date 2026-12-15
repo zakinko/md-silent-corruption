@@ -33,7 +33,7 @@ jobs:
           # member; the test has to catch that
           - name: without-repair-fix
             patches: '0001-*'
-            expect_fail: four-way-first-bad-repair
+            expect_fail: four-way-first-bad-repair three-way-first-bad-repair
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
