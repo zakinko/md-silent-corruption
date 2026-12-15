@@ -1,6 +1,6 @@
-From f75f6e43e67e5fef54781c7d6d2c60b8552ab58c Mon Sep 17 00:00:00 2001
+From 45f6d17471f27f7e602c8a8936b0dfb8c2e66ad5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Sun, 13 Dec 2026 15:44:52 +0900
+Date: Tue, 15 Dec 2026 23:00:00 +0900
 Subject: [PATCH 1/2] md/raid1: report which device disagrees during check
 
 A check of a RAID1 array compares every readable copy with the first
@@ -15,8 +15,9 @@ repair, compare the readable copies with each other.  If one group of
 identical copies is larger than any other, charge the devices outside
 it; otherwise charge every device that took part, since there is no
 way to tell which copy is correct.  The count is exposed per device as
-dev-*/mismatch_cnt and reset together with the array-wide counter, and
-each charge is logged, rate limited, with the device and sector.
+dev-*/mismatch_cnt and reset together with the array-wide counter.
+The first charge to each device in a check or repair is logged with
+the device and sector; the counter carries the rest.
 
 Resync after an unclean shutdown is not counted per device, as torn
 writes are expected there.  Read errors stay with the existing error
@@ -24,17 +25,18 @@ accounting.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst |  12 ++++
+ Documentation/admin-guide/md.rst |  14 ++++
  drivers/md/md.c                  |  15 +++++
  drivers/md/md.h                  |   4 ++
- drivers/md/raid1.c               | 104 +++++++++++++++++++++++++++++++
- 4 files changed, 135 insertions(+)
+ drivers/md/raid1.c               | 110 +++++++++++++++++++++++++++++++
+ drivers/md/raid1.h               |   3 +
+ 5 files changed, 146 insertions(+)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index cc8781b..2e3989e 100644
+index cc8781b96..a6b1393f0 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -539,6 +539,18 @@ Each directory contains:
+@@ -539,6 +539,20 @@ Each directory contains:
  	providing an ongoing count for arrays with metadata managed by
  	userspace.
  
@@ -44,17 +46,19 @@ index cc8781b..2e3989e 100644
 +	copies.  When one set of identical copies outnumbers every other,
 +	only the devices outside it are counted; with two copies, or a
 +	tie, every device that took part is counted, as there is no way
-+	to tell which copy is correct.  A device which keeps returning
-+	wrong data without reporting an error shows up here while the
-+	others stay at zero.  The value is reset at the start of each
-+	``check``, ``repair`` or ``resync`` and is not stored in the
-+	metadata.
++	to tell which copy is correct.  So with three or more copies, of
++	which all but one agree, a device which keeps returning wrong
++	data without reporting an error shows up here while the others
++	stay at zero.  As copies are compared in blocks of several
++	sectors, this may be larger than the number of sectors actually
++	wrong.  The value is reset at the start of each ``check``,
++	``repair`` or ``resync`` and is not stored in the metadata.
 +
        slot
          This gives the role that the device has in the array.  It will
  	either be ``none`` if the device is not active in the array
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 288d260..c14c492 100644
+index 288d26013..c14c49273 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
 @@ -3194,6 +3194,15 @@ errors_store(struct md_rdev *rdev, const char *buf, size_t len)
@@ -101,7 +105,7 @@ index 288d260..c14c492 100644
  		if (test_bit(MD_RECOVERY_REQUESTED, &mddev->recovery))
  			j = mddev->resync_min;
 diff --git a/drivers/md/md.h b/drivers/md/md.h
-index 2175a5a..4ae0afc 100644
+index 2175a5ac4..4ae0afcb8 100644
 --- a/drivers/md/md.h
 +++ b/drivers/md/md.h
 @@ -119,6 +119,10 @@ struct md_rdev {
@@ -116,10 +120,10 @@ index 2175a5a..4ae0afc 100644
  	struct serial_in_rdev *serial;  /* used for raid1 io serialization */
  
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index fb31e5d..1ef3d99 100644
+index fb31e5dd5..835b6a8c3 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
-@@ -2084,6 +2084,95 @@ static int fix_sync_read_error(struct r1bio *r1_bio)
+@@ -2084,6 +2084,100 @@ static int fix_sync_read_error(struct r1bio *r1_bio)
  	return 1;
  }
  
@@ -173,6 +177,9 @@ index fb31e5d..1ef3d99 100644
 + * there is no way to tell which is right, so every readable device is
 + * charged.  Copies that failed to read are left to the read error
 + * accounting.
++ *
++ * Only the first charge to a device in each check or repair is logged;
++ * the rest show in its mismatch_cnt.
 + */
 +static void account_check_mismatches(struct r1bio *r1_bio, int vcnt)
 +{
@@ -186,6 +193,7 @@ index fb31e5d..1ef3d99 100644
 +		if (!r1_sync_bio_readable(r1_bio, i))
 +			continue;
 +		agree = r1_sync_agree(r1_bio, i, vcnt);
++		conf->mirrors[i].sync_agree = agree;
 +		if (agree > best) {
 +			best = agree;
 +			nbest = 1;
@@ -201,39 +209,65 @@ index fb31e5d..1ef3d99 100644
 +
 +		if (!r1_sync_bio_readable(r1_bio, i))
 +			continue;
-+		if (majority && r1_sync_agree(r1_bio, i, vcnt) == best)
++		if (majority && conf->mirrors[i].sync_agree == best)
 +			continue;
-+		atomic64_add(r1_bio->sectors, &rdev->mismatches);
-+		pr_warn_ratelimited("md/raid1:%s: %pg: mismatch at sector %llu (%d sectors)%s\n",
-+				    mdname(mddev), rdev->bdev,
-+				    (unsigned long long)r1_bio->sector,
-+				    r1_bio->sectors,
-+				    majority ? "" : ", cannot tell which copy is correct");
++		if (atomic64_add_return(r1_bio->sectors, &rdev->mismatches) ==
++		    r1_bio->sectors)
++			pr_warn("md/raid1:%s: %pg: mismatch at sector %llu%s, further mismatches are counted in dev-%pg/mismatch_cnt\n",
++				mdname(mddev), rdev->bdev,
++				(unsigned long long)r1_bio->sector,
++				majority ? "" : ", cannot tell which copy is correct",
++				rdev->bdev);
 +	}
 +}
 +
  static void process_checks(struct r1bio *r1_bio)
  {
  	/* We have read all readable devices.  If we haven't
-@@ -2121,6 +2210,21 @@ static void process_checks(struct r1bio *r1_bio)
+@@ -2096,6 +2190,7 @@ static void process_checks(struct r1bio *r1_bio)
+ 	struct mddev *mddev = r1_bio->mddev;
+ 	struct r1conf *conf = mddev->private;
+ 	int primary;
++	int first = -1;
+ 	int i;
+ 	int vcnt;
+ 
+@@ -2121,6 +2216,21 @@ static void process_checks(struct r1bio *r1_bio)
  		/* initialize bvec table again */
  		md_bio_reset_resync_pages(b, rp, r1_bio->sectors << 9);
  	}
-+	if (test_bit(MD_RECOVERY_REQUESTED, &mddev->recovery)) {
-+		int first = -1;
-+
-+		for (i = 0; i < conf->raid_disks * 2; i++) {
-+			if (!r1_sync_bio_readable(r1_bio, i))
-+				continue;
-+			if (first < 0) {
-+				first = i;
-+			} else if (!r1_sync_bios_equal(r1_bio->bios[first],
-+						       r1_bio->bios[i], vcnt)) {
-+				account_check_mismatches(r1_bio, vcnt);
-+				break;
-+			}
++	/*
++	 * Only a requested check or repair gets here.  Resync after an
++	 * unclean shutdown expects torn writes and is not charged per device.
++	 */
++	for (i = 0; i < conf->raid_disks * 2; i++) {
++		if (!r1_sync_bio_readable(r1_bio, i))
++			continue;
++		if (first < 0) {
++			first = i;
++		} else if (!r1_sync_bios_equal(r1_bio->bios[first],
++					       r1_bio->bios[i], vcnt)) {
++			account_check_mismatches(r1_bio, vcnt);
++			break;
 +		}
 +	}
  	for (primary = 0; primary < conf->raid_disks * 2; primary++)
  		if (r1_bio->bios[primary]->bi_end_io == end_sync_read &&
  		    !r1_bio->bios[primary]->bi_status) {
+diff --git a/drivers/md/raid1.h b/drivers/md/raid1.h
+index b7eb09e8c..daf55e620 100644
+--- a/drivers/md/raid1.h
++++ b/drivers/md/raid1.h
+@@ -47,6 +47,9 @@ struct raid1_info {
+ 	 */
+ 	sector_t	next_seq_sect;
+ 	sector_t	seq_start;
++
++	/* readable copies identical to this one, for raid1d's check/repair */
++	int		sync_agree;
+ };
+ 
+ /*
+-- 
+2.43.0
+
