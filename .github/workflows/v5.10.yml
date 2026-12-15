@@ -87,7 +87,7 @@ jobs:
           - name: all-patches
             expect_fail: ''
           - name: without-repair-fix
-            expect_fail: four-way-first-bad-repair
+            expect_fail: four-way-first-bad-repair three-way-first-bad-repair
     name: qemu ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
