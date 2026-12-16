@@ -1,4 +1,4 @@
-From 04a23b85abfbe34cd9a8a42bb13d4d3568b20161 Mon Sep 17 00:00:00 2001
+From fec90e0a756201868291bf550d7814741e4f6da7 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 14 Dec 2026 18:10:13 +0900
 Subject: [PATCH 3/3] Monitor: act on members of a parity array that gain bad
@@ -13,34 +13,49 @@ error in the same place loses data, and writes keep landing on the
 array.
 
 Raise a BadBlocks event for each member of a RAID4/5/6 array that gains
-bad blocks.  Add a "badblocks" policy keyword: "report", the default,
-keeps the event only.  "replace" also acts on the member.  Past the
+bad blocks, and mail it, as a setup with only MAILADDR would otherwise
+hear nothing.  Only the first byte of bad_blocks is read: the list
+outgrows any fixed buffer after a handful of ranges, and
+sysfs_fd_get_str() fails on a full one.  Journal devices and
+replacements being rebuilt are neither members nor spares here.
+
+Add a "badblocks" policy keyword: "report", the default, keeps the
+event only.  "replace" also acts on the member, for native metadata
+only, as external metadata is managed by its own monitor.  Past the
 redundancy with no spare, writes are stopped, through the kernel's
 stripe_lost attribute where there is one, else with STOP_ARRAY_RO on
-the descriptor already open, as Manage_ro() does; going through
-array_state would count that descriptor as another user and fail.
-Otherwise the member is marked want_replacement if there is a spare,
-or failed if the array stays redundant without it.  While a resync or
-recovery runs this waits, and is decided when it ends with the spares
-left then, so that a recovery which used up the spare does not leave
-the member alone.
+the descriptor already open, as Manage_ro() does.  The latter fails
+while the array is in use, so a failure raises its own mailed event
+and is retried every poll until it succeeds.
+
+Otherwise the member waits until sync_action reads idle; percent in
+mdstat is a different observation and misses short, frozen or delayed
+syncs.  Which members were reported and which still wait are kept
+apart, so a member that could not be acted on is settled later, for
+instance by a spare added afterwards.  One that saw a resync or
+recovery is then failed if the array stays redundant, as the spare it
+counted on may be gone; otherwise it is marked want_replacement if
+there is a spare, or failed if the array stays redundant without it.
+Other members with bad blocks count as missing for that, so that one
+is not failed while another is still being replaced.  "frozen" is not
+counted as a sync, only as a reason to wait.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- mdadm.8.in                   |  35 ++++++++
- mdadm.conf.5.in              |  28 ++++++
+ mdadm.8.in                   |  51 ++++++++
+ mdadm.conf.5.in              |  51 ++++++++
  mdadm.h                      |   1 +
- mdmonitor.c                  | 164 +++++++++++++++++++++++++++++++++++
+ mdmonitor.c                  | 234 +++++++++++++++++++++++++++++++++++
  policy.c                     |   7 +-
- tests/05r5-monitor-badblocks |  69 +++++++++++++++
- 6 files changed, 302 insertions(+), 2 deletions(-)
+ tests/05r5-monitor-badblocks |  77 ++++++++++++
+ 6 files changed, 419 insertions(+), 2 deletions(-)
  create mode 100644 tests/05r5-monitor-badblocks
 
 diff --git a/mdadm.8.in b/mdadm.8.in
-index e1e77a3a..b34fc851 100644
+index e1e77a3a..12e4236f 100644
 --- a/mdadm.8.in
 +++ b/mdadm.8.in
-@@ -2561,6 +2561,39 @@ A new md array has been detected in the
+@@ -2561,6 +2561,52 @@ A new md array has been detected in the
  .B /proc/mdstat
  file.  (syslog priority: Info)
  
@@ -71,26 +86,42 @@ index e1e77a3a..b34fc851 100644
 +.TP
 +.B BadBlocksStopWrites
 +Members with bad blocks and missing members together exceed the
-+array's redundancy, and there is no spare; writes to the array have been stopped, as asked by
-+the
++array's redundancy, and there is no spare; writes to the array have
++been stopped, as asked by the
 +.B badblocks=replace
-+policy.
++policy.  Writes resume when 0 is written to the array's
++.B stripe_lost
++attribute, or, where the array was made read-only instead, with
++.BR \-\-readwrite .
++(syslog priority: Critical)
++
++.TP
++.B BadBlocksCannotStopWrites
++Writes to the array were to be stopped, as for
++.BR BadBlocksStopWrites ,
++but the kernel refused; on a kernel without
++.B stripe_lost
++this happens while the array is in use.  It is tried again at every
++poll.
 +(syslog priority: Critical)
 +
  .TP
  .B DegradedArray
  A newly noticed array appears to be degraded.  This message is not
-@@ -2617,6 +2650,8 @@ Only
+@@ -2617,6 +2663,11 @@ Only
  .B FailSpare,
  .B DegradedArray,
  .B DeviceMismatch,
++.B BadBlocks,
++.B BadBlocksReplace,
 +.B BadBlocksFail,
 +.B BadBlocksStopWrites,
++.B BadBlocksCannotStopWrites,
  .B SparesMissing
  and
  .B TestMessage
 diff --git a/mdadm.conf.5.in b/mdadm.conf.5.in
-index 527c7dd3..84c65252 100644
+index 527c7dd3..9369b2b0 100644
 --- a/mdadm.conf.5.in
 +++ b/mdadm.conf.5.in
 @@ -511,6 +511,9 @@ yes, no, or homehost.
@@ -103,7 +134,7 @@ index 527c7dd3..84c65252 100644
  
  .P
  The
-@@ -567,6 +570,31 @@ the device is also marked faulty, but only when it is the one member
+@@ -567,6 +570,54 @@ the device is also marked faulty, but only when it is the one member
  counted, so that the other copies agreed without it, and the array is
  not degraded.
  
@@ -119,18 +150,41 @@ index 527c7dd3..84c65252 100644
 +.B BadBlocks
 +event is raised.  With
 +.B replace
-+it also acts on the member.  If members with bad blocks and missing
-+members together exceed the array's redundancy and there is no spare,
-+writes to the array are
++it also acts on the member, for arrays with native metadata only;
++members of arrays whose metadata is managed outside the kernel, such
++as IMSM and DDF, are only reported.  Journal devices and replacements
++being rebuilt are not counted as members or as spares.
++If members with bad blocks and missing members together exceed the
++array's redundancy and there is no spare, writes to the array are
 +stopped, through the array's
 +.B stripe_lost
-+attribute where the kernel has one, else by making it read-only.
-+Otherwise the member is marked for replacement if there is a spare,
-+or failed if there is none and the array stays redundant without it;
-+while a resync or recovery is running, that waits for it to finish
-+and is then decided with the spares left at that point.
-+When a rebuild finishes, members that still carry bad blocks are
-+failed, as long as the array stays redundant without them.
++attribute where the kernel has one, else by making it read-only.  The
++latter fails while the array is in use, for instance mounted, so on a
++used array this needs a kernel with
++.BR stripe_lost .
++If stopping writes fails, a
++.B BadBlocksCannotStopWrites
++event is raised and it is tried again at every poll until it succeeds.
++Otherwise the member waits until
++.B sync_action
++reads
++.BR idle .
++If a resync or recovery was seen meanwhile, the member is then failed
++as long as the array stays redundant without it.  If not, it is marked
++for replacement if there is a spare, or failed if there is none and
++the array stays redundant without it.  A member that can be neither
++keeps waiting, so that a spare added later settles it.
++
++Writes stopped through
++.B stripe_lost
++resume when 0 is written to it, for instance with
++.BR "echo 0 > /sys/block/md0/md/stripe_lost" ;
++writes stopped by making the array read-only resume with
++.BR "mdadm \-\-readwrite" .
++Neither is done by
++.B mdadm \-\-monitor
++itself, and it does not stop writes again until the condition has
++cleared and arisen anew.
 +
  .TP
  .B PART-POLICY
@@ -148,18 +202,22 @@ index b6551b0e..72b26c3f 100644
  /* iterate over the sublist starting at list, having the same
   * 'name' as 'list', and matching the given metadata (Where
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 36603c21..5ac46cea 100644
+index acb142a8..16fb82ee 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
-@@ -58,6 +58,7 @@ struct state {
+@@ -58,6 +58,11 @@ struct state {
  	int expected_spares;
  	int devstate[MAX_DISKS];
  	dev_t devid[MAX_DISKS];
-+	dev_t bbdev[MAX_DISKS];	/* members already seen with bad blocks */
++	dev_t bbreported[MAX_DISKS];	/* members reported with bad blocks */
++	dev_t bbpending[MAX_DISKS];	/* of those, members still to act on */
++	dev_t bbsynced[MAX_DISKS];	/* of those, members that saw a sync */
++	bool bbstopped;		/* writes stopped for bad blocks */
++	bool bbstopfailed;	/* stopping them failed, reported */
  	int percent;
  	char parent_devnm[MD_NAME_MAX];
  	struct supertype *metadata;
-@@ -91,6 +92,10 @@ enum event {
+@@ -91,6 +96,11 @@ enum event {
  	EVENT_FAIL_SPARE,
  	EVENT_DEGRADED_ARRAY,
  	EVENT_DEVICE_MISMATCH,
@@ -167,10 +225,11 @@ index 36603c21..5ac46cea 100644
 +	EVENT_BAD_BLOCKS_REPLACE,
 +	EVENT_BAD_BLOCKS_FAIL,
 +	EVENT_BAD_BLOCKS_STOP_WRITES,
++	EVENT_BAD_BLOCKS_CANNOT_STOP_WRITES,
  	EVENT_UNKNOWN
  };
  
-@@ -108,6 +113,10 @@ mapping_t events_map[] = {
+@@ -108,6 +118,11 @@ mapping_t events_map[] = {
  	{"FailSpare", EVENT_FAIL_SPARE},
  	{"DegradedArray", EVENT_DEGRADED_ARRAY},
  	{"DeviceMismatch", EVENT_DEVICE_MISMATCH},
@@ -178,20 +237,24 @@ index 36603c21..5ac46cea 100644
 +	{"BadBlocksReplace", EVENT_BAD_BLOCKS_REPLACE},
 +	{"BadBlocksFail", EVENT_BAD_BLOCKS_FAIL},
 +	{"BadBlocksStopWrites", EVENT_BAD_BLOCKS_STOP_WRITES},
++	{"BadBlocksCannotStopWrites", EVENT_BAD_BLOCKS_CANNOT_STOP_WRITES},
  	{NULL, EVENT_UNKNOWN}
  };
  
-@@ -614,6 +623,8 @@ static bool is_email_event(const enum event event_enum)
+@@ -614,6 +629,11 @@ static bool is_email_event(const enum event event_enum)
  	EVENT_FAIL_SPARE,
  	EVENT_DEGRADED_ARRAY,
  	EVENT_DEVICE_MISMATCH,
++	EVENT_BAD_BLOCKS,
++	EVENT_BAD_BLOCKS_REPLACE,
 +	EVENT_BAD_BLOCKS_FAIL,
 +	EVENT_BAD_BLOCKS_STOP_WRITES,
++	EVENT_BAD_BLOCKS_CANNOT_STOP_WRITES,
  	EVENT_SPARES_MISSING,
  	EVENT_TEST_MESSAGE
  	};
-@@ -798,6 +809,155 @@ static void fail_mismatched(struct mdinfo *sra, const char *dev)
- 		       dev, bad->sys_name + 4);
+@@ -813,6 +833,214 @@ static void fail_mismatched(struct mdinfo *sra, const char *dev,
+ 		       dev, disc);
  }
  
 +static bool badblocks_policy_replace(struct mdinfo *d)
@@ -208,151 +271,212 @@ index 36603c21..5ac46cea 100644
 +	return replace;
 +}
 +
++/*
++ * has_badblocks() - Whether the kernel has bad blocks recorded on a member.
++ *
++ * Only the first byte is read: the list can be longer than any buffer
++ * worth reading it into, and sysfs_fd_get_str() fails on a full one.
++ */
 +static bool has_badblocks(struct mdinfo *sra, struct mdinfo *d)
 +{
-+	char buf[64];
++	char c;
++	int fd;
++	bool ret;
 +
-+	return sysfs_get_str(sra, d, "bad_blocks", buf, sizeof(buf)) > 0 &&
-+	       buf[0] >= '0' && buf[0] <= '9';
++	fd = sysfs_get_fd(sra, d, "bad_blocks");
++	if (fd < 0)
++		return false;
++	ret = read(fd, &c, 1) == 1 && c >= '0' && c <= '9';
++	close(fd);
++	return ret;
++}
++
++/*
++ * Faulty members, journal devices and replacements being rebuilt are
++ * neither members to act on nor spares to use.
++ */
++static bool bb_ignored(struct mdinfo *sra, struct mdinfo *d)
++{
++	char state[256];
++
++	if (d->disk.state & (1 << MD_DISK_FAULTY))
++		return true;
++	return sysfs_get_str(sra, d, "state", state, sizeof(state)) > 0 &&
++	       (strstr(state, "journal") || strstr(state, "replacement"));
++}
++
++static bool devid_in(dev_t *set, dev_t devid)
++{
++	int i;
++
++	for (i = 0; i < MAX_DISKS && set[i]; i++)
++		if (set[i] == devid)
++			return true;
++	return false;
 +}
 +
 +/*
 + * check_badblocks() - Act on members of a raid4/5/6 with bad blocks recorded.
-+ * @st: array state; remembers which members were already seen
++ * @st: array state; remembers which members were reported and which wait
 + * @fd: open array device
 + * @level: raid level
-+ * @rebuild_finished: a resync or recovery has just ended
++ * @external: the array's metadata is managed outside the kernel
++ * @prefer: preferred directory for member names
 + *
 + * A BadBlocks event is raised once for each member that gains bad blocks.
-+ * With "badblocks=replace" in the member's policy:
++ * With "badblocks=replace" in the member's policy, and native metadata:
 + *  - when members with bad blocks and missing members together exceed
 + *    the array's redundancy and there is no spare, writes are stopped,
-+ *    through the kernel's
-+ *    stripe_lost switch where there is one, else by setting the array
-+ *    read-only;
-+ *  - otherwise the member is replaced from a spare if there is one, or
-+ *    failed if the array stays redundant without it; while a resync or
-+ *    recovery is running this waits for it to end, and is then decided
-+ *    with the spares left at that point;
-+ *  - after a rebuild, members still carrying bad blocks are failed, one
-+ *    at a time while the array stays redundant without them.
-+ * The kernel itself stops writes when a single stripe is already lost
-+ * and its lost_stripe_readonly is set; that is not decided here.
++ *    through the kernel's stripe_lost switch where there is one, else by
++ *    setting the array read-only; a failure is reported once and retried
++ *    every poll until it succeeds;
++ *  - otherwise the member waits until sync_action reads idle.  If a
++ *    resync or recovery was seen running meanwhile, it is then failed if
++ *    the array stays redundant without it; if not, it is replaced from
++ *    a spare if there is one, or failed if the array stays redundant.
++ *    A member that can be neither keeps waiting, so that a spare added
++ *    later, or the end of the recovery onto it, settles it.
++ * Journal devices and replacements being rebuilt are neither members
++ * nor spares here.  The kernel itself stops writes when a single stripe
++ * is already lost and its lost_stripe_readonly is set.
 + */
 +static void check_badblocks(struct state *st, int fd, int level,
-+			    bool rebuild_finished)
++			    bool external, char *prefer)
 +{
 +	char *dev = st->devname;
 +	struct mdinfo *sra, *d;
 +	unsigned long long degraded = 0;
 +	int redundancy = level == 6 ? 2 : 1;
-+	int nbb = 0, spares = 0, i;
-+	dev_t seen[MAX_DISKS];
-+	int nseen = 0;
-+	bool syncing = false;
-+	bool stopped = false;
++	int nbb = 0, spares = 0;
++	dev_t reported[MAX_DISKS] = {0}, pending[MAX_DISKS] = {0};
++	dev_t synced[MAX_DISKS] = {0};
++	int nrep = 0, npend = 0, nsync = 0;
++	bool idle = false, syncing = false, stop = false;
 +	char action[32];
 +
 +	if (level != 4 && level != 5 && level != 6)
 +		return;
-+	sra = sysfs_read(-1, st->devnm, GET_DEVS | GET_STATE);
++	sra = sysfs_read(fd, NULL, GET_DEVS | GET_STATE);
 +	if (!sra)
 +		return;
 +	sysfs_get_ll(sra, NULL, "degraded", &degraded);
-+	if (!rebuild_finished &&
-+	    sysfs_get_str(sra, NULL, "sync_action", action, sizeof(action)) > 0 &&
-+	    strncmp(action, "idle", 4) != 0)
-+		syncing = true;
++	if (sysfs_get_str(sra, NULL, "sync_action", action, sizeof(action)) > 0) {
++		/* "frozen" holds things back without syncing anything. */
++		if (strncmp(action, "idle", 4) == 0)
++			idle = true;
++		else if (strncmp(action, "frozen", 6) != 0)
++			syncing = true;
++	}
 +
 +	for (d = sra->devs; d; d = d->next) {
-+		if (d->disk.state & (1 << MD_DISK_FAULTY))
++		if (bb_ignored(sra, d))
 +			continue;
 +		if (d->disk.raid_disk < 0)
 +			spares++;
-+		else if (has_badblocks(sra, d))
++		else if (has_badblocks(sra, d)) {
 +			nbb++;
++			if (!external && badblocks_policy_replace(d))
++				stop = true;
++		}
 +	}
++	/* Only when some member asked for action, and nothing can rebuild. */
++	stop = stop && nbb + (int)degraded > redundancy && spares == 0;
 +
 +	for (d = sra->devs; d; d = d->next) {
 +		dev_t devid = makedev(d->disk.major, d->disk.minor);
-+		char disc[PATH_MAX], state[256];
-+		bool known = false;
++		char *disc, state[256];
++		bool wait, sawsync;
 +
-+		if (d->disk.state & (1 << MD_DISK_FAULTY) ||
-+		    d->disk.raid_disk < 0 || !has_badblocks(sra, d))
++		if (d->disk.raid_disk < 0 || bb_ignored(sra, d) ||
++		    !has_badblocks(sra, d))
 +			continue;
-+		if (nseen < MAX_DISKS)
-+			seen[nseen++] = devid;
-+		for (i = 0; i < MAX_DISKS && st->bbdev[i]; i++)
-+			if (st->bbdev[i] == devid)
-+				known = true;
-+		snprintf(disc, sizeof(disc), "/dev/%s", d->sys_name + 4);
-+
-+		if (known && !rebuild_finished)
-+			continue;
-+		if (!known)
++		disc = map_dev_preferred(d->disk.major, d->disk.minor, 1,
++					 prefer);
++		if (nrep < MAX_DISKS)
++			reported[nrep++] = devid;
++		if (!devid_in(st->bbreported, devid)) {
 +			alert(EVENT_BAD_BLOCKS, NULL, 0, dev, disc);
-+		if (!badblocks_policy_replace(d))
-+			continue;
-+
-+		/*
-+		 * A missing member takes away redundancy just as one with bad
-+		 * blocks does, so count both.
-+		 */
-+		if (!known && nbb + (int)degraded > redundancy && spares == 0) {
-+			if (stopped)
-+				continue;
-+			stopped = true;
-+			if (sysfs_attribute_available(sra, NULL, "stripe_lost") ?
-+			    sysfs_set_str(sra, NULL, "stripe_lost", "1") == 0 :
-+			    ioctl(fd, STOP_ARRAY_RO, NULL) == 0)
-+				alert(EVENT_BAD_BLOCKS_STOP_WRITES, NULL, 0,
-+				      dev, disc);
-+			else
-+				pr_err("%s: cannot stop writes\n", dev);
-+			continue;
++			wait = !external && badblocks_policy_replace(d);
++		} else {
++			wait = devid_in(st->bbpending, devid);
 +		}
-+		/*
-+		 * Leave the member to the end of the running resync or
-+		 * recovery.  It is then known, and is looked at again once
-+		 * that ends, whether or not a spare is left by then.
-+		 */
-+		if (syncing)
-+			continue;
-+		if (sysfs_get_str(sra, d, "state", state, sizeof(state)) > 0 &&
-+		    strstr(state, "want_replacement"))
-+			continue;
-+		if (spares > 0 && !known) {
++		sawsync = wait && (syncing || devid_in(st->bbsynced, devid));
++		if (!wait || stop || !idle) {
++			/* Decided once the running sync has ended. */
++		} else if (sawsync) {
++			/*
++			 * The sync it waited for may have used the spares it
++			 * was counting on; fail it if the array stays
++			 * redundant, else wait for the next one.  Members
++			 * with bad blocks count as missing for that.
++			 */
++			if ((int)degraded + nbb <= redundancy &&
++			    sysfs_set_str(sra, d, "state", "faulty") == 0) {
++				alert(EVENT_BAD_BLOCKS_FAIL, NULL, 0, dev, disc);
++				degraded++;
++				nbb--;
++				wait = false;
++			}
++		} else if (sysfs_get_str(sra, d, "state", state,
++					 sizeof(state)) > 0 &&
++			   strstr(state, "want_replacement")) {
++			wait = false;
++		} else if (spares > 0) {
 +			if (sysfs_set_str(sra, d, "state",
-+					  "want_replacement") == 0)
++					  "want_replacement") == 0) {
 +				alert(EVENT_BAD_BLOCKS_REPLACE, NULL, 0, dev,
 +				      disc);
-+		} else if ((int)degraded < redundancy) {
++				spares--;
++				wait = false;
++			}
++		} else if ((int)degraded + nbb <= redundancy) {
 +			if (sysfs_set_str(sra, d, "state", "faulty") == 0) {
 +				alert(EVENT_BAD_BLOCKS_FAIL, NULL, 0, dev, disc);
-+				if (spares > 0)
-+					spares--;
 +				degraded++;
++				nbb--;
++				wait = false;
 +			}
++		}
++		if (wait && npend < MAX_DISKS)
++			pending[npend++] = devid;
++		if (wait && sawsync && nsync < MAX_DISKS)
++			synced[nsync++] = devid;
++	}
++
++	if (!stop) {
++		st->bbstopped = false;
++		st->bbstopfailed = false;
++	} else if (!st->bbstopped) {
++		if (sysfs_attribute_available(sra, NULL, "stripe_lost") ?
++		    sysfs_set_str(sra, NULL, "stripe_lost", "1") == 0 :
++		    ioctl(fd, STOP_ARRAY_RO, NULL) == 0) {
++			st->bbstopped = true;
++			alert(EVENT_BAD_BLOCKS_STOP_WRITES, NULL, 0, dev, NULL);
++		} else if (!st->bbstopfailed) {
++			st->bbstopfailed = true;
++			alert(EVENT_BAD_BLOCKS_CANNOT_STOP_WRITES, NULL, 0, dev,
++			      NULL);
 +		}
 +	}
 +
-+	memset(st->bbdev, 0, sizeof(st->bbdev));
-+	for (i = 0; i < nseen; i++)
-+		st->bbdev[i] = seen[i];
++	memcpy(st->bbreported, reported, sizeof(reported));
++	memcpy(st->bbpending, pending, sizeof(pending));
++	memcpy(st->bbsynced, synced, sizeof(synced));
 +	sysfs_free(sra);
 +}
 +
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
  {
-@@ -880,6 +1040,10 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -895,6 +1123,12 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  			alert(EVENT_NEW_ARRAY, NULL, 0, st->devname, NULL);
  	}
  
 +	if (!is_container)
 +		check_badblocks(st, fd, array.level,
-+				mse->percent == RESYNC_NONE && st->percent >= 0);
++				mse->metadata_version &&
++				strncmp(mse->metadata_version, "external:", 9) == 0,
++				prefer);
 +
  	if (st->utime == array.utime && st->failed == array.failed_disks &&
  	    st->working == array.working_disks &&
@@ -391,10 +515,10 @@ index cffed1a1..c19f7337 100644
  	}
 diff --git a/tests/05r5-monitor-badblocks b/tests/05r5-monitor-badblocks
 new file mode 100644
-index 00000000..1fadeded
+index 00000000..6c5ba9cc
 --- /dev/null
 +++ b/tests/05r5-monitor-badblocks
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,77 @@
 +#
 +# Bad blocks recorded on members of a raid5 are reported by
 +# mdadm --monitor, and with POLICY badblocks=replace the member is
@@ -437,6 +561,14 @@ index 00000000..1fadeded
 +set_bb $dev1
 +monitor_once BadBlocksFail $dev1
 +grep -q faulty /sys/block/md0/md/dev-$(basename $dev1)/state
++mdadm -S $md0
++
++# more ranges than fit in a small buffer are still seen
++mdadm -CR $md0 -l5 -n4 --assume-clean $dev0 $dev1 $dev2 $dev3
++for s in 1024 2048 3072 4096 5120 6144 7168 8192; do
++	echo "$s 8" > /sys/block/md0/md/dev-$(basename $dev1)/bad_blocks
++done
++monitor_once BadBlocksFail $dev1
 +mdadm -S $md0
 +
 +# a spare: the member is replaced onto it

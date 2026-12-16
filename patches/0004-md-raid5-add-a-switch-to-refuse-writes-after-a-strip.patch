@@ -1,6 +1,6 @@
-From 8137ebec65786abcdc47bceaeeccb45d6d4047a6 Mon Sep 17 00:00:00 2001
+From b38343d92d4d63b0f60044ce36f884c458405269 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Sun, 13 Dec 2026 16:08:20 +0900
+Date: Wed, 16 Dec 2026 20:28:35 +0900
 Subject: [PATCH 4/6] md/raid5: add a switch to refuse writes after a stripe is
  lost
 
@@ -12,40 +12,177 @@ readable has no way to stop writes short of stopping the array or
 setting it read-only, and the latter also stops recovery and needs the
 array not to be in use.
 
-Add two attributes.  'stripe_lost' reads 1 while writes to the array
-are refused with an I/O error; reads keep working.  Writing 0 clears
-it and writing 1 sets it by hand.  'lost_stripe_readonly' is the
-opt-in for the following patch, which sets 'stripe_lost' when a
-stripe is found to be lost; it defaults to 0, so nothing changes
-unless it is set.
+Record the state in mddev->flags as MD_DATA_LOST, the way MD_BROKEN
+records a failed array: md_submit_bio() refuses writes with an I/O
+error while it is set, letting empty flushes through as it does for a
+read-only array, and md_check_recovery() and md_start_sync() do not
+start a sync thread.  Borrowing MD_RECOVERY_FROZEN for this would not
+hold, as writing "idle" or "check" to sync_action, a successful switch
+to read-only and back, and adding a spare all clear it.  While the flag
+is set, sync_action takes only "idle" and "frozen", the personality
+cannot be changed, and /proc/mdstat shows "(data-lost)" after the
+array state, where "(read-only)" goes.
 
-Empty flushes are let through, as md_submit_bio() does for a
-read-only array.
+Add two raid4/5/6 attributes.  'stripe_lost' reads the flag; writing 1
+sets it by hand and writing 0 is the only way to clear it, short of
+stopping the array.  'lost_stripe_readonly' is the opt-in for the
+following patch, which sets it when a stripe is found to be lost; it
+defaults to 0, so nothing changes unless it is set.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/raid5.c | 91 ++++++++++++++++++++++++++++++++++++++++++++++
- drivers/md/raid5.h |  2 +
- 2 files changed, 93 insertions(+)
+ drivers/md/md.c    | 57 +++++++++++++++++++++++++++++++--
+ drivers/md/md.h    |  6 ++++
+ drivers/md/raid5.c | 78 ++++++++++++++++++++++++++++++++++++++++++++++
+ drivers/md/raid5.h |  1 +
+ 4 files changed, 140 insertions(+), 2 deletions(-)
 
-diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 29d4f57e4b54..fa9d5673d9f7 100644
---- a/drivers/md/raid5.c
-+++ b/drivers/md/raid5.c
-@@ -6307,6 +6307,12 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
- 	bool split = false;
- 	bool on_wq;
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index 5a4095d04fbb..9a845f0ef902 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -455,6 +455,13 @@ static void md_submit_bio(struct bio *bio)
+ 		return;
+ 	}
  
-+	if (unlikely(READ_ONCE(conf->stripe_lost)) && rw == WRITE &&
-+	    bio_sectors(bi)) {
-+		bio_io_error(bi);
-+		return true;
++	/* Let empty flushes through, as for a read-only array below. */
++	if (unlikely(test_bit(MD_DATA_LOST, &mddev->flags)) &&
++	    rw == WRITE && bio_sectors(bio)) {
++		bio_io_error(bio);
++		return;
 +	}
 +
- 	if (unlikely(bi->bi_opf & REQ_PREFLUSH)) {
- 		int ret = log_handle_flush_request(conf, bi);
+ 	bio = bio_split_to_limits(bio);
+ 	if (!bio)
+ 		return;
+@@ -4221,7 +4228,8 @@ level_store(struct mddev *mddev, const char *buf, size_t len)
+ 	    mddev->sysfs_active)
+ 		goto out_unlock;
  
-@@ -7454,6 +7460,89 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
+-	if (test_bit(MD_BROKEN, &mddev->flags)) {
++	if (test_bit(MD_BROKEN, &mddev->flags) ||
++	    test_bit(MD_DATA_LOST, &mddev->flags)) {
+ 		pr_warn("md: %s: cannot change personality of a failed array\n",
+ 			mdname(mddev));
+ 		goto out_unlock;
+@@ -5470,6 +5478,16 @@ retry:
+ 		goto retry;
+ 	}
+ 
++	/*
++	 * While data is known lost, nothing may be rebuilt or rewritten on
++	 * top of it; "idle" and "frozen" are still accepted.
++	 */
++	if (test_bit(MD_DATA_LOST, &mddev->flags) &&
++	    action != ACTION_IDLE && action != ACTION_FROZEN) {
++		ret = -EBUSY;
++		goto out;
++	}
++
+ 	/* TODO: mdadm rely on "idle" to start sync_thread. */
+ 	if (test_bit(MD_RECOVERY_RUNNING, &mddev->recovery)) {
+ 		switch (action) {
+@@ -9271,6 +9289,8 @@ static int md_seq_show(struct seq_file *seq, void *v)
+ 				seq_printf(seq, " (read-only)");
+ 			if (mddev->ro == MD_AUTO_READ)
+ 				seq_printf(seq, " (auto-read-only)");
++			if (test_bit(MD_DATA_LOST, &mddev->flags))
++				seq_puts(seq, " (data-lost)");
+ 			seq_printf(seq, " %s", mddev->pers->head.name);
+ 		} else {
+ 			seq_printf(seq, "inactive");
+@@ -9497,6 +9517,34 @@ void md_sync_error(struct mddev *mddev)
+ }
+ EXPORT_SYMBOL(md_sync_error);
+ 
++/*
++ * Data that cannot be reconstructed has been found.  Refuse writes, and
++ * stop any sync thread and keep a new one from starting, so that neither
++ * builds on it.  This is kept apart from MD_RECOVERY_FROZEN, which
++ * "idle", a read-write transition or adding a spare would clear; only
++ * md_clear_data_lost() lifts it.  Bios already accepted are completed.
++ */
++void md_set_data_lost(struct mddev *mddev)
++{
++	if (test_and_set_bit(MD_DATA_LOST, &mddev->flags))
++		return;
++	md_sync_error(mddev);
++	sysfs_notify_dirent_safe(mddev->sysfs_state);
++	sysfs_notify_dirent_safe(mddev->sysfs_action);
++}
++EXPORT_SYMBOL_GPL(md_set_data_lost);
++
++void md_clear_data_lost(struct mddev *mddev)
++{
++	if (!test_and_clear_bit(MD_DATA_LOST, &mddev->flags))
++		return;
++	set_bit(MD_RECOVERY_NEEDED, &mddev->recovery);
++	md_wakeup_thread(mddev->thread);
++	sysfs_notify_dirent_safe(mddev->sysfs_state);
++	sysfs_notify_dirent_safe(mddev->sysfs_action);
++}
++EXPORT_SYMBOL_GPL(md_clear_data_lost);
++
+ /* md_write_start(mddev, bi)
+  * If we need to update some array metadata (e.g. 'active' flag
+  * in superblock) before writing, schedule a superblock update
+@@ -10514,6 +10562,10 @@ static void md_start_sync(struct work_struct *ws)
+ 		goto not_running;
+ 	}
+ 
++	/* Data lost since md_check_recovery() queued this work. */
++	if (test_bit(MD_DATA_LOST, &mddev->flags))
++		goto not_running;
++
+ 	if (!md_choose_sync_action(mddev, &spares))
+ 		goto not_running;
+ 
+@@ -10772,7 +10824,8 @@ void md_check_recovery(struct mddev *mddev)
+ 		clear_bit(MD_RECOVERY_DONE, &mddev->recovery);
+ 
+ 		if (test_and_clear_bit(MD_RECOVERY_NEEDED, &mddev->recovery) &&
+-		    !test_bit(MD_RECOVERY_FROZEN, &mddev->recovery)) {
++		    !test_bit(MD_RECOVERY_FROZEN, &mddev->recovery) &&
++		    !test_bit(MD_DATA_LOST, &mddev->flags)) {
+ 			queue_work(md_misc_wq, &mddev->sync_work);
+ 		} else {
+ 			clear_bit(MD_RECOVERY_RUNNING, &mddev->recovery);
+diff --git a/drivers/md/md.h b/drivers/md/md.h
+index 324ed441d856..53b61eae980a 100644
+--- a/drivers/md/md.h
++++ b/drivers/md/md.h
+@@ -351,6 +351,9 @@ struct md_cluster_operations;
+  * @MD_FAILLAST_DEV: Allow last rdev to be removed.
+  * @MD_SERIALIZE_POLICY: Enforce write IO is not reordered, just used by raid1.
+  * @MD_DM_SUSPENDING: This DM raid device is suspending.
++ * @MD_DATA_LOST: Data that cannot be reconstructed was found.  Writes are
++ *		   refused and no sync thread is started until it is cleared
++ *		   by the administrator.
+  *
+  * change UNSUPPORTED_MDDEV_FLAGS for each array type if new flag is added
+  */
+@@ -371,6 +374,7 @@ enum mddev_flags {
+ 	MD_FAILLAST_DEV,
+ 	MD_SERIALIZE_POLICY,
+ 	MD_DM_SUSPENDING,
++	MD_DATA_LOST,
+ };
+ 
+ enum mddev_sb_flags {
+@@ -924,6 +928,8 @@ extern void md_write_inc(struct mddev *mddev, struct bio *bi);
+ extern void md_write_end(struct mddev *mddev);
+ extern void md_done_sync(struct mddev *mddev, int blocks);
+ extern void md_sync_error(struct mddev *mddev);
++void md_set_data_lost(struct mddev *mddev);
++void md_clear_data_lost(struct mddev *mddev);
+ extern void md_error(struct mddev *mddev, struct md_rdev *rdev);
+ extern void md_finish_reshape(struct mddev *mddev);
+ void md_submit_discard_bio(struct mddev *mddev, struct md_rdev *rdev,
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 29d4f57e4b54..6896d28e48fa 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -7454,6 +7454,82 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
  					raid5_show_skip_copy,
  					raid5_store_skip_copy);
  
@@ -58,7 +195,7 @@ index 29d4f57e4b54..fa9d5673d9f7 100644
 +	spin_lock(&mddev->lock);
 +	conf = mddev->private;
 +	if (conf)
-+		ret = sprintf(page, "%d\n", conf->lost_stripe_readonly);
++		ret = sysfs_emit(page, "%d\n", conf->lost_stripe_readonly);
 +	spin_unlock(&mddev->lock);
 +	return ret;
 +}
@@ -94,21 +231,13 @@ index 29d4f57e4b54..fa9d5673d9f7 100644
 +static ssize_t
 +raid5_show_stripe_lost(struct mddev *mddev, char *page)
 +{
-+	struct r5conf *conf;
-+	int ret = 0;
-+
-+	spin_lock(&mddev->lock);
-+	conf = mddev->private;
-+	if (conf)
-+		ret = sprintf(page, "%d\n", READ_ONCE(conf->stripe_lost));
-+	spin_unlock(&mddev->lock);
-+	return ret;
++	return sysfs_emit(page, "%d\n",
++			  test_bit(MD_DATA_LOST, &mddev->flags));
 +}
 +
 +static ssize_t
 +raid5_store_stripe_lost(struct mddev *mddev, const char *page, size_t len)
 +{
-+	struct r5conf *conf;
 +	bool new;
 +	int err;
 +
@@ -118,11 +247,12 @@ index 29d4f57e4b54..fa9d5673d9f7 100644
 +	err = mddev_lock(mddev);
 +	if (err)
 +		return err;
-+	conf = mddev->private;
-+	if (!conf)
++	if (!mddev->private)
 +		err = -ENODEV;
++	else if (new)
++		md_set_data_lost(mddev);
 +	else
-+		WRITE_ONCE(conf->stripe_lost, new);
++		md_clear_data_lost(mddev);
 +	mddev_unlock(mddev);
 +	return err ?: len;
 +}
@@ -135,7 +265,7 @@ index 29d4f57e4b54..fa9d5673d9f7 100644
  static ssize_t
  stripe_cache_active_show(struct mddev *mddev, char *page)
  {
-@@ -7546,6 +7635,8 @@ static struct attribute *raid5_attrs[] =  {
+@@ -7546,6 +7622,8 @@ static struct attribute *raid5_attrs[] =  {
  	&raid5_preread_bypass_threshold.attr,
  	&raid5_group_thread_cnt.attr,
  	&raid5_skip_copy.attr,
@@ -145,15 +275,14 @@ index 29d4f57e4b54..fa9d5673d9f7 100644
  	&raid5_stripe_size.attr,
  	&r5c_journal_mode.attr,
 diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
-index e64be9ef8240..18be54761032 100644
+index e64be9ef8240..ea11ea695635 100644
 --- a/drivers/md/raid5.h
 +++ b/drivers/md/raid5.h
-@@ -633,6 +633,8 @@ struct r5conf {
+@@ -633,6 +633,7 @@ struct r5conf {
  	int			bypass_count; /* bypassed prereads */
  	int			bypass_threshold; /* preread nice */
  	int			skip_copy; /* Don't copy data from bio to stripe cache */
 +	int			lost_stripe_readonly; /* set stripe_lost on loss */
-+	int			stripe_lost; /* writes are being refused */
  	struct list_head	*last_hold; /* detect hold_list promotions */
  
  	atomic_t		reshape_stripes; /* stripes with pending writes for reshape */

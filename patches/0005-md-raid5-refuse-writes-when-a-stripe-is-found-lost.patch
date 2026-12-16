@@ -1,6 +1,6 @@
-From b920f81c030c26331fe2b5851e4135369645211b Mon Sep 17 00:00:00 2001
+From 3c63fd76c9479cbe225a142e6bd535474107ec18 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Sun, 13 Dec 2026 16:08:34 +0900
+Date: Wed, 16 Dec 2026 20:28:49 +0900
 Subject: [PATCH 5/6] md/raid5: refuse writes when a stripe is found lost
 
 handle_stripe() already knows when a stripe has more failed members
@@ -10,57 +10,54 @@ the stripe.  It fails the I/O to that stripe and records bad blocks,
 but the rest of the array carries on taking writes, and a running
 recovery carries on onto a spare that can only be partly rebuilt.
 
-When 'lost_stripe_readonly' is set, set 'stripe_lost' at that point,
-so that writes to the whole array are refused, and freeze recovery.
-Interrupting it alone is not enough, as md_check_recovery() would
-start it again straight away.  A spare that was being rebuilt keeps
-its recovery_offset and is not made active, as for any interrupted
-recovery.  sync_action is notified, as md_frozen_sync_thread() does,
-so that a monitor polling it sees the array go frozen.
+When 'lost_stripe_readonly' is set, set MD_DATA_LOST at that point
+through md_set_data_lost(), which interrupts a running sync thread with
+md_sync_error() and keeps a new one from starting.  A spare that was
+being rebuilt keeps its recovery_offset and is not made active, as for
+any interrupted recovery; a reshape stays where it stopped and goes on
+once 'stripe_lost' is cleared.  Writes already taken into the stripe
+cache are completed; only bios submitted from then on are refused.
+
+The stripe is logged every time, rate limited, even when the flag was
+already set by hand or by an earlier stripe, so that a loss is not
+hidden behind an earlier one.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/raid5.c | 28 ++++++++++++++++++++++++++++
- 1 file changed, 28 insertions(+)
+ drivers/md/raid5.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
 
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index fa9d5673d9f7..65817e3bc0c2 100644
+index 6896d28e48fa..2e67bd133f54 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -3635,6 +3635,32 @@ static void stripe_set_idx(sector_t stripe, struct r5conf *conf, int previous,
+@@ -3635,6 +3635,25 @@ static void stripe_set_idx(sector_t stripe, struct r5conf *conf, int previous,
  			     &dd_idx, sh);
  }
  
 +/*
 + * More members of this stripe have failed or carry bad blocks than the
 + * array can reconstruct from.  If asked to, stop writes to the array
-+ * and stop any recovery, so that neither builds on the lost stripe.
-+ * Recovery is frozen rather than only interrupted, as it would
-+ * otherwise be restarted at once; writing "idle" to sync_action lets
-+ * it run again.
++ * and any sync thread, so that neither builds on the lost stripe.  The
++ * stripe is logged even if stripe_lost was already set, by hand or by
++ * an earlier stripe, so that every loss is seen.
 + */
 +static void handle_lost_stripe(struct r5conf *conf, struct stripe_head *sh)
 +{
 +	struct mddev *mddev = conf->mddev;
 +
-+	if (!READ_ONCE(conf->lost_stripe_readonly) ||
-+	    READ_ONCE(conf->stripe_lost))
++	if (!READ_ONCE(conf->lost_stripe_readonly))
 +		return;
 +
-+	WRITE_ONCE(conf->stripe_lost, 1);
-+	pr_crit("md/raid:%s: stripe at sector %llu lost, refusing writes\n",
-+		mdname(mddev), (unsigned long long)sh->sector);
-+	set_bit(MD_RECOVERY_FROZEN, &mddev->recovery);
-+	if (test_bit(MD_RECOVERY_RUNNING, &mddev->recovery))
-+		set_bit(MD_RECOVERY_INTR, &mddev->recovery);
-+	md_wakeup_thread(mddev->thread);
-+	sysfs_notify_dirent_safe(mddev->sysfs_action);
++	pr_crit_ratelimited("md/raid:%s: stripe at sector %llu lost, refusing writes\n",
++			    mdname(mddev), (unsigned long long)sh->sector);
++	md_set_data_lost(mddev);
 +}
 +
  static void
  handle_failed_stripe(struct r5conf *conf, struct stripe_head *sh,
  		     struct stripe_head_state *s, int disks)
-@@ -5153,6 +5179,8 @@ static void handle_stripe(struct stripe_head *sh)
+@@ -5153,6 +5172,8 @@ static void handle_stripe(struct stripe_head *sh)
  		sh->check_state = 0;
  		sh->reconstruct_state = 0;
  		break_stripe_batch_list(sh, 0);

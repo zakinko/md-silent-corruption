@@ -1,0 +1,162 @@
+From 8137ebec65786abcdc47bceaeeccb45d6d4047a6 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 16:08:20 +0900
+Subject: [PATCH 4/6] md/raid5: add a switch to refuse writes after a stripe is
+ lost
+
+Once a stripe has lost more members than the array has redundancy,
+the data in it cannot be read back, and every further write to the
+array is computed against a stripe set that is already wrong in
+places.  An administrator who wants to stop and copy off what is still
+readable has no way to stop writes short of stopping the array or
+setting it read-only, and the latter also stops recovery and needs the
+array not to be in use.
+
+Add two attributes.  'stripe_lost' reads 1 while writes to the array
+are refused with an I/O error; reads keep working.  Writing 0 clears
+it and writing 1 sets it by hand.  'lost_stripe_readonly' is the
+opt-in for the following patch, which sets 'stripe_lost' when a
+stripe is found to be lost; it defaults to 0, so nothing changes
+unless it is set.
+
+Empty flushes are let through, as md_submit_bio() does for a
+read-only array.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid5.c | 91 ++++++++++++++++++++++++++++++++++++++++++++++
+ drivers/md/raid5.h |  2 +
+ 2 files changed, 93 insertions(+)
+
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 29d4f57e4b54..fa9d5673d9f7 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -6307,6 +6307,12 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
+ 	bool split = false;
+ 	bool on_wq;
+ 
++	if (unlikely(READ_ONCE(conf->stripe_lost)) && rw == WRITE &&
++	    bio_sectors(bi)) {
++		bio_io_error(bi);
++		return true;
++	}
++
+ 	if (unlikely(bi->bi_opf & REQ_PREFLUSH)) {
+ 		int ret = log_handle_flush_request(conf, bi);
+ 
+@@ -7454,6 +7460,89 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
+ 					raid5_show_skip_copy,
+ 					raid5_store_skip_copy);
+ 
++static ssize_t
++raid5_show_lost_stripe_readonly(struct mddev *mddev, char *page)
++{
++	struct r5conf *conf;
++	int ret = 0;
++
++	spin_lock(&mddev->lock);
++	conf = mddev->private;
++	if (conf)
++		ret = sprintf(page, "%d\n", conf->lost_stripe_readonly);
++	spin_unlock(&mddev->lock);
++	return ret;
++}
++
++static ssize_t
++raid5_store_lost_stripe_readonly(struct mddev *mddev, const char *page,
++				 size_t len)
++{
++	struct r5conf *conf;
++	bool new;
++	int err;
++
++	if (kstrtobool(page, &new))
++		return -EINVAL;
++
++	err = mddev_lock(mddev);
++	if (err)
++		return err;
++	conf = mddev->private;
++	if (!conf)
++		err = -ENODEV;
++	else
++		WRITE_ONCE(conf->lost_stripe_readonly, new);
++	mddev_unlock(mddev);
++	return err ?: len;
++}
++
++static struct md_sysfs_entry
++raid5_lost_stripe_readonly = __ATTR(lost_stripe_readonly, 0644,
++				    raid5_show_lost_stripe_readonly,
++				    raid5_store_lost_stripe_readonly);
++
++static ssize_t
++raid5_show_stripe_lost(struct mddev *mddev, char *page)
++{
++	struct r5conf *conf;
++	int ret = 0;
++
++	spin_lock(&mddev->lock);
++	conf = mddev->private;
++	if (conf)
++		ret = sprintf(page, "%d\n", READ_ONCE(conf->stripe_lost));
++	spin_unlock(&mddev->lock);
++	return ret;
++}
++
++static ssize_t
++raid5_store_stripe_lost(struct mddev *mddev, const char *page, size_t len)
++{
++	struct r5conf *conf;
++	bool new;
++	int err;
++
++	if (kstrtobool(page, &new))
++		return -EINVAL;
++
++	err = mddev_lock(mddev);
++	if (err)
++		return err;
++	conf = mddev->private;
++	if (!conf)
++		err = -ENODEV;
++	else
++		WRITE_ONCE(conf->stripe_lost, new);
++	mddev_unlock(mddev);
++	return err ?: len;
++}
++
++static struct md_sysfs_entry
++raid5_stripe_lost = __ATTR(stripe_lost, 0644,
++			   raid5_show_stripe_lost,
++			   raid5_store_stripe_lost);
++
+ static ssize_t
+ stripe_cache_active_show(struct mddev *mddev, char *page)
+ {
+@@ -7546,6 +7635,8 @@ static struct attribute *raid5_attrs[] =  {
+ 	&raid5_preread_bypass_threshold.attr,
+ 	&raid5_group_thread_cnt.attr,
+ 	&raid5_skip_copy.attr,
++	&raid5_lost_stripe_readonly.attr,
++	&raid5_stripe_lost.attr,
+ 	&raid5_rmw_level.attr,
+ 	&raid5_stripe_size.attr,
+ 	&r5c_journal_mode.attr,
+diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
+index e64be9ef8240..18be54761032 100644
+--- a/drivers/md/raid5.h
++++ b/drivers/md/raid5.h
+@@ -633,6 +633,8 @@ struct r5conf {
+ 	int			bypass_count; /* bypassed prereads */
+ 	int			bypass_threshold; /* preread nice */
+ 	int			skip_copy; /* Don't copy data from bio to stripe cache */
++	int			lost_stripe_readonly; /* set stripe_lost on loss */
++	int			stripe_lost; /* writes are being refused */
+ 	struct list_head	*last_hold; /* detect hold_list promotions */
+ 
+ 	atomic_t		reshape_stripes; /* stripes with pending writes for reshape */
+-- 
+2.54.0 (Apple Git-157)
+

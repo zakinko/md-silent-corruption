@@ -30,6 +30,10 @@ fi
 cp "$here/guest-test.sh" "$root/guest-test.sh"
 printf '#!/bin/sh\necho "$*" >> /run/events\n' > "$root/ev.sh"
 chmod +x "$root/ev.sh"
+# mdadm --monitor mails through /usr/lib/sendmail; keep what it sends
+mkdir -p "$root/usr/lib"
+printf '#!/bin/sh\ncat >> /run/mail\n' > "$root/usr/lib/sendmail"
+chmod +x "$root/usr/lib/sendmail"
 cat > "$root/init" <<'EOF'
 #!/bin/sh
 export PATH=/sbin:/bin

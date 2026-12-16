@@ -49,8 +49,27 @@ jobs:
           # cases added for what the review changed have to fail
           - name: mdadm-badblocks-before-review
             patches: '*'
-            mdadm_patches: '000[12]-* ../ci/mdadm-old/0003-before-review'
-            expect_fail: mon-bb-stop-writes mon-bb-after-rebuild-no-spare mon-bb-degraded-stop-writes
+            mdadm_patches: '../ci/mdadm-rv2/000[12]-* ../ci/mdadm-old/0003-before-review'
+            expect_fail: mon-bb-stop-writes mon-bb-after-rebuild-no-spare mon-bb-degraded-stop-writes mon-bb-many-ranges mon-bb-journal mon-bb-mail mon-bb-spare-later mon-bb-frozen
+          # mdadm as it was before the second review (2026-12-16): the
+          # cases added for that review have to fail
+          - name: mdadm-badblocks-rv2
+            patches: '*'
+            mdadm_patches: '../ci/mdadm-rv2/*'
+            expect_fail: mon-bb-many-ranges mon-bb-journal mon-bb-mail mon-bb-spare-later mon-bb-frozen
+          # the kernel side as it was before that review, with
+          # stripe_lost kept in r5conf and recovery held by
+          # MD_RECOVERY_FROZEN
+          - name: kernel-badblocks-rv2
+            patches: '000[123]-* ../ci/kernel-rv2/000[456]-*'
+            mdadm_patches: '*'
+            expect_fail: raid5-lost-sticky raid5-lost-recovery-sticky raid5-lost-preset
+          # no stripe_lost at all: Monitor falls back to STOP_ARRAY_RO,
+          # which mon-bb-stop-busy exercises; the raid5 cases cannot run
+          - name: kernel-without-stripe-lost
+            patches: '000[123]-*'
+            mdadm_patches: '*'
+            expect_fail: 'raid5-[^:]* mon-bb-spare-later'
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

@@ -350,7 +350,7 @@ raid5_recovery() {	# name knob
 	echo "sync_action=$act stripe_lost=$lost vdd state=$st"
 	if [ $knob = 1 ]; then
 		expect "$name: stripe_lost is set" $([ "$lost" = 1 ]; echo $?)
-		expect "$name: recovery is frozen" $([ "$act" = frozen ]; echo $?)
+		expect "$name: recovery is stopped" $([ "$act" != recover ]; echo $?)
 		expect "$name: spare is not made active" \
 			$(echo "$st" | grep -q in_sync; [ $? != 0 ]; echo $?)
 		expect "$name: writes are refused" $(can_write; [ $? != 0 ]; echo $?)
@@ -368,6 +368,150 @@ raid5_two_members raid5-knob-off-two-members 0
 raid5_two_members raid5-knob-on-two-members 1
 raid5_recovery raid5-knob-off-recovery 0
 raid5_recovery raid5-knob-on-recovery 1
+
+# --- what lifts stripe_lost (review of 2026-12-16)
+
+write_err() {	# 0 if a write to md0 fails with an I/O error
+	dd if=/dev/zero of=/dev/md0 bs=4k count=1 oflag=direct 2>&1 |
+		grep -q 'I/O error'
+}
+
+flush_ok() {	# an empty flush, as fsync of the block device sends
+	dd if=/dev/zero of=/dev/md0 bs=4k count=0 conv=fsync 2>/dev/null
+}
+
+discard_ok() {
+	blkdiscard -o 0 -l 1048576 /dev/md0 2>/dev/null
+}
+
+still_lost() {	# what: stripe_lost and refused writes survive <what>
+	expect "$name: stripe_lost stays set after $1" \
+		$([ "$(cat /sys/block/md0/md/stripe_lost)" = 1 ]; echo $?)
+	expect "$name: writes stay refused after $1" $(write_err; echo $?)
+}
+
+# set by hand: writes fail with EIO, empty flushes pass, discards fail;
+# nothing but writing 0 lifts it
+raid5_lost_sticky() {
+	name=raid5-lost-sticky
+	echo "=== $name"
+	echo Y > /sys/module/raid456/parameters/devices_handle_discard_safely 2>/dev/null
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=4 \
+		--metadata=1.2 --bitmap=none --assume-clean \
+		/dev/vda /dev/vdb /dev/vdc /dev/vdd || {
+		expect "$name: create array" 1; raid5_done; return; }
+	echo "discard_max_bytes=$(cat /sys/block/md0/queue/discard_max_bytes)"
+	expect "$name: discard works before" $(discard_ok; echo $?)
+	echo 1 > /sys/block/md0/md/stripe_lost
+	grep '^md0' /proc/mdstat
+	expect "$name: mdstat shows it" \
+		$(grep -q '^md0 : active (data-lost) raid5' /proc/mdstat; echo $?)
+	expect "$name: writes fail with EIO" $(write_err; echo $?)
+	expect "$name: reads still work" $(can_read; echo $?)
+	expect "$name: empty flush passes" $(flush_ok; echo $?)
+	expect "$name: discard is refused" $(discard_ok; [ $? != 0 ]; echo $?)
+	echo check > /sys/block/md0/md/sync_action 2>/dev/null
+	rc=$?
+	sleep 1
+	expect "$name: check is refused" \
+		$([ $rc != 0 ] && [ "$(cat /sys/block/md0/md/sync_action)" != check ]; echo $?)
+	still_lost "check"
+	echo idle > /sys/block/md0/md/sync_action
+	still_lost "idle"
+	mdadm --readonly /dev/md0
+	mdadm --readwrite /dev/md0
+	still_lost "readonly and readwrite"
+	echo 0 > /sys/block/md0/md/stripe_lost
+	expect "$name: writes resume after writing 0" $(can_write; echo $?)
+	expect "$name: mdstat clears" \
+		$(grep -q '(data-lost)' /proc/mdstat; [ $? != 0 ]; echo $?)
+	expect "$name: check runs again" \
+		$(echo check > /sys/block/md0/md/sync_action; echo $?)
+	echo N > /sys/module/raid456/parameters/devices_handle_discard_safely 2>/dev/null
+	raid5_done
+}
+
+# a recovery stopped at a lost stripe stays stopped through "idle",
+# "check", a spare being added and readonly/readwrite, and goes on once
+# stripe_lost is cleared
+raid5_lost_recovery_sticky() {
+	name=raid5-lost-recovery-sticky
+	echo "=== $name"
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--spare-devices=1 --metadata=1.2 --bitmap=none --assume-clean \
+		/dev/vda /dev/vdb /dev/vdc /dev/vdd || {
+		expect "$name: create array" 1; raid5_done; return; }
+	echo "$ERR_START 512" > /sys/block/md0/md/dev-vda/bad_blocks
+	echo 1 > /sys/block/md0/md/lost_stripe_readonly
+	mdadm /dev/md0 --fail /dev/vdc
+	n=0
+	until [ "$(cat /sys/block/md0/md/stripe_lost)" = 1 ]; do
+		n=$((n + 1))
+		[ $n -gt 120 ] && { echo "TIMEOUT waiting for stripe_lost"; break; }
+		sleep 1
+	done
+	sleep 2
+	echo "after loss: sync_action=$(cat /sys/block/md0/md/sync_action) vdd=$(dev_state vdd)"
+	not_rebuilt() {	# what
+		sleep 3
+		expect "$name: no recovery after $1" \
+			$([ "$(cat /sys/block/md0/md/sync_action)" != recover ] &&
+			  ! dev_state vdd | grep -q in_sync; echo $?)
+		still_lost "$1"
+	}
+	echo idle > /sys/block/md0/md/sync_action
+	not_rebuilt "idle"
+	echo check > /sys/block/md0/md/sync_action 2>/dev/null
+	not_rebuilt "check"
+	echo frozen > /sys/block/md0/md/sync_action
+	echo idle > /sys/block/md0/md/sync_action
+	not_rebuilt "frozen then idle"
+	mdadm /dev/md0 --remove /dev/vdc >/dev/null 2>&1
+	mdadm /dev/md0 --add /dev/vdc >/dev/null 2>&1
+	not_rebuilt "adding a spare"
+	mdadm --readonly /dev/md0
+	mdadm --readwrite /dev/md0
+	not_rebuilt "readonly and readwrite"
+	echo 0 > /sys/block/md0/md/lost_stripe_readonly
+	echo 0 > /sys/block/md0/md/stripe_lost
+	n=0
+	until dev_state vdd | grep -q in_sync; do
+		n=$((n + 1))
+		[ $n -gt 120 ] && { echo "TIMEOUT waiting for recovery"; break; }
+		sleep 1
+	done
+	expect "$name: recovery completes after writing 0" \
+		$(dev_state vdd | grep -q in_sync; echo $?)
+	raid5_done
+}
+
+# set by hand before anything is lost: a recovery does not start at all
+raid5_lost_preset() {
+	name=raid5-lost-preset
+	echo "=== $name"
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--spare-devices=1 --metadata=1.2 --bitmap=none --assume-clean \
+		/dev/vda /dev/vdb /dev/vdc /dev/vdd || {
+		expect "$name: create array" 1; raid5_done; return; }
+	echo 1 > /sys/block/md0/md/lost_stripe_readonly
+	echo 1 > /sys/block/md0/md/stripe_lost
+	mdadm /dev/md0 --fail /dev/vdc
+	sleep 5
+	echo "sync_action=$(cat /sys/block/md0/md/sync_action) vdd=$(dev_state vdd)"
+	expect "$name: no recovery onto the spare" \
+		$(dev_state vdd | grep -q in_sync; [ $? != 0 ]; echo $?)
+	expect "$name: stripe_lost stays set" \
+		$([ "$(cat /sys/block/md0/md/stripe_lost)" = 1 ]; echo $?)
+	raid5_done
+}
+
+dev_state() {	# member
+	cat /sys/block/md0/md/dev-$1/state 2>/dev/null
+}
+
+raid5_lost_sticky
+raid5_lost_recovery_sticky
+raid5_lost_preset
 
 # --- mdadm --monitor: POLICY badblocks=
 #
@@ -587,6 +731,152 @@ mon_stop_writes mon-bb-stop-writes "POLICY badblocks=replace"
 mon_after_rebuild
 mon_after_rebuild_no_spare
 mon_degraded_stop_writes
+
+# --- review of 2026-12-16
+
+# more ranges than fit in a 64-byte buffer
+mon_many_ranges() {
+	name=mon-bb-many-ranges
+	echo "=== $name"
+	mon_create 3 0 /dev/vda /dev/vdb /dev/vdc ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	for i in 0 1 2 3 4 5 6 7; do
+		set_bb vda $((ERR_START + i * 64))
+	done
+	echo "vda bad_blocks: $(wc -c < /sys/block/md0/md/dev-vda/bad_blocks) bytes"
+	mon_start "POLICY badblocks=replace"
+	mon_stop
+	expect "$name: BadBlocks is raised" $(has_event BadBlocks vda; echo $?)
+	expect "$name: the member is failed" $(dev_state vda | grep -q faulty; echo $?)
+	mon_done
+}
+
+# a journal device is not a spare: with no spare the member is failed,
+# not marked for a replacement that never comes
+mon_journal() {
+	name=mon-bb-journal
+	echo "=== $name"
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--metadata=1.2 --assume-clean --write-journal /dev/vdd \
+		/dev/vda /dev/vdb /dev/vdc ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	echo "vdd: $(dev_state vdd)"
+	mon_start "POLICY badblocks=replace"
+	set_bb vda $ERR_START
+	mon_stop
+	echo "vda: $(dev_state vda)"
+	expect "$name: BadBlocksFail is raised" $(has_event BadBlocksFail vda; echo $?)
+	expect "$name: no replacement is asked for" \
+		$(has_event BadBlocksReplace vda; [ $? != 0 ]; echo $?)
+	expect "$name: the journal is left alone" \
+		$(dev_state vdd | grep -q journal; echo $?)
+	mon_done
+}
+
+# MAILADDR alone hears about bad blocks
+mon_mail() {
+	name=mon-bb-mail
+	echo "=== $name"
+	mon_create 3 1 /dev/vda /dev/vdb /dev/vdc /dev/vdd ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	rm -f /run/mail
+	printf 'MAILADDR root@localhost\nPOLICY badblocks=replace\n' > /etc/mdadm.conf
+	mdadm --monitor --config=/etc/mdadm.conf --delay=1 /dev/md0 \
+		>/run/monitor.log 2>&1 &
+	monpid=$!
+	sleep 2
+	set_bb vda $ERR_START
+	sleep 4
+	kill $monpid 2>/dev/null
+	wait $monpid 2>/dev/null
+	echo "--- mail subjects"
+	grep '^Subject:' /run/mail 2>/dev/null
+	expect "$name: BadBlocks is mailed" \
+		$(grep -q '^Subject: BadBlocks event' /run/mail; echo $?)
+	expect "$name: BadBlocksReplace is mailed" \
+		$(grep -q '^Subject: BadBlocksReplace event' /run/mail; echo $?)
+	mon_done
+}
+
+# writes stopped for want of a spare; a spare added afterwards takes
+# one member, and the other is not failed while that runs
+mon_spare_later() {
+	name=mon-bb-spare-later
+	echo "=== $name"
+	mon_create 3 0 /dev/vda /dev/vdb /dev/vdc ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	set_bb vda $ERR_START
+	set_bb vdb $((ERR_START + 2048))
+	echo 2000 > /sys/block/md0/md/sync_speed_max
+	mon_start "POLICY badblocks=replace"
+	mdadm /dev/md0 --add /dev/vdd >/dev/null
+	sleep 3
+	echo "vda: $(dev_state vda) vdb: $(dev_state vdb) vdd: $(dev_state vdd)"
+	expect "$name: writes were stopped first" \
+		$(grep -q '^BadBlocksStopWrites /dev/md0' /run/events; echo $?)
+	expect "$name: the added spare replaces a member" \
+		$(grep -qE '^BadBlocksReplace /dev/md0 /dev/vd[ab]$' /run/events; echo $?)
+	expect "$name: the other member is not failed meanwhile" \
+		$(grep -q '^BadBlocksFail ' /run/events; [ $? != 0 ]; echo $?)
+	echo system > /sys/block/md0/md/sync_speed_max
+	mon_stop
+	mon_done
+}
+
+# bad blocks appear while sync_action is frozen: nothing is done until
+# it reads idle, and then the spare is used
+mon_frozen() {
+	name=mon-bb-frozen
+	echo "=== $name"
+	mon_create 3 1 /dev/vda /dev/vdb /dev/vdc /dev/vdd ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	echo frozen > /sys/block/md0/md/sync_action
+	mon_start "POLICY badblocks=replace"
+	set_bb vda $ERR_START
+	sleep 3
+	expect "$name: nothing is done while frozen" \
+		$(grep -qE '^BadBlocks(Replace|Fail) ' /run/events; [ $? != 0 ]; echo $?)
+	echo idle > /sys/block/md0/md/sync_action
+	mon_stop
+	expect "$name: the member is replaced once idle" \
+		$(has_event BadBlocksReplace vda; echo $?)
+	mon_done
+}
+
+# a kernel without stripe_lost: STOP_ARRAY_RO fails while the array is
+# open; that is reported once and retried until it works
+mon_stop_busy() {
+	name=mon-bb-stop-busy
+	echo "=== $name"
+	mon_create 3 0 /dev/vda /dev/vdb /dev/vdc ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	if [ -e /sys/block/md0/md/stripe_lost ]; then
+		echo "SKIP: $name: the kernel has stripe_lost"; mon_done; return
+	fi
+	set_bb vda $ERR_START
+	set_bb vdb $((ERR_START + 2048))
+	exec 3</dev/md0
+	mon_start "POLICY badblocks=replace"
+	sleep 3
+	echo "while open: $(cat /sys/block/md0/md/array_state)"
+	expect "$name: the failure is raised once" \
+		$([ "$(grep -c '^BadBlocksCannotStopWrites /dev/md0' /run/events)" = 1 ]; echo $?)
+	exec 3<&-
+	mon_stop
+	echo "after close: $(cat /sys/block/md0/md/array_state)"
+	expect "$name: writes are stopped once closed" \
+		$(grep -q '^BadBlocksStopWrites /dev/md0' /run/events; echo $?)
+	expect "$name: the array is read-only" \
+		$(grep -q readonly /sys/block/md0/md/array_state; echo $?)
+	mon_done
+}
+
+mon_many_ranges
+mon_journal
+mon_mail
+mon_spare_later
+mon_frozen
+mon_stop_busy
 
 # --- why mdadm --add was refused on a degraded raid5 (2026-12-13)
 add_diag() {	# name use-error-target

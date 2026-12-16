@@ -1,4 +1,4 @@
-From e05836f70131d9f2bcb44921b40976c3f4a04ba4 Mon Sep 17 00:00:00 2001
+From 4e5dcff19989cf6cd36d0da5ea3eb3ebe2e3bc2c Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:42:01 +0900
 Subject: [PATCH 1/3] Monitor: report which member a check found mismatched
@@ -17,9 +17,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  mdadm.8.in  | 12 ++++++++++++
  mdadm.h     |  1 +
- mdmonitor.c | 27 ++++++++++++++++++++++++++-
+ mdmonitor.c | 36 ++++++++++++++++++++++++++++++++++--
  sysfs.c     |  6 ++++++
- 4 files changed, 45 insertions(+), 1 deletion(-)
+ 4 files changed, 53 insertions(+), 2 deletions(-)
 
 diff --git a/mdadm.8.in b/mdadm.8.in
 index fa13a8a4..e1e77a3a 100644
@@ -64,7 +64,7 @@ index e61f65e5..1e6c9e01 100644
  
  #define SYSFS_MAX_BUF_SIZE 64
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a709862..f5c7dc72 100644
+index 4a709862..2edbb520 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -90,6 +90,7 @@ enum event {
@@ -91,13 +91,22 @@ index 4a709862..f5c7dc72 100644
  	EVENT_SPARES_MISSING,
  	EVENT_TEST_MESSAGE
  	};
-@@ -865,13 +868,35 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -864,14 +867,43 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+ 		 * If there is a number in /mismatch_cnt,
  		 * we should report that.
  		 */
- 		if (!is_container && map_name(pers, mse->level) > 0)
+-		if (!is_container && map_name(pers, mse->level) > 0)
 -			sra = sysfs_read(-1, st->devnm, GET_MISMATCH);
-+			sra = sysfs_read(-1, st->devnm, GET_MISMATCH |
-+					 GET_DEVS | GET_DEV_MISMATCH);
++		if (!is_container && map_name(pers, mse->level) > 0) {
++			sra = sysfs_read(fd, NULL, GET_MISMATCH | GET_DEVS |
++					 GET_DEV_MISMATCH);
++			/*
++			 * A member can go away while it is read; still report
++			 * the array's own count, as before.
++			 */
++			if (!sra)
++				sra = sysfs_read(fd, NULL, GET_MISMATCH);
++		}
  		if (sra && sra->mismatch_cnt > 0) {
 +			struct mdinfo *d;
  			char cnt[80];
@@ -113,13 +122,13 @@ index 4a709862..f5c7dc72 100644
 +			 * error is otherwise invisible.
 +			 */
 +			for (d = sra->devs; d; d = d->next) {
-+				char disc[PATH_MAX];
++				char *disc;
 +
-+				if (d->mismatch_cnt <= 0 ||
-+				    strncmp(d->sys_name, "dev-", 4) != 0)
++				if (d->mismatch_cnt <= 0)
 +					continue;
-+				snprintf(disc, sizeof(disc), "/dev/%s",
-+					 d->sys_name + 4);
++				disc = map_dev_preferred(d->disk.major,
++							 d->disk.minor, 1,
++							 prefer);
 +				snprintf(cnt, sizeof(cnt),
 +					 " %d sectors differ from the other copies",
 +					 d->mismatch_cnt);
