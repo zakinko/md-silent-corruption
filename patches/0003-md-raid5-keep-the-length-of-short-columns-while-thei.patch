@@ -1,4 +1,4 @@
-From d641b46b4c810cd31ad1faff153436eecda576e6 Mon Sep 17 00:00:00 2001
+From 38055cbcae6f28658c6128da3715df3941c357a2 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 08:03:29 +0900
 Subject: [PATCH 3/3] md/raid5: keep the length of short columns while their
@@ -16,11 +16,11 @@ a device of its own size and a smaller one is refused.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/raid5.c | 72 +++++++++++++++++++++++++++++++++++++---------
- 1 file changed, 58 insertions(+), 14 deletions(-)
+ drivers/md/raid5.c | 87 +++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 75 insertions(+), 12 deletions(-)
 
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index cc6e78a9a99b..f7cee6f9068d 100644
+index cc6e78a9a99b..1d7db9d9528f 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
 @@ -8181,9 +8181,11 @@ static int raid5_set_limits(struct mddev *mddev)
@@ -38,7 +38,7 @@ index cc6e78a9a99b..f7cee6f9068d 100644
   */
  static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
  {
-@@ -8198,21 +8200,39 @@ static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
+@@ -8198,21 +8200,58 @@ static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
  			mdname(mddev));
  		return -EINVAL;
  	}
@@ -55,11 +55,17 @@ index cc6e78a9a99b..f7cee6f9068d 100644
 -			if (i >= data_disks) {
 -				pr_warn("md/raid:%s: parity device %pg is smaller than the array\n",
 -					mdname(mddev), rdev->bdev);
--				return -EINVAL;
--			}
-+		if (i < data_disks && mddev->column_sectors)
-+			live = min(live, mddev->column_sectors[i]);
-+		else if (i < data_disks && rdev && rdev->sectors < live)
++		if (i < data_disks && mddev->column_sectors) {
++			/* the superblock's word, so check it */
++			live = mddev->column_sectors[i];
++			if (live > mddev->dev_sectors ||
++			    live & ((sector_t)mddev->chunk_sectors - 1)) {
++				pr_warn("md/raid:%s: recorded size %llu of column %d is out of range\n",
++					mdname(mddev),
++					(unsigned long long)live, i);
+ 				return -EINVAL;
+ 			}
++		} else if (i < data_disks && rdev && rdev->sectors < live)
  			live = rdev->sectors &
  				~((sector_t)mddev->chunk_sectors - 1);
 +		if (rdev && rdev->sectors < live) {
@@ -70,21 +76,32 @@ index cc6e78a9a99b..f7cee6f9068d 100644
  		conf->disks[i].col_sectors = live;
  	}
 +	if (!mddev->column_sectors) {
-+		mddev->column_sectors = kcalloc(data_disks, sizeof(sector_t),
-+						GFP_KERNEL);
-+		if (!mddev->column_sectors)
++		sector_t *col;
++		int ret;
++
++		col = kcalloc(data_disks, sizeof(*col), GFP_KERNEL);
++		if (!col)
 +			return -ENOMEM;
 +		for (i = 0; i < data_disks; i++)
-+			mddev->column_sectors[i] = conf->disks[i].col_sectors;
++			col[i] = conf->disks[i].col_sectors;
 +		/* written with the next superblock update; forcing one
 +		 * here, before the bitmap is loaded, loses its dirty bits
 +		 */
-+		mddev->nr_columns = data_disks;
++		ret = md_set_column_sectors(mddev, col, data_disks);
++		kfree(col);
++		/* without the record the array still runs, as it did
++		 * before there was one
++		 */
++		if (ret == -ENOSPC)
++			pr_warn("md/raid:%s: device numbers too high to record column sizes\n",
++				mdname(mddev));
++		else if (ret)
++			return ret;
 +	}
  	return 0;
  }
  
-@@ -8697,6 +8717,29 @@ abort:
+@@ -8697,6 +8736,29 @@ abort:
  	return err;
  }
  
@@ -114,7 +131,7 @@ index cc6e78a9a99b..f7cee6f9068d 100644
  static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  {
  	struct r5conf *conf = mddev->private;
-@@ -8745,14 +8788,11 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+@@ -8745,14 +8807,11 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  
  	for (disk = first; disk <= last; disk++) {
  		p = conf->disks + disk;
@@ -130,7 +147,7 @@ index cc6e78a9a99b..f7cee6f9068d 100644
  			WRITE_ONCE(p->rdev, rdev);
  
  			err = log_modify(conf, rdev, true);
-@@ -8765,7 +8805,8 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+@@ -8765,7 +8824,8 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  		tmp = p->rdev;
  		if (test_bit(WantReplacement, &tmp->flags) &&
  		    mddev->reshape_position == MaxSector &&
@@ -140,7 +157,7 @@ index cc6e78a9a99b..f7cee6f9068d 100644
  			clear_bit(In_sync, &rdev->flags);
  			set_bit(Replacement, &rdev->flags);
  			rdev->raid_disk = disk;
-@@ -9512,6 +9553,7 @@ static struct md_personality raid6_personality =
+@@ -9512,6 +9572,7 @@ static struct md_personality raid6_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,
@@ -148,7 +165,7 @@ index cc6e78a9a99b..f7cee6f9068d 100644
  	.size		= raid5_size,
  	.check_reshape	= raid6_check_reshape,
  	.start_reshape  = raid5_start_reshape,
-@@ -9545,6 +9587,7 @@ static struct md_personality raid5_personality =
+@@ -9545,6 +9606,7 @@ static struct md_personality raid5_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,
@@ -156,7 +173,7 @@ index cc6e78a9a99b..f7cee6f9068d 100644
  	.size		= raid5_size,
  	.check_reshape	= raid5_check_reshape,
  	.start_reshape  = raid5_start_reshape,
-@@ -9579,6 +9622,7 @@ static struct md_personality raid4_personality =
+@@ -9579,6 +9641,7 @@ static struct md_personality raid4_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,

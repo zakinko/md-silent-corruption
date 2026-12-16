@@ -1,4 +1,4 @@
-From 939ef3acf60810c4ced609d53fb8cf46eb354e2d Mon Sep 17 00:00:00 2001
+From 37928a784401532013c34e3ef3d46f1a8ff7b860 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 08:04:36 +0900
 Subject: [PATCH 2/2] mdadm: understand the column sizes in the v1 superblock
@@ -16,11 +16,11 @@ decides which slot it fits.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Manage.c   |  7 ++++-
- mdadm.8.in |  7 ++++-
- mdadm.h    |  1 +
- super1.c   | 78 ++++++++++++++++++++++++++++++++++++++++++++++++++----
- 4 files changed, 86 insertions(+), 7 deletions(-)
+ Manage.c   |   7 +++-
+ mdadm.8.in |   7 +++-
+ mdadm.h    |   1 +
+ super1.c   | 111 ++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 4 files changed, 119 insertions(+), 7 deletions(-)
 
 diff --git a/Manage.c b/Manage.c
 index a299306f..2763e756 100644
@@ -71,10 +71,10 @@ index acf4e7b6..189b2a77 100644
  extern struct superswitch mbr, gpt;
  
 diff --git a/super1.c b/super1.c
-index 171b8a1b..0ac286aa 100644
+index 171b8a1b..bfabce8f 100644
 --- a/super1.c
 +++ b/super1.c
-@@ -69,11 +69,70 @@ static unsigned int calc_bitmap_size(bitmap_super_t *bms, unsigned int boundary)
+@@ -69,11 +69,93 @@ static unsigned int calc_bitmap_size(bitmap_super_t *bms, unsigned int boundary)
  	return bytes;
  }
  
@@ -113,15 +113,38 @@ index 171b8a1b..0ac286aa 100644
 +	return sizeof(*sb) + 2 * __le32_to_cpu(sb->max_dev);
 +}
 +
-+/* Growing max_dev moves the column sizes along with the end of dev_roles. */
++/* Does the column size table fit in the superblock for this max_dev? */
++static bool sb1_columns_fit(unsigned int max_dev, unsigned int n)
++{
++	unsigned int offset;
++
++	if (max_dev > (unsigned int)MAX_DEVS)
++		return false;
++	offset = ROUND_UP(sizeof(struct mdp_superblock_1) + 2 * max_dev, 8);
++	return n <= (MAX_SB_SIZE - offset) / sizeof(__u64);
++}
++
++/* Growing max_dev moves the column sizes along with the end of dev_roles.
++ * The roles it adds read as zero, as they did before the table was there,
++ * and a table that no longer fits is dropped as the kernel drops it.
++ */
 +static void sb1_set_max_dev(struct mdp_superblock_1 *sb, unsigned int max)
 +{
 +	unsigned int n = sb1_nr_columns(sb);
++	unsigned int old_max = __le32_to_cpu(sb->max_dev);
 +	__u64 *old = sb1_columns(sb);
 +
 +	sb->max_dev = __cpu_to_le32(max);
-+	if (n)
-+		memmove(sb1_columns(sb), old, n * sizeof(*old));
++	if (!n || max <= old_max)
++		return;
++	if (!sb1_columns_fit(max, n)) {
++		sb->feature_map &= ~__cpu_to_le32(MD_FEATURE_COLUMN_SIZES);
++		memset((char *)sb + 228, 0, sizeof(__u32));
++		memset(&sb->dev_roles[old_max], 0, 2 * (max - old_max));
++		return;
++	}
++	memmove(sb1_columns(sb), old, n * sizeof(*old));
++	memset(&sb->dev_roles[old_max], 0, 2 * (max - old_max));
 +}
 +
 +/* Smallest device, in sectors, that some data slot can take. */
@@ -146,7 +169,7 @@ index 171b8a1b..0ac286aa 100644
  	unsigned int *isuper = (unsigned int *)sb;
  
  /* make sure I can count... */
-@@ -422,6 +481,15 @@ static void examine_super1(struct supertype *st, char *homehost)
+@@ -422,6 +504,15 @@ static void examine_super1(struct supertype *st, char *homehost)
  		c = map_num(r6layout, __le32_to_cpu(sb->layout));
  		printf("         Layout : %s\n", c?c:"-unknown-");
  	}
@@ -162,7 +185,7 @@ index 171b8a1b..0ac286aa 100644
  	if (__le32_to_cpu(sb->level) == 10) {
  		int lo = __le32_to_cpu(sb->layout);
  		printf("         Layout :");
-@@ -1206,7 +1274,7 @@ static int update_super1(struct supertype *st, struct mdinfo *info,
+@@ -1206,7 +1297,7 @@ static int update_super1(struct supertype *st, struct mdinfo *info,
  		sb->dev_number = __cpu_to_le32(i);
  
  		if (i == max)
@@ -171,7 +194,7 @@ index 171b8a1b..0ac286aa 100644
  		if (i > max)
  			return -2;
  
-@@ -1242,7 +1310,7 @@ static int update_super1(struct supertype *st, struct mdinfo *info,
+@@ -1242,7 +1333,7 @@ static int update_super1(struct supertype *st, struct mdinfo *info,
  		if (i > max)
  			return -2;
  		if (i == max)
@@ -180,7 +203,7 @@ index 171b8a1b..0ac286aa 100644
  		sb->raid_disks = __cpu_to_le32(info->array.raid_disks);
  		sb->dev_roles[info->disk.number] =
  			__cpu_to_le16(info->disk.raid_disk);
-@@ -1640,7 +1708,7 @@ static int add_to_super1(struct supertype *st, mdu_disk_info_t *dk,
+@@ -1640,7 +1731,7 @@ static int add_to_super1(struct supertype *st, mdu_disk_info_t *dk,
  
  	if (dk->number >= (int)__le32_to_cpu(sb->max_dev) &&
  	    __le32_to_cpu(sb->max_dev) < MAX_DEVS)
@@ -189,7 +212,7 @@ index 171b8a1b..0ac286aa 100644
  
  	sb->dev_number = __cpu_to_le32(dk->number);
  	sb->devflags = 0; /* don't copy another disks flags */
-@@ -1718,7 +1786,7 @@ static int store_super1(struct supertype *st, int fd)
+@@ -1718,7 +1809,7 @@ static int store_super1(struct supertype *st, int fd)
  	if (lseek(fd, sb_offset << 9, 0) < 0LL)
  		return 3;
  
@@ -198,6 +221,23 @@ index 171b8a1b..0ac286aa 100644
  
  	if (awrite(&afd, sb, sbsize) != sbsize)
  		return 4;
+@@ -2243,6 +2334,16 @@ static int load_super1(struct supertype *st, int fd, char *devname)
+ 		free(super);
+ 		return 2;
+ 	}
++	if (sb1_nr_columns(super) &&
++	    (sb1_nr_columns(super) > __le32_to_cpu(super->raid_disks) ||
++	     !sb1_columns_fit(__le32_to_cpu(super->max_dev),
++			      sb1_nr_columns(super)))) {
++		if (devname)
++			pr_err("Column sizes in the superblock on %s are out of range\n",
++				devname);
++		free(super);
++		return 2;
++	}
+ 
+ 	bsb = (struct bitmap_super_s *)(((char *)super) + MAX_SB_SIZE);
+ 
 -- 
 2.54.0 (Apple Git-157)
 

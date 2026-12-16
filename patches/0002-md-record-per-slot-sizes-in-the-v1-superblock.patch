@@ -1,4 +1,4 @@
-From 09aecd7d8c1da659dd13c2efbc0525e739824023 Mon Sep 17 00:00:00 2001
+From 7df777b97d1ec3c0a0bb8ca800fdab652e7831f6 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 08:03:29 +0900
 Subject: [PATCH 2/3] md: record per-slot sizes in the v1 superblock
@@ -10,19 +10,24 @@ add demanded a full-size device.
 
 Add MD_FEATURE_COLUMN_SIZES: nr_columns takes four bytes of pad3, and
 the sizes follow dev_roles[] at the next 8 byte boundary, inside the
-4K superblock and under sb_csum.  Keep them in mddev->column_sectors,
-and let a personality's min_add_sectors() say what the smallest device
-it can take now is, in place of dev_sectors in bind_rdev_to_array().
+4K superblock and under sb_csum.  The personality hands them to
+md_set_column_sectors(), md keeps them in mddev->column_sectors, and a
+personality's min_add_sectors() says what the smallest device it can
+take now is, in place of dev_sectors in bind_rdev_to_array().
+
+The table takes room dev_roles[] could have grown into, so max_disks
+shrinks by four devices per column while it is there; a device number
+past that would leave no room to write it.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/md.c                | 75 ++++++++++++++++++++++++++++++++--
- drivers/md/md.h                |  6 +++
- include/uapi/linux/raid/md_p.h | 11 ++++-
- 3 files changed, 88 insertions(+), 4 deletions(-)
+ drivers/md/md.c                | 121 ++++++++++++++++++++++++++++++++-
+ drivers/md/md.h                |   8 +++
+ include/uapi/linux/raid/md_p.h |  15 +++-
+ 3 files changed, 139 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index c71c3b043496..c22c3174cd53 100644
+index c71c3b043496..645ea2c19dc9 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
 @@ -921,6 +921,7 @@ static void mddev_free(struct mddev *mddev)
@@ -33,7 +38,7 @@ index c71c3b043496..c22c3174cd53 100644
  	kfree(mddev);
  }
  
-@@ -1792,12 +1793,33 @@ super_90_allow_new_offset(struct md_rdev *rdev, unsigned long long new_offset)
+@@ -1792,12 +1793,41 @@ super_90_allow_new_offset(struct md_rdev *rdev, unsigned long long new_offset)
   * version 1 superblock
   */
  
@@ -48,6 +53,14 @@ index c71c3b043496..c22c3174cd53 100644
 +static __le64 *sb1_columns(struct mdp_superblock_1 *sb)
 +{
 +	return (void *)sb + sb1_columns_offset(sb);
++}
++
++/* Devices a v1 superblock can list with @nr_columns column sizes after
++ * dev_roles[]: round_up(256 + 2 * max_dev, 8) + 8 * nr_columns <= 4096
++ */
++static int super_1_max_disks(int nr_columns)
++{
++	return (4096 - 256) / 2 - 4 * nr_columns;
 +}
 +
 +static unsigned int sb1_bytes(struct mdp_superblock_1 *sb)
@@ -68,20 +81,21 @@ index c71c3b043496..c22c3174cd53 100644
  	__le32 *isuper = (__le32*)sb;
  
  	disk_csum = sb->sb_csum;
-@@ -1862,6 +1884,12 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
+@@ -1862,6 +1892,13 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
  	    (le32_to_cpu(sb->feature_map) & ~MD_FEATURE_ALL) != 0)
  		return -EINVAL;
  
 +	if ((le32_to_cpu(sb->feature_map) & MD_FEATURE_COLUMN_SIZES) &&
 +	    (!sb->nr_columns ||
 +	     le32_to_cpu(sb->nr_columns) > le32_to_cpu(sb->raid_disks) ||
-+	     sb1_bytes(sb) > 4096))
++	     le32_to_cpu(sb->nr_columns) >
++	     (4096 - sb1_columns_offset(sb)) / sizeof(__le64)))
 +		return -EINVAL;
 +
  	if (calc_sb_1_csum(sb) != sb->sb_csum) {
  		pr_warn("md: invalid superblock checksum on %pg\n",
  			rdev->bdev);
-@@ -1890,7 +1918,7 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
+@@ -1890,7 +1927,7 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
  		rdev->new_data_offset += (s32)le32_to_cpu(sb->new_offset);
  	atomic_set(&rdev->corrected_errors, le32_to_cpu(sb->cnt_corrected_read));
  
@@ -90,7 +104,7 @@ index c71c3b043496..c22c3174cd53 100644
  	bmask = queue_logical_block_size(rdev->bdev->bd_disk->queue)-1;
  	if (rdev->sb_size & bmask)
  		rdev->sb_size = (rdev->sb_size | bmask) + 1;
-@@ -2046,6 +2074,22 @@ static int super_1_validate(struct mddev *mddev, struct md_rdev *freshest, struc
+@@ -2046,6 +2083,23 @@ static int super_1_validate(struct mddev *mddev, struct md_rdev *freshest, struc
  
  		mddev->max_disks =  (4096-256)/2;
  
@@ -108,12 +122,13 @@ index c71c3b043496..c22c3174cd53 100644
 +			for (i = 0; i < n; i++)
 +				mddev->column_sectors[i] = le64_to_cpu(col[i]);
 +			mddev->nr_columns = n;
++			mddev->max_disks = super_1_max_disks(n);
 +		}
 +
  		if (!mddev->logical_block_size)
  			mddev->logical_block_size = le32_to_cpu(sb->logical_block_size);
  
-@@ -2225,6 +2269,7 @@ static void super_1_sync(struct mddev *mddev, struct md_rdev *rdev)
+@@ -2225,6 +2279,7 @@ static void super_1_sync(struct mddev *mddev, struct md_rdev *rdev)
  	sb->feature_map = 0;
  	sb->pad0 = 0;
  	sb->recovery_offset = cpu_to_le64(0);
@@ -121,7 +136,7 @@ index c71c3b043496..c22c3174cd53 100644
  	memset(sb->pad3, 0, sizeof(sb->pad3));
  
  	sb->utime = cpu_to_le64((__u64)mddev->utime);
-@@ -2379,6 +2424,23 @@ retry:
+@@ -2379,6 +2434,23 @@ retry:
  			sb->dev_roles[i] = cpu_to_le16(MD_DISK_ROLE_SPARE);
  	}
  
@@ -145,7 +160,50 @@ index c71c3b043496..c22c3174cd53 100644
  	sb->sb_csum = calc_sb_1_csum(sb);
  }
  
-@@ -2594,8 +2656,12 @@ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
+@@ -2574,6 +2646,42 @@ static bool rdev_read_only(struct md_rdev *rdev)
+ 		(rdev->meta_bdev && bdev_read_only(rdev->meta_bdev));
+ }
+ 
++/**
++ * md_set_column_sectors() - record the size of each data slot
++ * @mddev: the array
++ * @sectors: @n sizes, in sectors
++ * @n: number of data slots
++ *
++ * For a personality whose data slots may need less than dev_sectors.  The
++ * sizes go into the superblock with the next update.  A v1 superblock
++ * holds them after dev_roles[], so it then lists fewer devices.
++ *
++ * Return: 0, -ENOSPC if a device already has a number past that limit,
++ * or -ENOMEM.
++ */
++int md_set_column_sectors(struct mddev *mddev, const sector_t *sectors, int n)
++{
++	int max_disks = mddev->max_disks;
++	struct md_rdev *rdev;
++	sector_t *col;
++
++	if (mddev->persistent && mddev->major_version == 1) {
++		max_disks = super_1_max_disks(n);
++		rdev_for_each(rdev, mddev)
++			if (rdev->desc_nr >= max_disks)
++				return -ENOSPC;
++	}
++	col = kmemdup_array(sectors, n, sizeof(*col), GFP_KERNEL);
++	if (!col)
++		return -ENOMEM;
++	kfree(mddev->column_sectors);
++	mddev->column_sectors = col;
++	mddev->nr_columns = n;
++	mddev->max_disks = max_disks;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(md_set_column_sectors);
++
+ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
+ {
+ 	char b[BDEVNAME_SIZE];
+@@ -2594,8 +2702,12 @@ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
  			/* Cannot change size, so fail
  			 * If mddev->level <= 0, then we don't care
  			 * about aligning sizes (e.g. linear)
@@ -159,7 +217,7 @@ index c71c3b043496..c22c3174cd53 100644
  				return -ENOSPC;
  		} else
  			mddev->dev_sectors = rdev->sectors;
-@@ -7009,6 +7075,9 @@ static void md_clean(struct mddev *mddev)
+@@ -7009,6 +7121,9 @@ static void md_clean(struct mddev *mddev)
  	mddev->array_sectors = 0;
  	mddev->external_size = 0;
  	mddev->dev_sectors = 0;
@@ -170,7 +228,7 @@ index c71c3b043496..c22c3174cd53 100644
  	mddev->resync_offset = 0;
  	mddev->resync_min = 0;
 diff --git a/drivers/md/md.h b/drivers/md/md.h
-index 6440da292105..706da1cfad85 100644
+index 6440da292105..84496ab168cf 100644
 --- a/drivers/md/md.h
 +++ b/drivers/md/md.h
 @@ -445,6 +445,10 @@ struct mddev {
@@ -193,12 +251,27 @@ index 6440da292105..706da1cfad85 100644
  	int (*resize) (struct mddev *mddev, sector_t sectors);
  	sector_t (*size) (struct mddev *mddev, sector_t sectors, int raid_disks);
  	int (*check_reshape) (struct mddev *mddev);
+@@ -911,6 +917,8 @@ extern struct md_thread *md_register_thread(
+ extern void md_unregister_thread(struct mddev *mddev, struct md_thread __rcu **threadp);
+ extern void __md_wakeup_thread(struct md_thread __rcu *thread);
+ extern void md_check_recovery(struct mddev *mddev);
++extern int md_set_column_sectors(struct mddev *mddev, const sector_t *sectors,
++				 int n);
+ extern void md_reap_sync_thread(struct mddev *mddev);
+ extern enum sync_action md_sync_action(struct mddev *mddev);
+ extern enum sync_action md_sync_action_by_name(const char *page);
 diff --git a/include/uapi/linux/raid/md_p.h b/include/uapi/linux/raid/md_p.h
-index 310068bb2a1d..834f2948a587 100644
+index 310068bb2a1d..e047c594a418 100644
 --- a/include/uapi/linux/raid/md_p.h
 +++ b/include/uapi/linux/raid/md_p.h
-@@ -292,7 +292,8 @@ struct mdp_superblock_1 {
- 	__le32	sb_csum;	/* checksum up to devs[max_dev] */
+@@ -289,10 +289,13 @@ struct mdp_superblock_1 {
+ 	__le64	utime;		/* 40 bits second, 24 bits microseconds */
+ 	__le64	events;		/* incremented when superblock updated */
+ 	__le64	resync_offset;	/* data before this offset (from data_offset) known to be in sync */
+-	__le32	sb_csum;	/* checksum up to devs[max_dev] */
++	__le32	sb_csum;	/* checksum up to devs[max_dev], or to the
++				 * end of the column sizes with
++				 * MD_FEATURE_COLUMN_SIZES */
  	__le32	max_dev;	/* size of devs[] array to consider */
  	__le32  logical_block_size;	/* same as q->limits->logical_block_size */
 -	__u8	pad3[64-36];	/* set to 0 when writing */
@@ -207,7 +280,7 @@ index 310068bb2a1d..834f2948a587 100644
  
  	/* device state information. Indexed by dev_number.
  	 * 2 bytes per device
-@@ -327,6 +328,13 @@ struct mdp_superblock_1 {
+@@ -327,6 +330,13 @@ struct mdp_superblock_1 {
  #define	MD_FEATURE_PPL			1024 /* support PPL */
  #define	MD_FEATURE_MULTIPLE_PPLS	2048 /* support for multiple PPLs */
  #define	MD_FEATURE_RAID0_LAYOUT		4096 /* layout is meaningful for RAID0 */
@@ -221,7 +294,7 @@ index 310068bb2a1d..834f2948a587 100644
  #define	MD_FEATURE_ALL			(MD_FEATURE_BITMAP_OFFSET	\
  					|MD_FEATURE_RECOVERY_OFFSET	\
  					|MD_FEATURE_RESHAPE_ACTIVE	\
-@@ -340,6 +348,7 @@ struct mdp_superblock_1 {
+@@ -340,6 +350,7 @@ struct mdp_superblock_1 {
  					|MD_FEATURE_PPL			\
  					|MD_FEATURE_MULTIPLE_PPLS	\
  					|MD_FEATURE_RAID0_LAYOUT	\
