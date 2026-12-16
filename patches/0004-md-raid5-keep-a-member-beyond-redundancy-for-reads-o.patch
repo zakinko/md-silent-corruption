@@ -1,4 +1,4 @@
-From 575a024a0fb53b9e06478b80e4da03953b0471db Mon Sep 17 00:00:00 2001
+From 569c0b36324dd906ac273f32f07c24b51bb5c2cf Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:50:43 +0900
 Subject: [PATCH] md/raid5: keep a member beyond redundancy for reads only
@@ -10,8 +10,8 @@ and nothing on the array can be read, although the second member may
 have failed on a handful of sectors and still hold the rest of its data.
 The same holds for RAID6 with a third member. With a bad block log a
 plain read error at the limit is recorded as a bad block instead, but
-without one (0.90 metadata, or 1.x created without it), on a write
-error, or once the log is full, the member is failed.
+without one (0.90 metadata, or 1.x created without it), or once the log
+is full, the member is failed.
 
 RAID1 and RAID10 already refuse to fail the last working device: they
 set MD_BROKEN, which stops writes, and keep the device in service unless
@@ -28,21 +28,27 @@ bad block log does take a read error at the limit, the array is past its
 redundancy all the same, so with 'rescue' set that also goes through
 md_error() and stops writes; without it nothing changes.
 
+A member that has seen a write error is still failed.  The block it
+could not write may have found no bad block to go in, and its old data
+and the new parity would then rebuild the missing member's block as
+data that was never written; WriteErrorSeen is what analyse_stripe()
+already uses to stop trusting such a member's bad blocks.
+
 The state lives in memory only. The superblocks still show the member as
 active, so reassembling the array makes it writable again.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst | 11 +++++
- drivers/md/raid5.c               | 83 ++++++++++++++++++++++++++++++--
+ Documentation/admin-guide/md.rst | 13 +++++
+ drivers/md/raid5.c               | 88 ++++++++++++++++++++++++++++++--
  drivers/md/raid5.h               |  1 +
- 3 files changed, 92 insertions(+), 3 deletions(-)
+ 3 files changed, 99 insertions(+), 3 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..9eed12c73631 100644
+index 5387433ec729..fc2f657223b9 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -821,3 +821,14 @@ These currently include:
+@@ -821,3 +821,16 @@ These currently include:
  
    ppl_write_hint
        NVMe stream ID to be set for each PPL write request.
@@ -55,13 +61,15 @@ index 5387433ec729..9eed12c73631 100644
 +      new writes are refused and no recovery, resync or reshape is
 +      started, but every stripe that the remaining members can still
 +      read is returned.  Stripes they cannot read fail with an I/O
-+      error.  The state is not recorded in the metadata; stopping and
++      error.  A member that has had a write error is failed as
++      before, since what it holds may no longer match the parity.
++      The state is not recorded in the metadata; stopping and
 +      assembling the array again clears it.  Default is 0.
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 37f660764bcd..48bfee0c70d3 100644
+index 29d4f57e4b54..8e9af937c23e 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -2875,11 +2875,28 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2875,11 +2875,29 @@ static void raid5_end_read_request(struct bio * bi)
  		else {
  			clear_bit(R5_ReadError, &sh->dev[i].flags);
  			clear_bit(R5_ReWrite, &sh->dev[i].flags);
@@ -87,12 +95,13 @@ index 37f660764bcd..48bfee0c70d3 100644
 +			 * here, or handle_stripe() would read it again for
 +			 * ever.
 +			 */
-+			if (!test_bit(Faulty, &rdev->flags))
++			if (READ_ONCE(conf->rescue) &&
++			    !test_bit(Faulty, &rdev->flags))
 +				set_bit(R5_ReadError, &sh->dev[i].flags);
  		}
  	}
  	rdev_dec_pending(rdev, conf->mddev);
-@@ -2965,10 +2982,30 @@ static void raid5_error(struct mddev *mddev, struct md_rdev *rdev)
+@@ -2965,10 +2983,34 @@ static void raid5_error(struct mddev *mddev, struct md_rdev *rdev)
  	unsigned long flags;
  	pr_debug("raid456: error called\n");
  
@@ -103,8 +112,12 @@ index 37f660764bcd..48bfee0c70d3 100644
 +	 * past its redundancy stays in place for reads only.  MD_BROKEN
 +	 * refuses new writes and keeps recovery, resync and reshape from
 +	 * starting, so what the member can still read stays readable.
++	 * Not after a write error: the block it could not write may have
++	 * found no bad block to go in, and the member and the parity would
++	 * then disagree there unnoticed.
 +	 */
 +	if (READ_ONCE(conf->rescue) && test_bit(In_sync, &rdev->flags) &&
++	    !test_bit(WriteErrorSeen, &rdev->flags) &&
 +	    rdev->raid_disk >= 0 && conf->disks[rdev->raid_disk].rdev == rdev &&
 +	    raid5_calc_degraded(conf) >= conf->max_degraded) {
 +		bool first = !test_and_set_bit(MD_BROKEN, &mddev->flags);
@@ -124,7 +137,7 @@ index 37f660764bcd..48bfee0c70d3 100644
  	set_bit(Faulty, &rdev->flags);
  	clear_bit(In_sync, &rdev->flags);
  	mddev->degraded = raid5_calc_degraded(conf);
-@@ -7363,6 +7400,45 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
+@@ -7454,6 +7496,45 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
  					raid5_show_skip_copy,
  					raid5_store_skip_copy);
  
@@ -170,7 +183,7 @@ index 37f660764bcd..48bfee0c70d3 100644
  static ssize_t
  stripe_cache_active_show(struct mddev *mddev, char *page)
  {
-@@ -7455,6 +7531,7 @@ static struct attribute *raid5_attrs[] =  {
+@@ -7546,6 +7627,7 @@ static struct attribute *raid5_attrs[] =  {
  	&raid5_preread_bypass_threshold.attr,
  	&raid5_group_thread_cnt.attr,
  	&raid5_skip_copy.attr,
@@ -179,10 +192,10 @@ index 37f660764bcd..48bfee0c70d3 100644
  	&raid5_stripe_size.attr,
  	&r5c_journal_mode.attr,
 diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
-index 1a61b474fc22..3523964c04a6 100644
+index e64be9ef8240..6a01b424ad6b 100644
 --- a/drivers/md/raid5.h
 +++ b/drivers/md/raid5.h
-@@ -623,6 +623,7 @@ struct r5conf {
+@@ -633,6 +633,7 @@ struct r5conf {
  	int			bypass_count; /* bypassed prereads */
  	int			bypass_threshold; /* preread nice */
  	int			skip_copy; /* Don't copy data from bio to stripe cache */
