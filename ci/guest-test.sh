@@ -375,13 +375,19 @@ events_sync_result_reset() {
 	r=$(result md_ev); echo "  after check: $r"
 	expect "events: check on md_ev reports completed" \
 		$([ "$r" = completed ]; echo $?)
+	# inactive first: clear alone leaves the sync_action group in place,
+	# and creating it again on the next run then removes all its files
+	echo inactive > $md/array_state
 	echo clear > $md/array_state
 	expect "events-control: md_ev outlives the stop" \
 		$([ -d /sys/block/md_ev/md ]; echo $?)
 	ev_build || { expect "events: rebuild md_ev" 1; return; }
 	r=$(result md_ev); echo "  rebuilt: $r"
+	expect "events-control: the rebuilt array has sync_action" \
+		$([ -f $md/sync_action ]; echo $?)
 	expect "events: a rebuilt array reports none" \
 		$([ "$r" = none ]; echo $?)
+	echo inactive > $md/array_state
 	echo clear > $md/array_state
 	wipe /dev/vda /dev/vdb
 	dmesg -c >/dev/null
