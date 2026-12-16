@@ -349,21 +349,26 @@ events_sync_result() {
 events_sync_result_reset() {
 	echo "=== events: last_sync_result after the array is stopped"
 	echo md_ev > /sys/module/md_mod/parameters/new_array 2>/dev/null
+	mkdir -p /dev/md
 	[ -b /dev/md_ev ] || mknod /dev/md_ev b \
 		$(tr : ' ' < /sys/block/md_ev/dev) 2>/dev/null
-	mdadm --create /dev/md_ev --run --quiet --level=1 --raid-devices=2 \
+	ln -sf ../md_ev /dev/md/md_ev
+	mdadm --create /dev/md/md_ev --run --quiet --level=1 --raid-devices=2 \
 		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
 		expect "events: create new_array array" 1; return; }
+	echo "  array: $(cat /sys/block/md_ev/md/array_state 2>&1)"
 	check_array md_ev check
 	echo "  after check: $(result md_ev)"
-	mdadm --stop /dev/md_ev >/dev/null 2>&1
-	mdadm --create /dev/md_ev --run --quiet --level=1 --raid-devices=2 \
+	mdadm --stop /dev/md/md_ev >/dev/null 2>&1
+	expect "events-control: md_ev outlives the stop" \
+		$([ -d /sys/block/md_ev/md ]; echo $?)
+	mdadm --create /dev/md/md_ev --run --quiet --level=1 --raid-devices=2 \
 		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
 		expect "events: re-create new_array array" 1; return; }
 	r=$(result md_ev); echo "  re-created: $r"
 	expect "events: a re-created array reports none" \
 		$([ "$r" = none ]; echo $?)
-	mdadm --stop /dev/md_ev >/dev/null 2>&1
+	mdadm --stop /dev/md/md_ev >/dev/null 2>&1
 	wipe /dev/vda /dev/vdb
 	dmesg -c >/dev/null
 }

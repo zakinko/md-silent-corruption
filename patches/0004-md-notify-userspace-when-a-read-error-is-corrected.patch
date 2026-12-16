@@ -1,4 +1,4 @@
-From 88117d274046dedd34db61643ca958b93b473c6d Mon Sep 17 00:00:00 2001
+From a22683893aa6048ab12b68514a5816f057c85fd4 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:08:25 +0900
 Subject: [PATCH 4/6] md: notify userspace when a read error is corrected
@@ -122,7 +122,7 @@ index 2be443621be1..7f1285186bd1 100644
  						mdname(mddev), s,
  						(unsigned long long)(sect +
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 8a3bfd0421d3..b7c7bbdf3e87 100644
+index 8a3bfd0421d3..0c8a75ca3a98 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
 @@ -2718,7 +2718,9 @@ static void fix_read_error(struct r10conf *conf, struct mddev *mddev, struct r10
@@ -131,8 +131,8 @@ index 8a3bfd0421d3..b7c7bbdf3e87 100644
  				       rdev->bdev);
 -				atomic_add(s, &rdev->corrected_errors);
 +				md_read_error_corrected(rdev,
-+					sect + choose_data_offset(r10_bio, rdev),
-+					s);
++					r10_bio->devs[sl].addr + sect +
++					choose_data_offset(r10_bio, rdev), s);
  			}
  
  			rdev_dec_pending(rdev, mddev);
