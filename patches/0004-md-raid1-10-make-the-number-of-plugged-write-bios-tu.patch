@@ -1,14 +1,17 @@
-From a5aab34f7db40435fd0ac7e53be09f798eb388fc Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:24:21 +0900
-Subject: [PATCH] md/raid1-10: make the number of plugged write bios tunable
+Subject: [PATCH 4/4] md/raid1-10: make the number of plugged write bios
+ tunable
 
-raid1 and raid10 hold writes on the submitter's plug, when a bitmap is
-in use, until the plug is flushed or MAX_PLUG_BIO (32) bios per copy
-have queued.  The bound is a trade between merging on the members and
-how long a write waits behind the plug, and the right value depends on
-the members: slow rotational drives gain from a larger batch, while a
-latency-sensitive workload wants a smaller one.
+When a bitmap is in use, raid1 and raid10 hold writes on the
+submitter's plug until the plug is flushed or MAX_PLUG_BIO (32) bios
+per copy have queued.  Each flush first writes out the dirty bitmap
+pages and waits for them, so the bound sets how many data writes share
+one bitmap update: a larger batch pays for the bitmap write less often,
+at the cost of holding more writes back and longer.  The held writes
+are submitted under the same plug either way, so the bound does not
+change how they merge on the members.
 
 Add a max_plug_bios module parameter to raid1 and raid10, defaulting to
 MAX_PLUG_BIO, and accept 1 to 32768.  The default behaviour does not
@@ -16,21 +19,22 @@ change.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/raid1-10.c | 22 +++++++++++++++++++++-
- 1 file changed, 21 insertions(+), 1 deletion(-)
+ drivers/md/raid1-10.c | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/md/raid1-10.c b/drivers/md/raid1-10.c
-index 341a9785e3f2..6a085564d757 100644
+index 341a9785e3f2..77b891ed0bf2 100644
 --- a/drivers/md/raid1-10.c
 +++ b/drivers/md/raid1-10.c
-@@ -18,6 +18,26 @@
+@@ -18,6 +18,27 @@
  #define BIO_SPECIAL(bio) ((unsigned long)bio <= 2)
  #define MAX_PLUG_BIO 32
  
 +/*
 + * A plugged write is held until the plug is flushed, or until this many
-+ * bios per copy have queued up on it.  Larger values let more writes be
-+ * merged on the members; smaller ones bound how long a write waits.
++ * bios per copy have queued up on it.  Every flush writes out the bitmap
++ * first; larger values share that write among more bios, smaller ones
++ * bound how long a write waits.
 + */
 +static unsigned int max_plug_bios = MAX_PLUG_BIO;
 +
@@ -50,7 +54,7 @@ index 341a9785e3f2..6a085564d757 100644
  /* for managing resync I/O pages */
  struct resync_pages {
  	void		*raid_bio;
-@@ -146,7 +166,7 @@ static inline bool raid1_add_bio_to_plug(struct mddev *mddev, struct bio *bio,
+@@ -146,7 +167,7 @@ static inline bool raid1_add_bio_to_plug(struct mddev *mddev, struct bio *bio,
  
  	plug = container_of(cb, struct raid1_plug_cb, cb);
  	bio_list_add(&plug->pending, bio);
