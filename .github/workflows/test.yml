@@ -15,6 +15,12 @@ on:
       - 'ci/**'
       - '.github/workflows/test.yml'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'test: run the QEMU tests; static: compiler and checker warnings before and after the patches'
+        type: choice
+        options: [test, static]
+        default: test
 
 concurrency:
   group: test-${{ github.ref }}
@@ -22,6 +28,7 @@ concurrency:
 
 jobs:
   qemu:
+    if: inputs.mode != 'static'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -112,3 +119,54 @@ jobs:
         with:
           name: guest-log-${{ matrix.name }}
           path: guest.log
+
+  static:
+    if: inputs.mode == 'static'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev cpio \
+            clang lld llvm clang-tools codespell libsqlite3-dev sqlite3 \
+            libudev-dev pkg-config python3 dwarves
+          echo "CODESPELL_DICT=$(python3 -c 'import codespell_lib,os;print(os.path.join(os.path.dirname(codespell_lib.__file__),"data","dictionary.txt"))')" >> "$GITHUB_ENV"
+
+      - name: Build sparse and smatch
+        run: |
+          git clone -q --depth 1 https://git.kernel.org/pub/scm/devel/sparse/sparse.git tools/sparse-src
+          make -s -C tools/sparse-src -j"$(nproc)" PREFIX="$PWD/tools" install >/dev/null
+          git clone -q --depth 1 https://github.com/error27/smatch.git tools/smatch
+          make -s -C tools/smatch -j"$(nproc)" >/dev/null
+          tools/bin/sparse --version; ls -l tools/smatch/smatch
+
+      - name: Fetch upstream at the pinned base
+        run: |
+          base=$(cat ci/BASE)
+          repo=https://github.com/torvalds/linux.git ref=$base
+          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
+          git init -q linux
+          cd linux
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$ref"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$base"
+          cd ..
+          git init -q mdadm
+          cd mdadm
+          git remote add origin https://github.com/md-raid-utilities/mdadm.git
+          git fetch -q --depth 1 origin "$(cat ../ci/MDADM_BASE)"
+          git checkout -q FETCH_HEAD
+
+      - name: Static checks
+        run: sh ci/static.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: static-logs
+          path: static-logs
