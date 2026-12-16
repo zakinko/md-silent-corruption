@@ -315,6 +315,26 @@ short_case() {
 		$(ok "$(cat /sys/block/md0/md/degraded 2>/dev/null)" = 0 -a \
 			"$(cat /sys/block/md0/md/columns)" = "$cols")
 	mdadm --stop /dev/md0 >/dev/null 2>&1
+
+	# a recorded size the array cannot have is refused, not trusted:
+	# write 1000 sectors, not a multiple of the chunk, as column 1 on
+	# every member and let mdadm sign it
+	for d in /dev/vda /dev/vdf /dev/vdc; do
+		maxdev=$(od -An -tu4 -j $((4096 + 220)) -N4 $d | tr -d ' ')
+		at=$((4096 + (256 + 2 * maxdev + 7) / 8 * 8 + 8))
+		printf '\350\003\000\000\000\000\000\000' |
+			dd of=$d bs=1 seek=$at conv=notrunc 2>/dev/null
+	done
+	dmesg -c >/dev/null
+	mdadm --assemble --update=resync /dev/md0 /dev/vda /dev/vdf /dev/vdc \
+		>/dev/null 2>&1
+	expect "$name: a column size off the chunk is refused" \
+		$(ok ! -e /sys/block/md0/md/columns -o \
+			"$(cat /sys/block/md0/md/array_state 2>/dev/null)" = inactive)
+	dmesg | grep "column 1 is out of range" | sed 's/^/  /'
+	expect "$name: the kernel names the column" \
+		$(dmesg | grep -q "recorded size 1000 of column 1 is out of range"; echo $?)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
 	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd /dev/vde /dev/vdf /dev/vdg
 	rm -f /run/sum*
 }
