@@ -1,4 +1,4 @@
-From 70b106276cf5083afb2e83781c0a728ba34e8ccb Mon Sep 17 00:00:00 2001
+From b6cd5b264659af8ff87545d937082abf0fa64eb6 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 01:03:35 +0900
 Subject: [PATCH 1/2] mdadm: support the parity-last-disk layout
@@ -43,7 +43,7 @@ index 11deabae..94ff7df9 100644
  			pr_err("%s is smaller than given size. %lluK < %lluK + metadata\n",
  				dname, freesize, s->size);
 diff --git a/Grow.c b/Grow.c
-index 1fef4f7d..ad5acb34 100644
+index 1fef4f7d..370fef32 100644
 --- a/Grow.c
 +++ b/Grow.c
 @@ -1282,6 +1282,20 @@ char *analyse_change(char *devname, struct mdinfo *info, struct reshape *re)
@@ -61,7 +61,7 @@ index 1fef4f7d..ad5acb34 100644
 +		    (info->delta_disks != UnSet && info->delta_disks != 0) ||
 +		    (info->new_chunk &&
 +		     info->new_chunk != info->array.chunk_size))
-+			return "Cannot reshape or convert an array with the parity-last-disk layout";
++			return "Cannot reshape or convert a parity-last-disk array";
 +	}
 +
  	if (info->new_chunk)

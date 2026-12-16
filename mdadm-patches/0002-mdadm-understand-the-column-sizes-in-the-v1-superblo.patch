@@ -1,4 +1,4 @@
-From 37928a784401532013c34e3ef3d46f1a8ff7b860 Mon Sep 17 00:00:00 2001
+From d5b7cffb9000a6eeed98e4f82bb780dca1d0facd Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 08:04:36 +0900
 Subject: [PATCH 2/2] mdadm: understand the column sizes in the v1 superblock
@@ -71,7 +71,7 @@ index acf4e7b6..189b2a77 100644
  extern struct superswitch mbr, gpt;
  
 diff --git a/super1.c b/super1.c
-index 171b8a1b..bfabce8f 100644
+index 171b8a1b..c3b386fe 100644
 --- a/super1.c
 +++ b/super1.c
 @@ -69,11 +69,93 @@ static unsigned int calc_bitmap_size(bitmap_super_t *bms, unsigned int boundary)
@@ -231,7 +231,7 @@ index 171b8a1b..bfabce8f 100644
 +			      sb1_nr_columns(super)))) {
 +		if (devname)
 +			pr_err("Column sizes in the superblock on %s are out of range\n",
-+				devname);
++			       devname);
 +		free(super);
 +		return 2;
 +	}
