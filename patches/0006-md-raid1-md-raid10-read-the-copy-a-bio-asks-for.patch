@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From d8420c5b0b91e275dfb0732b5f76f0b38bdd39e1 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:58 +0900
 Subject: [PATCH 6/7] md/raid1, md/raid10: read the copy a bio asks for
@@ -16,16 +16,16 @@ so the member is not failed for it.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst | 16 ++++++++++
+ Documentation/admin-guide/md.rst | 20 ++++++++++++
  drivers/md/raid1.c               | 50 +++++++++++++++++++++++++++++-
  drivers/md/raid10.c              | 53 ++++++++++++++++++++++++++++++--
- 3 files changed, 116 insertions(+), 3 deletions(-)
+ 3 files changed, 120 insertions(+), 3 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index c218b1ac2994..fe631b287cae 100644
+index 8e8a8e42b188..cb7ef8f44e27 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -177,6 +177,22 @@ Once started with RUN_ARRAY, uninitialized spares can be added with
+@@ -177,6 +177,26 @@ Once started with RUN_ARRAY, uninitialized spares can be added with
  HOT_ADD_DISK.
  
  
@@ -35,8 +35,12 @@ index c218b1ac2994..fe631b287cae 100644
 +A file system that finds a checksum mismatch in what it read can ask
 +for another copy of the same blocks by setting ``bi_read_copy`` in the
 +read bio, from 1 up to the device's ``queue/max_read_copies``.  A copy
-+that cannot be read fails the bio; it is not retried from, or repaired
-+with, another copy, and the member is not failed for it.
++that cannot be read, or starts on a bad block, fails the bio; it is not
++retried from, or repaired with, another copy, and the member is not
++failed for it.  The choice is not passed through a stacking driver: a
++device-mapper target on top of the array reports ``max_read_copies``
++as 0 and refuses such reads.  On raid1 the copy asked for is read even
++where a resync is in progress, where other reads go to the first mirror.
 +
 +=========  ====================  ==============================
 +level      max_read_copies       copy n is
@@ -49,7 +53,7 @@ index c218b1ac2994..fe631b287cae 100644
  -------------------
  
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 2be443621be1..7c37ae9a0817 100644
+index 2be443621be1..1371fd67f03f 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -401,7 +401,12 @@ static void raid1_end_read_request(struct bio *bio)
@@ -58,7 +62,7 @@ index 2be443621be1..7c37ae9a0817 100644
  		;
 -	} else if (!raid1_should_handle_error(bio)) {
 +	} else if (!raid1_should_handle_error(bio) ||
-+		   r1_bio->master_bio->bi_read_copy) {
++		   bio_read_copy(r1_bio->master_bio)) {
 +		/*
 +		 * A read of one copy must not be retried, or repaired, from
 +		 * another: that would return the other copy in its place.
@@ -78,7 +82,7 @@ index 2be443621be1..7c37ae9a0817 100644
 +static int choose_copy_rdev(struct r1conf *conf, struct r1bio *r1_bio,
 +			    int *max_sectors)
 +{
-+	int disk = r1_bio->master_bio->bi_read_copy - 1;
++	int disk = bio_read_copy(r1_bio->master_bio) - 1;
 +	int len = r1_bio->sectors;
 +	struct md_rdev *rdev;
 +	int read_len;
@@ -107,7 +111,7 @@ index 2be443621be1..7c37ae9a0817 100644
  
  	clear_bit(R1BIO_FailFast, &r1_bio->state);
  
-+	if (r1_bio->master_bio->bi_read_copy)
++	if (bio_read_copy(r1_bio->master_bio))
 +		return choose_copy_rdev(conf, r1_bio, max_sectors);
 +
  	if (raid1_should_read_first(conf->mddev, r1_bio->sector,
@@ -145,7 +149,7 @@ index 2be443621be1..7c37ae9a0817 100644
  	set_bit(MD_RECOVERY_NEEDED, &mddev->recovery);
  	md_wakeup_thread(mddev->thread);
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 8a3bfd0421d3..c53b59e595aa 100644
+index 8a3bfd0421d3..40c49bcce3f2 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
 @@ -415,7 +415,12 @@ static void raid10_end_read_request(struct bio *bio)
@@ -154,7 +158,7 @@ index 8a3bfd0421d3..c53b59e595aa 100644
  		set_bit(R10BIO_Uptodate, &r10_bio->state);
 -	} else if (!raid1_should_handle_error(bio)) {
 +	} else if (!raid1_should_handle_error(bio) ||
-+		   r10_bio->master_bio->bi_read_copy) {
++		   bio_read_copy(r10_bio->master_bio)) {
 +		/*
 +		 * A read of one copy must not be retried, or repaired, from
 +		 * another: that would return the other copy in its place.
@@ -212,8 +216,8 @@ index 8a3bfd0421d3..c53b59e595aa 100644
  	regular_request_wait(mddev, conf, bio, r10_bio->sectors);
  
 -	rdev = read_balance(conf, r10_bio, &max_sectors);
-+	if (bio->bi_read_copy)
-+		rdev = choose_copy_rdev(conf, r10_bio, bio->bi_read_copy,
++	if (bio_read_copy(bio))
++		rdev = choose_copy_rdev(conf, r10_bio, bio_read_copy(bio),
 +					&max_sectors);
 +	else
 +		rdev = read_balance(conf, r10_bio, &max_sectors);

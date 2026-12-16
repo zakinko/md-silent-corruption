@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e648f07069aea66e0ef5017df85e8e2cd5e0e0d9 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:57 +0900
 Subject: [PATCH 5/7] block: let a read ask for one copy of the data
@@ -8,31 +8,41 @@ another mirror_num, but only over the copies it keeps itself.  On an md
 or other redundant device it has one copy, and the next read is served
 from whichever copy the driver picks, often the same bad one.
 
-Add bi_read_copy, a byte next to bi_status modelled on
-bi_write_stream: 0 keeps today's behaviour, n asks for copy n of the
+Add bi_read_copy: 0 keeps today's behaviour, n asks for copy n of the
 data, and a driver that can honour it says how many copies it has in
-the new max_read_copies queue limit.  There is no hole left there, so
-struct bio grows by 8 bytes on 64-bit.  The number is stateless,
-like mirror_num, so the caller walks 1..max_read_copies.  The limit is
-not stacked, and submit_bio_noacct() refuses a copy number the device
-does not advertise, so a driver that does not know the field never sees
-it.
+the new max_read_copies queue limit.  The number is stateless, like
+mirror_num, so the caller walks 1..max_read_copies.
+
+A read has no use for bi_write_stream, so bi_read_copy shares its byte
+and struct bio does not grow.  bio_read_copy() reads it only for
+REQ_OP_READ, and the block device direct I/O path now sets
+bi_write_stream only on writes, since io_uring passes sqe->write_stream
+for reads too.  The request merge code already refuses to merge bios
+whose bi_write_stream differs, which now also keeps reads of different
+copies apart.
+
+submit_bio_noacct() fails such a read with BLK_STS_NOTSUPP on a device
+that does not advertise the limit, as it does for other operations the
+device lacks, and with BLK_STS_INVAL above it.  The limit is not
+stacked: device-mapper and other stacking drivers report 0, so the
+choice cannot be made through them.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/ABI/stable/sysfs-block |  9 +++++++++
- block/bio.c                          |  2 ++
- block/blk-core.c                     | 12 ++++++++++++
+ Documentation/ABI/stable/sysfs-block | 13 +++++++++++++
+ block/blk-core.c                     | 14 ++++++++++++++
  block/blk-sysfs.c                    |  3 +++
- include/linux/blk_types.h            |  1 +
+ block/fops.c                         |  9 ++++++---
+ include/linux/bio.h                  |  9 +++++++++
+ include/linux/blk_types.h            | 10 +++++++++-
  include/linux/blkdev.h               |  8 ++++++++
- 6 files changed, 35 insertions(+)
+ 7 files changed, 62 insertions(+), 4 deletions(-)
 
 diff --git a/Documentation/ABI/stable/sysfs-block b/Documentation/ABI/stable/sysfs-block
-index 900b3fc4c72d..bd280f8e5e1b 100644
+index 900b3fc4c72d..f08eb47f5357 100644
 --- a/Documentation/ABI/stable/sysfs-block
 +++ b/Documentation/ABI/stable/sysfs-block
-@@ -555,6 +555,15 @@ Description:
+@@ -555,6 +555,19 @@ Description:
  		supported. If supported, valid values are 1 through
  		max_write_streams, inclusive.
  
@@ -41,38 +51,22 @@ index 900b3fc4c72d..bd280f8e5e1b 100644
 +Contact:	linux-block@vger.kernel.org
 +Description:
 +		[RO] Number of copies of the data a read can choose between,
-+		0 if the device does not support choosing.  If supported, a
-+		read with bi_read_copy set to 1 through max_read_copies
-+		returns that copy only, without falling back to another.
++		0 if the device does not support choosing, in which case a
++		read with bi_read_copy set fails with BLK_STS_NOTSUPP.  If
++		supported, a read with bi_read_copy set to 1 through
++		max_read_copies returns that copy only, without falling back
++		to another.  The limit is not inherited by stacking drivers:
++		a device-mapper target on top of a device that supports it
++		reports 0.
 +
  What:		/sys/block/<disk>/queue/write_stream_granularity
  Date:		November 2024
  Contact:	linux-block@vger.kernel.org
-diff --git a/block/bio.c b/block/bio.c
-index b0fcc69de653..29b9e546d4bc 100644
---- a/block/bio.c
-+++ b/block/bio.c
-@@ -224,6 +224,7 @@ void bio_init(struct bio *bio, struct block_device *bdev, struct bio_vec *table,
- 	bio->bi_ioprio = 0;
- 	bio->bi_write_hint = 0;
- 	bio->bi_write_stream = 0;
-+	bio->bi_read_copy = 0;
- 	bio->bi_status = 0;
- 	bio->bi_bvec_gap_bit = 0;
- 	bio->bi_iter.bi_sector = 0;
-@@ -879,6 +880,7 @@ static int __bio_clone(struct bio *bio, struct bio *bio_src, gfp_t gfp)
- 	bio->bi_ioprio = bio_src->bi_ioprio;
- 	bio->bi_write_hint = bio_src->bi_write_hint;
- 	bio->bi_write_stream = bio_src->bi_write_stream;
-+	bio->bi_read_copy = bio_src->bi_read_copy;
- 	bio->bi_bvec_gap_bit = bio_src->bi_bvec_gap_bit;
- 	bio->bi_iter = bio_src->bi_iter;
- 
 diff --git a/block/blk-core.c b/block/blk-core.c
-index 8836c7028568..25b59a61a547 100644
+index 8836c7028568..885f77a92b39 100644
 --- a/block/blk-core.c
 +++ b/block/blk-core.c
-@@ -865,6 +865,18 @@ void submit_bio_noacct(struct bio *bio)
+@@ -865,6 +865,20 @@ void submit_bio_noacct(struct bio *bio)
  		}
  	}
  
@@ -81,11 +75,13 @@ index 8836c7028568..25b59a61a547 100644
 +	 * bi_read_copy; anywhere else the read would silently come from
 +	 * whichever copy the driver likes.
 +	 */
-+	if (unlikely(bio->bi_read_copy) &&
-+	    (bio_op(bio) != REQ_OP_READ ||
-+	     bio->bi_read_copy > bdev_max_read_copies(bdev))) {
-+		status = BLK_STS_INVAL;
-+		goto end_io;
++	if (unlikely(bio_read_copy(bio))) {
++		if (!bdev_max_read_copies(bdev))
++			goto not_supported;
++		if (bio_read_copy(bio) > bdev_max_read_copies(bdev)) {
++			status = BLK_STS_INVAL;
++			goto end_io;
++		}
 +	}
 +
  	switch (bio_op(bio)) {
@@ -119,18 +115,81 @@ index 520972676ab4..78371a4c5bf2 100644
  	&queue_hw_sector_size_entry.attr,
  	&queue_logical_block_size_entry.attr,
  	&queue_physical_block_size_entry.attr,
+diff --git a/block/fops.c b/block/fops.c
+index a0ccadaa9c79..5a6cbde6978a 100644
+--- a/block/fops.c
++++ b/block/fops.c
+@@ -96,7 +96,8 @@ static ssize_t __blkdev_direct_IO_simple(struct kiocb *iocb,
+ 	}
+ 	bio.bi_iter.bi_sector = pos >> SECTOR_SHIFT;
+ 	bio.bi_write_hint = file_inode(iocb->ki_filp)->i_write_hint;
+-	bio.bi_write_stream = iocb->ki_write_stream;
++	if (iov_iter_rw(iter) == WRITE)
++		bio.bi_write_stream = iocb->ki_write_stream;
+ 	bio.bi_ioprio = iocb->ki_ioprio;
+ 	if (iocb->ki_flags & IOCB_ATOMIC)
+ 		bio.bi_opf |= REQ_ATOMIC;
+@@ -228,7 +229,8 @@ static ssize_t __blkdev_direct_IO(struct kiocb *iocb, struct iov_iter *iter,
+ 	for (;;) {
+ 		bio->bi_iter.bi_sector = pos >> SECTOR_SHIFT;
+ 		bio->bi_write_hint = file_inode(iocb->ki_filp)->i_write_hint;
+-		bio->bi_write_stream = iocb->ki_write_stream;
++		if (!is_read)
++			bio->bi_write_stream = iocb->ki_write_stream;
+ 		bio->bi_private = dio;
+ 		bio->bi_end_io = blkdev_bio_end_io;
+ 		bio->bi_ioprio = iocb->ki_ioprio;
+@@ -352,7 +354,8 @@ static ssize_t __blkdev_direct_IO_async(struct kiocb *iocb,
+ 	dio->iocb = iocb;
+ 	bio->bi_iter.bi_sector = pos >> SECTOR_SHIFT;
+ 	bio->bi_write_hint = file_inode(iocb->ki_filp)->i_write_hint;
+-	bio->bi_write_stream = iocb->ki_write_stream;
++	if (!is_read)
++		bio->bi_write_stream = iocb->ki_write_stream;
+ 	bio->bi_end_io = blkdev_bio_end_io_async;
+ 	bio->bi_ioprio = iocb->ki_ioprio;
+ 
+diff --git a/include/linux/bio.h b/include/linux/bio.h
+index 7a794ce723b8..93bbbcee93f2 100644
+--- a/include/linux/bio.h
++++ b/include/linux/bio.h
+@@ -64,6 +64,15 @@ static inline void bio_clear_flag(struct bio *bio, unsigned int bit)
+ /*
+  * Check whether this bio carries any data or not. A NULL bio is allowed.
+  */
++/*
++ * The copy of the data a read asks for, 0 for any.  The byte is
++ * bi_write_stream on a write, so look at it through here.
++ */
++static inline u8 bio_read_copy(struct bio *bio)
++{
++	return bio_op(bio) == REQ_OP_READ ? bio->bi_read_copy : 0;
++}
++
+ static inline bool bio_has_data(struct bio *bio)
+ {
+ 	if (bio &&
 diff --git a/include/linux/blk_types.h b/include/linux/blk_types.h
-index 0cc09b975d8f..8e8c171ae3b3 100644
+index 0cc09b975d8f..9d6088131484 100644
 --- a/include/linux/blk_types.h
 +++ b/include/linux/blk_types.h
-@@ -218,6 +218,7 @@ struct bio {
+@@ -216,7 +216,15 @@ struct bio {
+ 	unsigned short		bi_flags;	/* BIO_* below */
+ 	unsigned short		bi_ioprio;
  	enum rw_hint		bi_write_hint;
- 	u8			bi_write_stream;
+-	u8			bi_write_stream;
++	/*
++	 * A write names the stream to place the data in, a read the copy of
++	 * the data to return (0 = any, else copy number, see
++	 * bio_read_copy()).  No bio needs both.
++	 */
++	union {
++		u8		bi_write_stream;
++		u8		bi_read_copy;
++	};
  	blk_status_t		bi_status;
-+	u8			bi_read_copy;	/* 0 = any, else copy number */
  
  	/*
- 	 * The bvec gap bit indicates the lowest set bit in any address offset
 diff --git a/include/linux/blkdev.h b/include/linux/blkdev.h
 index 215753171cef..4a4539d00fe7 100644
 --- a/include/linux/blkdev.h
