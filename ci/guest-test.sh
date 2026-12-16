@@ -21,10 +21,10 @@ ok() { [ "$@" ]; echo $?; }
 
 wait_idle() {	# md
 	sleep 2
-	n=0
+	w=0
 	while [ "$(cat /sys/block/$1/md/sync_action)" != idle ]; do
-		n=$((n + 1))
-		[ $n -gt 600 ] && { echo "TIMEOUT waiting for $1"; return 1; }
+		w=$((w + 1))
+		[ $w -gt 600 ] && { echo "TIMEOUT waiting for $1"; return 1; }
 		sleep 1
 	done
 }
@@ -94,6 +94,7 @@ sb_sum() {	# dev: sign the superblock as calc_sb_1_csum() does
 # assemble through sysfs, so that the kernel alone reads the superblocks
 sysfs_start() {	# state dev...: 0 if the array started
 	st=$1; shift
+	mdadm --stop /dev/md0 >/dev/null 2>&1
 	echo md0 > /sys/module/md_mod/parameters/new_array 2>/dev/null
 	echo 1.2 > /sys/block/md0/md/metadata_version || return 2
 	for d in "$@"; do
@@ -199,6 +200,7 @@ whole_case() {	# level
 	for g in --layout=parity-last --chunk=128 --raid-devices=$((n + 1)); do
 		m=$(mdadm --grow /dev/md0 $g 2>&1)
 		r=$?
+		echo "  mdadm --grow $g: $r $m"
 		expect "$name: mdadm --grow $g is refused" $(ok $r -ne 0 -a \
 			-n "$(echo "$m" | grep "Cannot reshape or convert a parity-last-disk array")")
 	done
@@ -582,7 +584,8 @@ refuse_case() {
 	wipe /dev/vda /dev/vdc /dev/vdd
 }
 
-dmesg -n 4
+# keep kernel lines off the console, where they split the result lines
+dmesg -n 1
 refuse_case
 manydev_case
 wantrepl_case
