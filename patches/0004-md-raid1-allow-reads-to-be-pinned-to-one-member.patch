@@ -1,4 +1,4 @@
-From bf17392ed4c0e6a10b78c3c9665ff88ba9f3824a Mon Sep 17 00:00:00 2001
+From 623312fdacfd7b3d9cf4f14e0f500076ab654aba Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:45:45 +0900
 Subject: [PATCH] md/raid1: allow reads to be pinned to one member
@@ -25,23 +25,25 @@ in the same place and the same way as writemostly and failfast, which
 are also raid1-only.  An array-level attribute naming a device would
 need raid1 to grow its own attribute group and to drop the name again
 when that device is removed or the array is reshaped; a device flag
-goes away with the device.  It is accepted only on an active member,
-and raid1_remove_disk() clears it with WantReplacement, so a spare or a
-failed and removed device does not keep it; raid1_free() clears it on
-every device, so it is not left behind when the array is taken over by
-another level.  It is not stored in the superblock: it is a diagnostic
-setting and should not survive a restart.
+goes away with the device.  It is accepted only on an active member of
+a running array: before the array runs its level can still be changed,
+and nothing would clear the flag.  raid1_remove_disk() clears it with
+WantReplacement, so a spare or a failed and removed device does not
+keep it; raid1_free() clears it on every device, so it is not left
+behind when the array is taken over by another level.  It is not stored
+in the superblock: it is a diagnostic setting and should not survive a
+restart.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst | 17 ++++++++++++
- drivers/md/md.c                  | 19 +++++++++++++
+ Documentation/admin-guide/md.rst | 19 +++++++++++++
+ drivers/md/md.c                  | 22 +++++++++++++++
  drivers/md/md.h                  |  4 +++
  drivers/md/raid1.c               | 47 ++++++++++++++++++++++++++++++++
- 4 files changed, 87 insertions(+)
+ 4 files changed, 92 insertions(+)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index c218b1ac2994..2c300c122d01 100644
+index c218b1ac2994..d561aab33924 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
 @@ -537,6 +537,11 @@ Each directory contains:
@@ -56,7 +58,7 @@ index c218b1ac2994..2c300c122d01 100644
  
  	This list may grow in future.
  
-@@ -570,6 +575,18 @@ Each directory contains:
+@@ -570,6 +575,20 @@ Each directory contains:
  	Writing ``replacement`` or ``-replacement`` is only allowed before
  	starting the array.  It sets or clears the flag.
  
@@ -66,8 +68,10 @@ index c218b1ac2994..2c300c122d01 100644
 +	can be read through the filesystem without stopping the array.  A
 +	read falls back to the usual choice of device, with a rate-limited
 +	message in the kernel log, when the device is not in_sync, is
-+	faulty, has a bad block in the range or failed the read.  Resync,
-+	recovery, check and repair are not affected.  The flag is not
++	faulty, has a bad block in the range or failed the read.  Reads in
++	the window a resync is working on go to the first member, as they
++	do without the flag.  Resync, recovery, check and repair are not
++	affected.  The flag can be set only while the array is running.  The flag is not
 +	recorded in the metadata.
 +
 +	Writing ``-readfrom`` clears the flag.
@@ -76,7 +80,7 @@ index c218b1ac2994..2c300c122d01 100644
  	This file responds to select/poll. Any change to ``faulty``
  	or ``blocked`` causes an event.
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 5a4095d04fbb..8e1a517bff3d 100644
+index 5a4095d04fbb..520890ba8c59 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
 @@ -3172,6 +3172,8 @@ state_show(struct md_rdev *rdev, char *page)
@@ -97,15 +101,18 @@ index 5a4095d04fbb..8e1a517bff3d 100644
  	 */
  
  	struct mddev *mddev = rdev->mddev;
-@@ -3266,6 +3270,21 @@ state_store(struct md_rdev *rdev, const char *buf, size_t len)
+@@ -3266,6 +3270,24 @@ state_store(struct md_rdev *rdev, const char *buf, size_t len)
  		clear_bit(FailFast, &rdev->flags);
  		need_update_sb = true;
  		err = 0;
 +	} else if (cmd_match(buf, "readfrom")) {
 +		struct md_rdev *rdev2;
 +
-+		/* an active member of a raid1 array, at most one per array */
-+		if (mddev->level == 1 && rdev->raid_disk >= 0) {
++		/*
++		 * an active member of a running raid1 array, at most one per
++		 * array; before it runs, the level can still change
++		 */
++		if (mddev->pers && mddev->level == 1 && rdev->raid_disk >= 0) {
 +			rdev_for_each(rdev2, mddev)
 +				if (rdev2 != rdev &&
 +				    test_and_clear_bit(ReadFrom, &rdev2->flags))
