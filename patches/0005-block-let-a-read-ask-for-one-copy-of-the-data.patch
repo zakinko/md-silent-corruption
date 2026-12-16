@@ -8,10 +8,11 @@ another mirror_num, but only over the copies it keeps itself.  On an md
 or other redundant device it has one copy, and the next read is served
 from whichever copy the driver picks, often the same bad one.
 
-Add bi_read_copy, which fits in an existing hole in struct bio and is
-modelled on bi_write_stream: 0 keeps today's behaviour, n asks for copy
-n of the data, and a driver that can honour it says how many copies it
-has in the new max_read_copies queue limit.  The number is stateless,
+Add bi_read_copy, a byte next to bi_status modelled on
+bi_write_stream: 0 keeps today's behaviour, n asks for copy n of the
+data, and a driver that can honour it says how many copies it has in
+the new max_read_copies queue limit.  There is no hole left there, so
+struct bio grows by 8 bytes on 64-bit.  The number is stateless,
 like mirror_num, so the caller walks 1..max_read_copies.  The limit is
 not stacked, and submit_bio_noacct() refuses a copy number the device
 does not advertise, so a driver that does not know the field never sees
