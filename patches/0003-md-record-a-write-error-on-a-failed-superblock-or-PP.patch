@@ -1,0 +1,82 @@
+From 73bddce67e8e49c0385ade977e9c7733804272d5 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Thu, 17 Dec 2026 04:29:36 +0900
+Subject: [PATCH 3/4] md: record a write error on a failed superblock or PPL
+ write
+
+Every write completion in raid1, raid10 and raid5 that sees an error
+calls rdev_record_write_error() before handling it, so that
+WriteErrorSeen tells the personality the device may no longer hold
+what was written to it.  A failed superblock write in super_written(),
+and a failed PPL header, flush or parity write in raid5-ppl, only call
+md_error().  Where the personality keeps the device instead of failing
+it, as raid1 does for its last device, nothing then marks it as having
+lost a write.
+
+Record the write error there as well.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/md.c        |  1 +
+ drivers/md/raid5-ppl.c | 10 ++++++++--
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index 5a4095d04fbb..a59210d8a5ca 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -1112,6 +1112,7 @@ static void super_written(struct bio *bio)
+ 		pr_err("md: %s: %pg: %s gets error=%d\n",
+ 		       mdname(mddev), bio->bi_bdev, __func__,
+ 		       blk_status_to_errno(bio->bi_status));
++		rdev_record_write_error(rdev);
+ 		md_error(mddev, rdev);
+ 		if (!test_bit(Faulty, &rdev->flags)
+ 		    && (bio->bi_opf & MD_FAILFAST)) {
+diff --git a/drivers/md/raid5-ppl.c b/drivers/md/raid5-ppl.c
+index 2e459d4c65e5..5a6f5a63dbaa 100644
+--- a/drivers/md/raid5-ppl.c
++++ b/drivers/md/raid5-ppl.c
+@@ -404,8 +404,10 @@ static void ppl_log_endio(struct bio *bio)
+ 
+ 	pr_debug("%s: seq: %llu\n", __func__, io->seq);
+ 
+-	if (bio->bi_status)
++	if (bio->bi_status) {
++		rdev_record_write_error(log->rdev);
+ 		md_error(ppl_conf->mddev, log->rdev);
++	}
+ 
+ 	list_for_each_entry_safe(sh, next, &io->stripe_list, log_list) {
+ 		list_del_init(&sh->log_list);
+@@ -592,8 +594,10 @@ static void ppl_flush_endio(struct bio *bio)
+ 
+ 		rcu_read_lock();
+ 		rdev = md_find_rdev_rcu(conf->mddev, bio_dev(bio));
+-		if (rdev)
++		if (rdev) {
++			rdev_record_write_error(rdev);
+ 			md_error(rdev->mddev, rdev);
++		}
+ 		rcu_read_unlock();
+ 	}
+ 
+@@ -935,6 +939,7 @@ static int ppl_recover_entry(struct ppl_log *log, struct ppl_header_entry *e,
+ 				  page1, REQ_OP_WRITE, false)) {
+ 			pr_debug("%s:%*s parity write error!\n", __func__,
+ 				 indent, "");
++			rdev_record_write_error(parity_rdev);
+ 			md_error(mddev, parity_rdev);
+ 			ret = -EIO;
+ 			goto out;
+@@ -1049,6 +1054,7 @@ static int ppl_write_empty_header(struct ppl_log *log)
+ 	if (!sync_page_io(rdev, rdev->ppl.sector - rdev->data_offset,
+ 			  PPL_HEADER_SIZE, page, REQ_OP_WRITE | REQ_SYNC |
+ 			  REQ_FUA, false)) {
++		rdev_record_write_error(rdev);
+ 		md_error(rdev->mddev, rdev);
+ 		ret = -EIO;
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+

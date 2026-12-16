@@ -36,3 +36,14 @@ odd one out, although three of them agreed.
   - without one and with `md/rescue` set, the member is kept for reads
     only: the rest reads back, writes are refused and a check changes
     nothing.
+- RAID5 at its limit, a member whose writes fail on 256 KiB that is then
+  written over: without a bad block log the member is failed, with
+  `md/rescue` set or not, and nothing reads back wrong; with one the
+  failed write is recorded and the member stays.
+- RAID5 with nothing missing, a member that cannot read 256 KiB but can
+  write it: the rewrite does not read back, a bad block is recorded and
+  the member stays, with `md/rescue` set or not.
+- RAID5 at its limit with `md/rescue` set, a member whose superblock or
+  PPL write fails: the member is failed, as after a data write error.
+- RAID5 rebuilding onto a spare when it breaks with `md/rescue` set: the
+  rebuild does not go on from the member kept for reads.

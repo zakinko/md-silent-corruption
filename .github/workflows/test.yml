@@ -26,24 +26,29 @@ jobs:
   qemu:
     if: github.event_name != 'workflow_dispatch' || inputs.jobs != 'static'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: all-patches
-            patches: '*'
+            patches: 'patches/*.patch'
             expect_fail: ''
           # without the repair patch, repair copies from the bad first
           # member; the test has to catch that
           - name: without-repair-fix
-            patches: '000[13]-*'
-            expect_fail: four-way-first-bad-repair
-          # without the rescue patch, the member is failed or the array
-          # stays writable; the rescue cases have to catch that
-          - name: without-rescue
-            patches: '000[12]-*'
-            expect_fail: raid5-bbl-rescue raid5-nobbl-rescue raid5-nobbl-rescue-write raid5-bbl-rescue-write
+            patches: 'patches/000[134]-*.patch'
+            expect_fail: |
+              four-way-first-bad-repair: every member holds the correct data
+          # the rescue patch without its WriteErrorSeen test: a member
+          # that lost a write is kept, and what it holds is read back
+          - name: without-write-error-seen
+            patches: 'patches/000[12]-*.patch patches/0003-*.patch ci/variants/rescue-without-write-error-seen.patch'
+            expect_fail: |
+              raid5-nobbl-rescue-write: no block returns wrong data
+              raid5-nobbl-rescue-write: member is failed
+              raid5-sbwrite-rescue: member is failed
+              raid5-pplwrite-rescue: member is failed
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -77,8 +82,11 @@ jobs:
 
       - name: Apply patches
         run: |
+          # matrix.patches: globs from the top of the repository, in
+          # git am order; a leg may swap a patch for a variant in ci/
+          set --
+          for f in ${{ matrix.patches }}; do set -- "$@" "$PWD/$f"; done
           cd linux
-          set -- ../patches/${{ matrix.patches }}.patch
           git -c user.name=ci -c user.email=ci@localhost am -q "$@"
           git log --oneline -n $#
 

@@ -13,28 +13,23 @@ done
 accel=tcg
 [ -w /dev/kvm ] && accel=kvm
 # shellcheck disable=SC2086
-timeout 900 qemu-system-x86_64 -machine q35,accel=$accel -cpu max -smp 2 -m 1024 \
+timeout 1500 qemu-system-x86_64 -machine q35,accel=$accel -cpu max -smp 2 -m 1024 \
 	-nographic -no-reboot \
 	-kernel "$kernel" -initrd "$initrd" \
 	-append "console=ttyS0 panic=-1 quiet loglevel=4" \
 	$drives | tee "$log"
 grep -q '^GUEST-DONE' "$log" || { echo "guest did not finish"; exit 1; }
 
-# EXPECT_FAIL names the cases that must fail: a run with a patch left
-# out shows that the test can tell the old behaviour from the new.
-if [ -z "${EXPECT_FAIL:-}" ]; then
-	grep -q '^RESULT: ALL PASS' "$log"
-else
-	for c in $EXPECT_FAIL; do
-		grep -q "^FAIL: $c:" "$log" ||
-			{ echo "expected $c to fail, it did not"; exit 1; }
-	done
-	unexpected=$(grep '^FAIL: ' "$log" | while read -r _ c _; do
-		case " $EXPECT_FAIL " in
-		(*" ${c%:} "*) ;;
-		(*) echo "$c" ;;
-		esac
-	done)
-	[ -z "$unexpected" ] || { echo "unexpected failures: $unexpected"; exit 1; }
-	echo "$EXPECT_FAIL failed as expected"
+# EXPECT_FAIL lists, one per line, every item that must fail, and no
+# other may: a run with a patch left out shows that the test can tell the
+# old behaviour from the new, and which items tell it.
+printf '%s\n' "${EXPECT_FAIL:-}" | sed '/^[[:space:]]*$/d; s/^[[:space:]]*//' |
+	sort > "$work/want"
+tr -d '\r' < "$log" | sed -n 's/^FAIL: //p' | sort > "$work/got"
+if ! cmp -s "$work/want" "$work/got"; then
+	echo "failed items differ from EXPECT_FAIL (- expected, + got):"
+	diff -u "$work/want" "$work/got" | tail -n +3
+	exit 1
 fi
+[ -s "$work/want" ] || grep -q '^RESULT: ALL PASS' "$log"
+echo "failed as expected: $(wc -l < "$work/want") items"

@@ -1,7 +1,7 @@
-From 569c0b36324dd906ac273f32f07c24b51bb5c2cf Mon Sep 17 00:00:00 2001
+From db0e1c52ae7baa88d5dd465f83a94fe9e9bfc6dc Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:50:43 +0900
-Subject: [PATCH] md/raid5: keep a member beyond redundancy for reads only
+Subject: [PATCH 4/4] md/raid5: keep a member beyond redundancy for reads only
 
 When a RAID5 array has already lost one member and a second one is
 failed, raid5_error() marks it Faulty and sets MD_BROKEN. From then on
@@ -16,19 +16,26 @@ is full, the member is failed.
 RAID1 and RAID10 already refuse to fail the last working device: they
 set MD_BROKEN, which stops writes, and keep the device in service unless
 fail_last_dev is set. Give RAID4/5/6 the same choice, opt-in because it
-changes what a failure does: with the new 'rescue' attribute set, a
-member whose failure would take the array past its redundancy stays
-In_sync, and MD_BROKEN is set. md_submit_bio() then refuses writes,
-md_error() no longer asks for recovery, and has_failed() keeps spares,
-reshape and new members out, so the array is in effect read-only. Reads
-go on as before: stripes the member can read are returned, and a read
-error on it now fails the block instead of being retried, since the
-member stays In_sync and may have no bad block to record it in. Where a
-bad block log does take a read error at the limit, the array is past its
-redundancy all the same, so with 'rescue' set that also goes through
-md_error() and stops writes; without it nothing changes.
+changes what a failure does. It is an attribute of its own rather than
+fail_last_dev, which raid5 lists in UNSUPPORTED_MDDEV_FLAGS: there the
+default keeps the device, and taking it over would change what every
+existing RAID5 array does at its limit.
 
-A member that has seen a write error is still failed.  The block it
+With the new 'rescue' attribute set, a member whose failure would take
+the array past its redundancy stays In_sync, and MD_BROKEN is set.
+md_submit_bio() then refuses writes, md_error() no longer asks for
+recovery, and has_failed() keeps spares, reshape and new members out,
+so the array is in effect read-only. Reads go on as before: stripes the
+member can read are returned, and a read error on it at the limit now
+fails the block instead of being retried, since the member stays
+In_sync and may have no bad block to record it in. Where a bad block
+log does take a read error at the limit, the array is past its
+redundancy all the same, so with 'rescue' set that also goes through
+md_error() once and stops writes. A read error that a rewrite did not
+correct, on an array that still has its redundancy, records a bad block
+and keeps the member as before; without 'rescue' nothing changes.
+
+A member that has seen a write error is still failed. The block it
 could not write may have found no bad block to go in, and its old data
 and the new parity would then rebuild the missing member's block as
 data that was never written; WriteErrorSeen is what analyse_stripe()
@@ -39,10 +46,10 @@ active, so reassembling the array makes it writable again.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst | 13 +++++
- drivers/md/raid5.c               | 88 ++++++++++++++++++++++++++++++--
- drivers/md/raid5.h               |  1 +
- 3 files changed, 99 insertions(+), 3 deletions(-)
+ Documentation/admin-guide/md.rst |  13 ++++
+ drivers/md/raid5.c               | 112 +++++++++++++++++++++++++++++--
+ drivers/md/raid5.h               |   1 +
+ 3 files changed, 120 insertions(+), 6 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index 5387433ec729..fc2f657223b9 100644
@@ -66,25 +73,46 @@ index 5387433ec729..fc2f657223b9 100644
 +      The state is not recorded in the metadata; stopping and
 +      assembling the array again clears it.  Default is 0.
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 29d4f57e4b54..8e9af937c23e 100644
+index 29d4f57e4b54..278669180a92 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -2875,11 +2875,29 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2824,6 +2824,7 @@ static void raid5_end_read_request(struct bio * bi)
+ 	} else {
+ 		int retry = 0;
+ 		int set_bad = 0;
++		bool beyond = false;
+ 		int max_nr_stripes = READ_ONCE(conf->max_nr_stripes);
+ 
+ 		clear_bit(R5_UPTODATE, &sh->dev[i].flags);
+@@ -2837,6 +2838,7 @@ static void raid5_end_read_request(struct bio * bi)
+ 				rdev->bdev);
+ 		else if (conf->mddev->degraded >= conf->max_degraded) {
+ 			set_bad = 1;
++			beyond = true;
+ 			pr_warn_ratelimited(
+ 				"md/raid:%s: read error not correctable (sector %llu on %pg).\n",
+ 				mdname(conf->mddev),
+@@ -2875,11 +2877,32 @@ static void raid5_end_read_request(struct bio * bi)
  		else {
  			clear_bit(R5_ReadError, &sh->dev[i].flags);
  			clear_bit(R5_ReWrite, &sh->dev[i].flags);
 -			if (set_bad && test_bit(In_sync, &rdev->flags))
-+			if (set_bad && test_bit(In_sync, &rdev->flags)) {
- 				rdev_set_badblocks(rdev, sh->sector,
- 						   RAID5_STRIPE_SECTORS(conf), 0);
+-				rdev_set_badblocks(rdev, sh->sector,
+-						   RAID5_STRIPE_SECTORS(conf), 0);
 -			else
++			if (set_bad && test_bit(In_sync, &rdev->flags)) {
 +				/*
-+				 * The array is past its redundancy here even
-+				 * though the bad block was recorded; with
-+				 * 'rescue' let raid5_error() keep the member
-+				 * and stop writes, as for any other failure.
++				 * At the limit the array is past its
++				 * redundancy even though the bad block was
++				 * recorded; with 'rescue' let raid5_error()
++				 * keep the member and stop writes, as for any
++				 * other failure.  Once writes are stopped it
++				 * has nothing more to do.
 +				 */
-+				if (READ_ONCE(conf->rescue))
++				if (rdev_set_badblocks(rdev, sh->sector,
++						       RAID5_STRIPE_SECTORS(conf), 0) &&
++				    beyond && READ_ONCE(conf->rescue) &&
++				    !test_bit(MD_BROKEN, &conf->mddev->flags))
 +					md_error(conf->mddev, rdev);
 +			} else {
  				md_error(conf->mddev, rdev);
@@ -95,17 +123,27 @@ index 29d4f57e4b54..8e9af937c23e 100644
 +			 * here, or handle_stripe() would read it again for
 +			 * ever.
 +			 */
-+			if (READ_ONCE(conf->rescue) &&
++			if (beyond && READ_ONCE(conf->rescue) &&
 +			    !test_bit(Faulty, &rdev->flags))
 +				set_bit(R5_ReadError, &sh->dev[i].flags);
  		}
  	}
  	rdev_dec_pending(rdev, conf->mddev);
-@@ -2965,10 +2983,34 @@ static void raid5_error(struct mddev *mddev, struct md_rdev *rdev)
+@@ -2962,13 +2985,48 @@ static void raid5_end_write_request(struct bio *bi)
+ static void raid5_error(struct mddev *mddev, struct md_rdev *rdev)
+ {
+ 	struct r5conf *conf = mddev->private;
++	bool rescue = READ_ONCE(conf->rescue);
  	unsigned long flags;
  	pr_debug("raid456: error called\n");
  
-+	spin_lock_irqsave(&conf->device_lock, flags);
+-	pr_crit("md/raid:%s: Disk failure on %pg, disabling device.\n",
+-		mdname(mddev), rdev->bdev);
++	if (!rescue)
++		pr_crit("md/raid:%s: Disk failure on %pg, disabling device.\n",
++			mdname(mddev), rdev->bdev);
+ 
+ 	spin_lock_irqsave(&conf->device_lock, flags);
 +
 +	/*
 +	 * With 'rescue' set, a member whose failure would take the array
@@ -114,30 +152,35 @@ index 29d4f57e4b54..8e9af937c23e 100644
 +	 * starting, so what the member can still read stays readable.
 +	 * Not after a write error: the block it could not write may have
 +	 * found no bad block to go in, and the member and the parity would
-+	 * then disagree there unnoticed.
++	 * then disagree there unnoticed.  The decision is taken under
++	 * device_lock, so that two members failing at once cannot both
++	 * see the array short of its limit.
 +	 */
-+	if (READ_ONCE(conf->rescue) && test_bit(In_sync, &rdev->flags) &&
-+	    !test_bit(WriteErrorSeen, &rdev->flags) &&
-+	    rdev->raid_disk >= 0 && conf->disks[rdev->raid_disk].rdev == rdev &&
-+	    raid5_calc_degraded(conf) >= conf->max_degraded) {
-+		bool first = !test_and_set_bit(MD_BROKEN, &mddev->flags);
-+
-+		spin_unlock_irqrestore(&conf->device_lock, flags);
-+		set_bit(MD_RECOVERY_INTR, &mddev->recovery);
-+		if (first)
-+			pr_crit("md/raid:%s: Cannot continue operation, keeping %pg for reads only.\n",
-+				mdname(mddev), rdev->bdev);
-+		return;
++	if (rescue) {
++		if (test_bit(In_sync, &rdev->flags) &&
++		    !test_bit(WriteErrorSeen, &rdev->flags) &&
++		    rdev->raid_disk >= 0 &&
++		    conf->disks[rdev->raid_disk].rdev == rdev &&
++		    raid5_calc_degraded(conf) >= conf->max_degraded) {
++			set_bit(MD_BROKEN, &mddev->flags);
++			spin_unlock_irqrestore(&conf->device_lock, flags);
++			set_bit(MD_RECOVERY_INTR, &mddev->recovery);
++			/*
++			 * Without a bad block log every unreadable block
++			 * comes here again through rdev_set_badblocks().
++			 */
++			pr_crit_ratelimited("md/raid:%s: Cannot continue operation, keeping %pg for reads only.\n",
++					    mdname(mddev), rdev->bdev);
++			return;
++		}
++		pr_crit("md/raid:%s: Disk failure on %pg, disabling device.\n",
++			mdname(mddev), rdev->bdev);
 +	}
 +
- 	pr_crit("md/raid:%s: Disk failure on %pg, disabling device.\n",
- 		mdname(mddev), rdev->bdev);
- 
--	spin_lock_irqsave(&conf->device_lock, flags);
  	set_bit(Faulty, &rdev->flags);
  	clear_bit(In_sync, &rdev->flags);
  	mddev->degraded = raid5_calc_degraded(conf);
-@@ -7454,6 +7496,45 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
+@@ -7454,6 +7512,47 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
  					raid5_show_skip_copy,
  					raid5_store_skip_copy);
  
@@ -160,18 +203,20 @@ index 29d4f57e4b54..8e9af937c23e 100644
 +{
 +	struct r5conf *conf;
 +	bool new;
-+	int err = 0;
++	int err;
 +
 +	if (kstrtobool(page, &new))
 +		return -EINVAL;
 +
-+	spin_lock(&mddev->lock);
++	err = mddev_lock(mddev);
++	if (err)
++		return err;
 +	conf = mddev->private;
 +	if (conf)
 +		WRITE_ONCE(conf->rescue, new);
 +	else
 +		err = -ENODEV;
-+	spin_unlock(&mddev->lock);
++	mddev_unlock(mddev);
 +	return err ?: len;
 +}
 +
@@ -183,7 +228,7 @@ index 29d4f57e4b54..8e9af937c23e 100644
  static ssize_t
  stripe_cache_active_show(struct mddev *mddev, char *page)
  {
-@@ -7546,6 +7627,7 @@ static struct attribute *raid5_attrs[] =  {
+@@ -7546,6 +7645,7 @@ static struct attribute *raid5_attrs[] =  {
  	&raid5_preread_bypass_threshold.attr,
  	&raid5_group_thread_cnt.attr,
  	&raid5_skip_copy.attr,
