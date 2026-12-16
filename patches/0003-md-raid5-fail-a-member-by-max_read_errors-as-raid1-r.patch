@@ -1,8 +1,8 @@
-From c6c869ce35f42e71727c29d007ccbcbd8e356f1d Mon Sep 17 00:00:00 2001
+From 914efc41f7143b4d2df7a72eb848c1eaec76f848 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:35:51 +0900
-Subject: [PATCH] md/raid5: fail a member by max_read_errors, as raid1/raid10
- do
+Subject: [PATCH 3/3] md/raid5: fail a member by max_read_errors, as
+ raid1/raid10 do
 
 raid5 counted every failed read in rdev->read_errors, cleared it on
 any successful read, and failed the member only after more than
@@ -119,7 +119,7 @@ index 341a9785e3f2..5473b243f3b0 100644
  {
  	int max_read_errors = atomic_read(&mddev->max_corr_read_errors);
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 37f660764bcd..6e9b3cc65d84 100644
+index 29d4f57e4b54..f51eb1df1b46 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
 @@ -2761,6 +2761,26 @@ static void shrink_stripes(struct r5conf *conf)
