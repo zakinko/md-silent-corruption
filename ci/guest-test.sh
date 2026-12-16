@@ -559,6 +559,8 @@ mon_create() {	# raid-devices spares devices...
 
 mon_done() {
 	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync e1 2>/dev/null
+	dmsetup remove --noudevsync e2 2>/dev/null
 	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
 	dmesg -c >/dev/null
 }
@@ -598,32 +600,61 @@ mon_replace() {
 	mon_done
 }
 
-# no spare: the member is failed, as the array stays redundant
+# no spare: the blocks are written back from the other members, the
+# record is cleared, and the member is kept
 mon_fail() {
-	name=mon-bb-fail
+	name=mon-bb-rewrite
 	echo "=== $name"
 	mon_create 3 0 /dev/vda /dev/vdb /dev/vdc ||
 		{ expect "$name: create array" 1; mon_done; return; }
 	mon_start "POLICY badblocks=replace"
 	set_bb vda $ERR_START
+	sleep 6
 	mon_stop
-	echo "vda: $(dev_state vda)  degraded: $(cat /sys/block/md0/md/degraded)"
-	expect "$name: BadBlocksFail is raised" $(has_event BadBlocksFail vda; echo $?)
-	expect "$name: the member is failed" $(dev_state vda | grep -q faulty; echo $?)
+	echo "vda: $(dev_state vda) bad_blocks: $(cat /sys/block/md0/md/dev-vda/bad_blocks | tr '\n' ' ')"
+	echo "sync_min=$(cat /sys/block/md0/md/sync_min) sync_action=$(cat /sys/block/md0/md/sync_action)"
+	expect "$name: BadBlocksRepaired is raised" $(has_event BadBlocksRepaired vda; echo $?)
+	expect "$name: the record is cleared" $(has_bb md0 vda; [ $? != 0 ]; echo $?)
+	expect "$name: the member is kept" $(dev_state vda | grep -q in_sync; echo $?)
+	expect "$name: sync_min is put back" \
+		$([ "$(cat /sys/block/md0/md/sync_min)" = 0 ]; echo $?)
 	mon_done
 }
 
-# two members with bad blocks in different stripes, no spare: writes
-# stop although no stripe is lost yet, and the kernel's own switch is
-# off, so this is Monitor's doing
+# a member that has failed writes: md does not write back to it, so
+# with no spare it is failed
+mon_rewrite_fails() {
+	name=mon-bb-rewrite-fails
+	echo "=== $name"
+	err_create e1 /dev/vda
+	a=$(dm_node e1)
+	mon_create 3 0 /dev/$a /dev/vdb /dev/vdc ||
+		{ expect "$name: create array" 1; mon_done; return; }
+	fill_array
+	expect "$name: the member has bad blocks" $(has_bb md0 $a; echo $?)
+	mon_start "POLICY badblocks=replace"
+	sleep 6
+	mon_stop
+	expect "$name: BadBlocksRepaired is not raised" \
+		$(has_event BadBlocksRepaired $a; [ $? != 0 ]; echo $?)
+	expect "$name: BadBlocksFail is raised" $(has_event BadBlocksFail $a; echo $?)
+	mon_done
+}
+
+# two members that failed writes over the same stripe, no spare: the
+# blocks cannot be written back, so writes stop; the kernel's own
+# switch is off, so this is Monitor's doing
 mon_stop_writes() {	# name policy
 	name=$1
 	echo "=== $name"
-	mon_create 4 0 /dev/vda /dev/vdb /dev/vdc /dev/vdd ||
+	err_create e1 /dev/vda
+	err_create e2 /dev/vdb
+	a=$(dm_node e1) b=$(dm_node e2)
+	mon_create 4 0 /dev/$a /dev/$b /dev/vdc /dev/vdd ||
 		{ expect "$name: create array" 1; mon_done; return; }
-	set_bb vda $ERR_START
-	set_bb vdb $((ERR_START + 2048))
+	fill_array
 	mon_start "$2"
+	sleep 6
 	mon_stop
 	lost=$(cat /sys/block/md0/md/stripe_lost)
 	echo "stripe_lost=$lost degraded=$(cat /sys/block/md0/md/degraded)"
@@ -641,8 +672,9 @@ mon_stop_writes() {	# name policy
 	mon_done
 }
 
-# a member gains bad blocks during a rebuild: nothing is done until the
-# rebuild ends, then it is failed onto the spare that is left
+# a member gains bad blocks during a rebuild, behind the point the
+# rebuild has reached: nothing is done until it ends, then the member is
+# replaced onto the spare that is left
 mon_after_rebuild() {
 	name=mon-bb-after-rebuild
 	echo "=== $name"
@@ -652,8 +684,8 @@ mon_after_rebuild() {
 		{ expect "$name: create array" 1; mon_done; return; }
 	echo 2000 > /sys/block/md0/md/sync_speed_max
 	mon_start "POLICY badblocks=replace"
-	set_bb vda $ERR_START
 	sleep 2
+	set_bb vda 512
 	mdadm -v /dev/md0 --add /dev/vdc
 	echo "after add: vda $(dev_state vda), vdc slot $(cat /sys/block/md0/md/dev-vdc/slot 2>&1)"
 	echo system > /sys/block/md0/md/sync_speed_max
@@ -667,14 +699,14 @@ mon_after_rebuild() {
 	mon_stop
 	echo "vda: $(dev_state vda)"
 	expect "$name: BadBlocks is raised during the rebuild" $(has_event BadBlocks vda; echo $?)
-	expect "$name: BadBlocksFail is raised after it" $(has_event BadBlocksFail vda; echo $?)
-	expect "$name: the member is failed" $(dev_state vda | grep -q faulty; echo $?)
+	expect "$name: BadBlocksReplace is raised after it" $(has_event BadBlocksReplace vda; echo $?)
+	expect "$name: the member is not failed" \
+		$(has_event BadBlocksFail vda; [ $? != 0 ]; echo $?)
 	mon_done
 }
 
 # a member gains bad blocks during a rebuild that uses up the only
-# spare: once the rebuild ends the array is redundant again, so the
-# member is failed then, with no spare left
+# spare: once the rebuild ends the blocks are written back
 mon_after_rebuild_no_spare() {
 	name=mon-bb-after-rebuild-no-spare
 	echo "=== $name"
@@ -684,8 +716,8 @@ mon_after_rebuild_no_spare() {
 		{ expect "$name: create array" 1; mon_done; return; }
 	echo 2000 > /sys/block/md0/md/sync_speed_max
 	mon_start "POLICY badblocks=replace"
-	set_bb vda $ERR_START
 	sleep 2
+	set_bb vda 512
 	echo "during: vda $(dev_state vda), sync_action $(cat /sys/block/md0/md/sync_action)"
 	echo system > /sys/block/md0/md/sync_speed_max
 	n=0
@@ -699,7 +731,8 @@ mon_after_rebuild_no_spare() {
 	mon_stop
 	echo "vda: $(dev_state vda)"
 	expect "$name: BadBlocks is raised during the rebuild" $(has_event BadBlocks vda; echo $?)
-	expect "$name: BadBlocksFail is raised after it" $(has_event BadBlocksFail vda; echo $?)
+	expect "$name: BadBlocksRepaired is raised after it" $(has_event BadBlocksRepaired vda; echo $?)
+	expect "$name: the member is kept" $(dev_state vda | grep -q in_sync; echo $?)
 	mon_done
 }
 
@@ -725,6 +758,7 @@ mon_degraded_stop_writes() {
 mon_report
 mon_replace
 mon_fail
+mon_rewrite_fails
 # negative control first: no policy, nothing happens
 mon_stop_writes mon-off-stop-writes ""
 mon_stop_writes mon-bb-stop-writes "POLICY badblocks=replace"
@@ -745,14 +779,16 @@ mon_many_ranges() {
 	done
 	echo "vda bad_blocks: $(wc -c < /sys/block/md0/md/dev-vda/bad_blocks) bytes"
 	mon_start "POLICY badblocks=replace"
+	sleep 6
 	mon_stop
 	expect "$name: BadBlocks is raised" $(has_event BadBlocks vda; echo $?)
-	expect "$name: the member is failed" $(dev_state vda | grep -q faulty; echo $?)
+	expect "$name: every range is written back" \
+		$(has_event BadBlocksRepaired vda && ! has_bb md0 vda; echo $?)
 	mon_done
 }
 
-# a journal device is not a spare: with no spare the member is failed,
-# not marked for a replacement that never comes
+# a journal device is not a spare: with no spare the blocks are written
+# back, and no replacement that never comes is asked for
 mon_journal() {
 	name=mon-bb-journal
 	echo "=== $name"
@@ -763,9 +799,10 @@ mon_journal() {
 	echo "vdd: $(dev_state vdd)"
 	mon_start "POLICY badblocks=replace"
 	set_bb vda $ERR_START
+	sleep 6
 	mon_stop
 	echo "vda: $(dev_state vda)"
-	expect "$name: BadBlocksFail is raised" $(has_event BadBlocksFail vda; echo $?)
+	expect "$name: BadBlocksRepaired is raised" $(has_event BadBlocksRepaired vda; echo $?)
 	expect "$name: no replacement is asked for" \
 		$(has_event BadBlocksReplace vda; [ $? != 0 ]; echo $?)
 	expect "$name: the journal is left alone" \
@@ -798,27 +835,29 @@ mon_mail() {
 	mon_done
 }
 
-# writes stopped for want of a spare; a spare added afterwards takes
-# one member, and the other is not failed while that runs
+# writes stopped for want of a spare, after write-back could not clear
+# two members that failed writes; a spare added afterwards takes one,
+# and the other is not failed meanwhile
 mon_spare_later() {
 	name=mon-bb-spare-later
 	echo "=== $name"
-	mon_create 3 0 /dev/vda /dev/vdb /dev/vdc ||
+	err_create e1 /dev/vda
+	err_create e2 /dev/vdb
+	a=$(dm_node e1) b=$(dm_node e2)
+	mon_create 3 0 /dev/$a /dev/$b /dev/vdc ||
 		{ expect "$name: create array" 1; mon_done; return; }
-	set_bb vda $ERR_START
-	set_bb vdb $((ERR_START + 2048))
-	echo 2000 > /sys/block/md0/md/sync_speed_max
+	fill_array
 	mon_start "POLICY badblocks=replace"
-	mdadm /dev/md0 --add /dev/vdd >/dev/null
-	sleep 3
-	echo "vda: $(dev_state vda) vdb: $(dev_state vdb) vdd: $(dev_state vdd)"
+	sleep 6
 	expect "$name: writes were stopped first" \
 		$(grep -q '^BadBlocksStopWrites /dev/md0' /run/events; echo $?)
+	mdadm /dev/md0 --add /dev/vdd >/dev/null
+	sleep 3
+	echo "$a: $(dev_state $a) $b: $(dev_state $b) vdd: $(dev_state vdd)"
 	expect "$name: the added spare replaces a member" \
-		$(grep -qE '^BadBlocksReplace /dev/md0 /dev/vd[ab]$' /run/events; echo $?)
+		$(grep -qE "^BadBlocksReplace /dev/md0 /dev/($a|$b)\$" /run/events; echo $?)
 	expect "$name: the other member is not failed meanwhile" \
 		$(grep -q '^BadBlocksFail ' /run/events; [ $? != 0 ]; echo $?)
-	echo system > /sys/block/md0/md/sync_speed_max
 	mon_stop
 	mon_done
 }
@@ -848,16 +887,18 @@ mon_frozen() {
 mon_stop_busy() {
 	name=mon-bb-stop-busy
 	echo "=== $name"
-	mon_create 3 0 /dev/vda /dev/vdb /dev/vdc ||
+	err_create e1 /dev/vda
+	err_create e2 /dev/vdb
+	a=$(dm_node e1) b=$(dm_node e2)
+	mon_create 3 0 /dev/$a /dev/$b /dev/vdc ||
 		{ expect "$name: create array" 1; mon_done; return; }
 	if [ -e /sys/block/md0/md/stripe_lost ]; then
 		echo "SKIP: $name: the kernel has stripe_lost"; mon_done; return
 	fi
-	set_bb vda $ERR_START
-	set_bb vdb $((ERR_START + 2048))
+	fill_array
 	exec 3</dev/md0
 	mon_start "POLICY badblocks=replace"
-	sleep 3
+	sleep 6
 	echo "while open: $(cat /sys/block/md0/md/array_state)"
 	expect "$name: the failure is raised once" \
 		$([ "$(grep -c '^BadBlocksCannotStopWrites /dev/md0' /run/events)" = 1 ]; echo $?)
