@@ -410,6 +410,148 @@ copy_checks() {
 	fi
 }
 
+readcopy_n() {	# dev sector copy len count -> "count N err E good G bad B pages HEX"
+	dmesg -c >/dev/null
+	insmod /readcopy.ko dev=$1 sector=$2 copy=$3 len=$4 count=$5 2>/dev/null
+	dmesg | sed -n 's/.*readcopy-n: //p' | tail -1
+}
+
+field() {	# line name -> value
+	echo "$1" | sed -n "s/.* $2 \([0-9a-f]*\).*/\1/p"
+}
+
+wait_pid() {	# pid seconds -> 0 if it exited in time
+	n=0
+	while kill -0 $1 2>/dev/null; do
+		n=$((n + 1))
+		[ $n -gt $2 ] && return 1
+		sleep 1
+	done
+	return 0
+}
+
+# More on RAID5, with 64 KiB chunks so that a 128 KiB read spans two
+# data blocks of each stripe.  The array is filled with full-stripe
+# writes, so P is computed from the good data and only the first member
+# holds the corrupted byte.
+r5_more_create() {
+	dmsetup create --noudevsync bad --table "$(dm_table bad /dev/vdd good)"
+	b=/dev/$(dm_node bad)
+	if ! mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=4 \
+		--chunk=64 --metadata=1.2 --bitmap=none --assume-clean \
+		$b /dev/vda /dev/vdb /dev/vdc; then
+		expect "$name: create array" 1
+		return 1
+	fi
+	dm_set bad /dev/vdd bad
+	dd if=$W/x of=/dev/md0 bs=192k count=4 oflag=direct 2>/dev/null
+	sync
+	dm_set bad /dev/vdd good
+	off=$(cat /sys/block/md0/md/dev-${b#/dev/}/offset)
+}
+
+r5_more_remove() {
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync bad
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	dmesg -c >/dev/null
+}
+
+h16() {	# byte -> the byte 16 times
+	j=0 o=
+	while [ $j -lt 16 ]; do o=$o$1; j=$((j + 1)); done
+	echo $o
+}
+
+copy_r5_more() {
+	name=copy-raid5-more
+	echo "=== $name"
+	r5_more_create || return
+
+	# a read across the chunk boundary: each data block is the copy asked
+	# for.  Copy 2 of the second block is rebuilt from P and the bad first
+	# block, so it carries the bad byte.
+	r=$(readcopy_n /dev/md0 0 1 131072 1); echo "  copy 1, 128 KiB: $r"
+	expect "$name: copy 1 across chunks is what the members hold" \
+		$([ "$(field "$r" pages)" = "$(h16 40)$(h16 78)" ]; echo $?)
+	r=$(readcopy_n /dev/md0 0 2 131072 1); echo "  copy 2, 128 KiB: $r"
+	expect "$name: copy 2 across chunks rebuilds every data block" \
+		$([ "$(field "$r" err)" = 0 ] &&
+		  [ "$(field "$r" pages)" = "$(h16 78)$(h16 40)" ]; echo $?)
+
+	# the choice is not passed through a stacked device
+	dmsetup create --noudevsync above --table \
+		"0 $(cat /sys/block/md0/size) linear /dev/md0 0"
+	copy_is $name /dev/$(dm_node above) 1 "-95 0000000000" "is refused by dm on top"
+	dmsetup remove --noudevsync above
+
+	# a read error on the member that holds copy 1 fails the read; it is
+	# not rebuilt from parity, and the member stays
+	printf '0 %s linear /dev/vdd 0\n%s 8 error\n%s %s linear /dev/vdd %s\n' \
+		$off $off $((off + 8)) $((SECTORS - off - 8)) $((off + 8)) |
+		dmsetup reload --noudevsync bad && dmsetup resume --noudevsync bad
+	copy_is $name /dev/md0 1 "-5 0000000000" "fails on a read error"
+	dm_set bad /dev/vdd good
+	state=$(cat /sys/block/md0/md/dev-${b#/dev/}/state)
+	echo "  member state: $state"
+	expect "$name: the member is not failed for it" \
+		$(case $state in (*faulty*) echo 1 ;; (*) echo 0 ;; esac)
+
+	# a bad block there likewise (sector 32: 16 KiB into the first chunk)
+	echo "$((off + 32)) 8" > /sys/block/md0/md/dev-${b#/dev/}/bad_blocks
+	r=$(readcopy_n /dev/md0 32 1 4096 1); echo "  copy 1 on a bad block: $r"
+	expect "$name: copy 1 fails on a bad block" \
+		$([ "$(field "$r" err)" = 1 ]; echo $?)
+	r5_more_remove
+
+	# a fresh array for what could hang
+	r5_more_create || return
+
+	# check started while copy reads run: none returns the member's data
+	# as copy 2, none hangs, and the cache is left as the members are
+	nbad=0 hung=0
+	for i in 1 2 3; do
+		dmesg -c >/dev/null
+		insmod /readcopy.ko dev=/dev/md0 sector=0 copy=2 count=20000 2>/dev/null &
+		pid=$!
+		echo check > /sys/block/md0/md/sync_action
+		wait_pid $pid 60 || { hung=1; break; }
+		r=$(dmesg | sed -n 's/.*readcopy-n: //p' | tail -1)
+		echo "  copy 2 during check: $r"
+		v=$(field "$r" bad)
+		nbad=$((nbad + ${v:-1}))
+		n=0
+		while [ "$(cat /sys/block/md0/md/sync_action)" != idle ] && [ $n -lt 60 ]; do
+			n=$((n + 1)); sleep 1
+		done
+	done
+	expect "$name: copy reads alongside check finish" $hung
+	if [ $hung = 1 ]; then
+		echo "  (array left as it is)"
+		return
+	fi
+	expect "$name: copy 2 alongside check is never the member's data" \
+		$([ $nbad = 0 ]; echo $?)
+	copy_is $name /dev/md0 1 "0 $BAD" "still returns the member's data"
+	copy_is $name /dev/md0 2 "0 $GOOD" "is still rebuilt"
+
+	# writes to the next data block of the same stripes (sector 192 is
+	# block 8 of the second chunk) while copy 2 of block 8 of the first
+	# chunk is read over and over
+	insmod /readcopy.ko dev=/dev/md0 sector=64 copy=2 count=20000 2>/dev/null &
+	pid=$!
+	i=0
+	while [ $i -lt 300 ]; do
+		dd if=$W/x of=/dev/md0 bs=4k seek=24 count=1 oflag=direct 2>/dev/null
+		i=$((i + 1))
+	done
+	hung=0
+	wait_pid $pid 60 || hung=1
+	expect "$name: copy reads alongside writes finish" $hung
+	[ $hung = 1 ] && { echo "  (array left as it is)"; return; }
+	r5_more_remove
+}
+
 if [ -f /readcopy.ko ]; then
 	dd if=/dev/zero bs=64k count=16 2>/dev/null | tr '\000' x > $W/x
 	copy_case copy-raid1 1 "BAD /dev/vda"
@@ -418,8 +560,10 @@ if [ -f /readcopy.ko ]; then
 	copy_case copy-raid6 6 "/dev/vda BAD /dev/vdb BAD2"
 	# negative control: a device that cannot choose refuses the request
 	echo "=== copy-unsupported"
-	copy_is copy-unsupported /dev/vda 1 "-22 0000000000" "is refused by a plain disk"
+	copy_is copy-unsupported /dev/vda 1 "-95 0000000000" "is refused by a plain disk"
 	copy_is copy-unsupported /dev/vda 0 "0 0000000000" "0 reads as before"
+	# last: before the fixes the reads alongside check and writes hang
+	copy_r5_more
 else
 	echo "=== copy cases skipped: this kernel has no bi_read_copy"
 fi
