@@ -17,6 +17,7 @@ git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
 git tag after
 git tag before "HEAD~$n"
 git log --oneline before..after
+git diff -U0 before after > "$log/kernel.diff"
 
 for p in $(ls ../patches/*.patch | tail -n "$n"); do
 	echo "== checkpatch $(basename "$p")"
@@ -38,12 +39,12 @@ for cc in gcc clang; do
 	for rev in before after; do
 		git checkout -q $rev
 		rm -rf "$o/drivers/md"
-		$mk -j"$j" W=123 drivers/md/ >/dev/null 2>"$log/$cc-W123-$rev.txt"
+		$mk -j"$j" -Otarget W=123 drivers/md/ >/dev/null 2>"$log/$cc-W123-$rev.txt"
 		echo "== $cc W=123 $rev: rc=$?"
-		$mk -j"$j" C=2 CHECK="$top/tools/bin/sparse" drivers/md/ \
+		$mk -j"$j" -Otarget C=2 CHECK="$top/tools/bin/sparse" drivers/md/ \
 			>/dev/null 2>"$log/$cc-sparse-$rev.txt"
 		if [ $cc = gcc ]; then
-			$mk -j"$j" C=2 CHECK="$top/tools/smatch/smatch -p=kernel" \
+			$mk -j"$j" -Otarget C=2 CHECK="$top/tools/smatch/smatch -p=kernel" \
 				drivers/md/ >"$log/smatch-$rev.txt" 2>&1
 		fi
 	done
@@ -54,11 +55,12 @@ cd mdadm
 git tag before
 git -c user.name=ci -c user.email=ci@localhost am -q ../mdadm-patches/*.patch
 git tag after
+git diff -U0 before after > "$log/mdadm.diff"
 for rev in before after; do
 	git checkout -q $rev
 	for cc in gcc clang; do
 		make -s clean
-		make -s -j"$j" CC=$cc CXFLAGS="-Wall -Wextra -Wpedantic" \
+		make -s -j"$j" -Otarget CC=$cc CXFLAGS="-Wall -Wextra -Wpedantic" \
 			mdadm mdmon >/dev/null 2>"$log/mdadm-$cc-$rev.txt"
 		make -s clean
 		make -s -j"$j" CC=$cc CXFLAGS="-Wall -Wextra -Wpedantic -Werror" \
