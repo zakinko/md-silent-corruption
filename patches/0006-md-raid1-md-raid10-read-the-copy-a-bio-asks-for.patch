@@ -1,4 +1,4 @@
-From d8420c5b0b91e275dfb0732b5f76f0b38bdd39e1 Mon Sep 17 00:00:00 2001
+From c5635f5709d3c41d9a69eb6b250a7d19714cf4e3 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:58 +0900
 Subject: [PATCH 6/7] md/raid1, md/raid10: read the copy a bio asks for
@@ -22,7 +22,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  3 files changed, 120 insertions(+), 3 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 8e8a8e42b188..cb7ef8f44e27 100644
+index c218b1ac2994..a0b6d5b050e1 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
 @@ -177,6 +177,26 @@ Once started with RUN_ARRAY, uninitialized spares can be added with

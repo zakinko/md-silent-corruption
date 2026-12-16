@@ -1,4 +1,4 @@
-From e648f07069aea66e0ef5017df85e8e2cd5e0e0d9 Mon Sep 17 00:00:00 2001
+From 41988500a0d970f91b98d934c96603abf9e77efc Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:57 +0900
 Subject: [PATCH 5/7] block: let a read ask for one copy of the data
@@ -191,24 +191,24 @@ index 0cc09b975d8f..9d6088131484 100644
  
  	/*
 diff --git a/include/linux/blkdev.h b/include/linux/blkdev.h
-index 215753171cef..4a4539d00fe7 100644
+index 215753171cef..ebcd01b4d42b 100644
 --- a/include/linux/blkdev.h
 +++ b/include/linux/blkdev.h
-@@ -429,6 +429,9 @@ struct queue_limits {
- 	unsigned short		max_write_streams;
- 	unsigned int		write_stream_granularity;
+@@ -441,6 +441,9 @@ struct queue_limits {
+ 	unsigned int		dma_pad_mask;
  
-+	/* number of copies a read can select with bio->bi_read_copy */
-+	unsigned int		max_read_copies;
+ 	struct blk_integrity	integrity;
 +
- 	unsigned int		max_open_zones;
- 	unsigned int		max_active_zones;
++	/* number of copies a read can select with bio->bi_read_copy */
++	u8			max_read_copies;
+ };
  
+ typedef int (*report_zones_cb)(struct blk_zone *zone, unsigned int idx,
 @@ -1308,6 +1311,11 @@ static inline unsigned short bdev_max_write_streams(struct block_device *bdev)
  	return bdev_limits(bdev)->max_write_streams;
  }
  
-+static inline unsigned int bdev_max_read_copies(struct block_device *bdev)
++static inline u8 bdev_max_read_copies(struct block_device *bdev)
 +{
 +	return bdev_limits(bdev)->max_read_copies;
 +}
