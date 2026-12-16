@@ -1,4 +1,4 @@
-From a709678a8854d84a80437a88dba0580f53fa2167 Mon Sep 17 00:00:00 2001
+From b920f81c030c26331fe2b5851e4135369645211b Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:08:34 +0900
 Subject: [PATCH 5/6] md/raid5: refuse writes when a stripe is found lost
@@ -15,7 +15,8 @@ so that writes to the whole array are refused, and freeze recovery.
 Interrupting it alone is not enough, as md_check_recovery() would
 start it again straight away.  A spare that was being rebuilt keeps
 its recovery_offset and is not made active, as for any interrupted
-recovery.
+recovery.  sync_action is notified, as md_frozen_sync_thread() does,
+so that a monitor polling it sees the array go frozen.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
