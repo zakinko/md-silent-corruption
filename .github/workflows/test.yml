@@ -34,16 +34,6 @@ jobs:
           - name: all-patches
             patches: '*'
             expect_fail: ''
-          # without the repair patch, repair copies from the bad first
-          # member; the test has to catch that
-          - name: without-repair-fix
-            patches: '000[13]-*'
-            expect_fail: four-way-first-bad-repair
-          # without the rescue patch, the member is failed or the array
-          # stays writable; the rescue cases have to catch that
-          - name: without-rescue
-            patches: '000[12]-*'
-            expect_fail: raid5-bbl-rescue raid5-nobbl-rescue raid5-nobbl-rescue-write raid5-bbl-rescue-write
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

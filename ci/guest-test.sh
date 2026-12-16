@@ -396,6 +396,58 @@ run_raid5_write_case() {	# name metadata rescue(yes|no)
 	dmesg -c >/dev/null
 }
 
+# raid5/raid6: a member whose reads fail at a few places and whose
+# rewrite of those places succeeds, as a drive that remaps sectors does.
+# dm-dust fails reads of the listed 4 KiB blocks and forgets a block once
+# it is written.  Each block costs one correction during check; once the
+# corrections pass the array's max_read_errors the member is failed.
+run_rerr_case() {	# name level nbad max
+	name=$1 level=$2 nbad=$3 max=$4
+	echo "=== $name"
+	case $level in
+	5) dev=/dev/vdc members="/dev/vda /dev/vdb" n=3 ;;
+	6) dev=/dev/vdd members="/dev/vda /dev/vdb /dev/vdc" n=4 ;;
+	esac
+	dmsetup create --noudevsync dust --table "0 $SECTORS dust $dev 0 4096"
+	d=$(dm_node dust)
+	mdadm --create /dev/md0 --run --quiet --level=$level --raid-devices=$n \
+		--metadata=1.2 --bitmap=none --assume-clean $members /dev/$d || {
+		expect "$name: create array" 1; dmsetup remove --noudevsync dust; return; }
+	expect "$name: max_read_errors defaults to 20" \
+		$([ "$(cat /sys/block/md0/md/max_read_errors)" = 20 ]; echo $?)
+	echo $max > /sys/block/md0/md/max_read_errors
+	# one bad block every 64 KiB, each in a stripe of its own
+	off=$(( $(cat /sys/block/md0/md/dev-$d/offset) / 8 ))
+	k=0
+	while [ $k -lt $nbad ]; do
+		dmsetup message --noudevsync dust 0 addbadblock $((off + k * 16)) >/dev/null
+		k=$((k + 1))
+	done
+	dmsetup message --noudevsync dust 0 enable
+	sleep 6
+	check_array md0 || true
+	state=$(cat /sys/block/md0/md/dev-$d/state)
+	corrected=$(cat /sys/block/md0/md/dev-$d/errors)
+	echo "$d state=$state errors=$corrected"
+	if [ $nbad -gt $max ]; then
+		expect "$name: member is failed" \
+			$(echo "$state" | grep -q faulty; echo $?)
+		expect "$name: log names the threshold" \
+			$(dmesg | grep -q "md/raid:md0: $d: Raid device exceeded read_error threshold \[cur $((max + 1)):max $max\]"; echo $?)
+	else
+		expect "$name: member is not failed" \
+			$(echo "$state" | grep -qv faulty; echo $?)
+		expect "$name: every bad block was corrected" \
+			$([ "$corrected" -eq $((nbad * 8)) ]; echo $?)
+	fi
+	echo "--- md/raid log (last 3)"
+	dmesg | grep -E "md/raid:md0" | tail -3
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync dust
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	dmesg -c >/dev/null
+}
+
 dmesg -c >/dev/null
 # negative control first: a clean array must report nothing
 run_case four-way-clean 4 no
@@ -419,6 +471,12 @@ dd if=/dev/urandom of=$W/pat2 bs=64k count=$R5_BLOCKS 2>/dev/null
 run_raid5_write_case raid5-nobbl-write 0.90 no
 run_raid5_write_case raid5-nobbl-rescue-write 0.90 yes
 run_raid5_write_case raid5-bbl-rescue-write 1.2 yes
+
+# below the threshold first: corrected, not failed
+run_rerr_case raid5-below-threshold 5 4 4
+run_rerr_case raid5-over-threshold 5 8 4
+run_rerr_case raid6-below-threshold 6 4 4
+run_rerr_case raid6-over-threshold 6 8 4
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
