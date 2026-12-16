@@ -29,8 +29,15 @@ done
 build() {	# tag make-args...
 	tag=$1; shift
 	rm -f $objs
+	# one job at a time: with several, the diagnostics of different
+	# objects interleave within a line; not silent, so that the CHECK
+	# lines show that sparse or smatch did run
 	# shellcheck disable=SC2086
-	make -s -k -j"$(nproc)" "$@" $objs >"$out/$tag.log" 2>&1
+	make -k -j1 "$@" $objs >"$out/$tag.log" 2>&1
+	case "$*" in *C=2*)
+		[ "$(grep -c '^  CHECK ' "$out/$tag.log")" -ge 4 ] ||
+			{ echo "CHECKER DID NOT RUN ($tag)"; rc=1; } ;;
+	esac
 	# a build that stopped early would report no warnings at all
 	for o in $objs; do
 		[ -f "$o" ] || { echo "NOT BUILT: $o ($tag)"; tail -5 "$out/$tag.log"; rc=1; }
@@ -38,7 +45,9 @@ build() {	# tag make-args...
 	grep -E 'warning:|error:' "$out/$tag.log" |
 		sed -E 's|^(\./)+||' |
 		grep -E '^drivers/md/|^include/|^arch/' |
-		sed -E 's/:[0-9]+:[0-9]+:/:/; s/:[0-9]+:/:/' | sort >"$out/$tag.norm"
+		sed -E 's/:[0-9]+:[0-9]+:/:/; s/:[0-9]+:/:/' |
+		sed -E 's/__compiletime_assert_[0-9]+/__compiletime_assert_N/' |
+		sort >"$out/$tag.norm"
 }
 
 head=$(git rev-parse HEAD)

@@ -1,4 +1,4 @@
-From f71d9ee4ce5ca794d151c119f934ab116e921f6d Mon Sep 17 00:00:00 2001
+From d5938ffe3232f65a757ec3265d7aa4b9938d4db6 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:08:18 +0900
 Subject: [PATCH] md/raid6: report which device is wrong during check
@@ -19,7 +19,7 @@ Charging every member instead would raise all the per-device counts
 alike and point at none of them.
 
 This is done in handle_parity_checks6() on check_state_check_result.
-At that point every block is in memory and uptodate, the zero-sum
+At that point every block is in memory and up to date, the zero-sum
 check of P and Q has left both intact, and repair has not yet
 recomputed them.  It is done synchronously, as it only runs on a stripe
 already found inconsistent.  When only P or only Q could be checked, a
@@ -28,8 +28,8 @@ block was missing and nothing is located.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Documentation/admin-guide/md.rst |   7 +-
- drivers/md/raid5.c               | 142 +++++++++++++++++++++++++++++++
- 2 files changed, 147 insertions(+), 2 deletions(-)
+ drivers/md/raid5.c               | 143 +++++++++++++++++++++++++++++++
+ 2 files changed, 148 insertions(+), 2 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index c218b1ac2994..01c00d884c1e 100644
@@ -50,10 +50,10 @@ index c218b1ac2994..01c00d884c1e 100644
        slot
          This gives the role that the device has in the array.  It will
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 29d4f57e4b54..23a8de4548fe 100644
+index 29d4f57e4b54..b4609a6899de 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -4488,6 +4488,140 @@ static void handle_parity_checks5(struct r5conf *conf, struct stripe_head *sh,
+@@ -4488,6 +4488,141 @@ static void handle_parity_checks5(struct r5conf *conf, struct stripe_head *sh,
  	}
  }
  
@@ -76,10 +76,9 @@ index 29d4f57e4b54..23a8de4548fe 100644
 + * -1 if the bytes point to more than one block or to none, or if memory
 + * for the recomputed syndrome could not be had.
 + */
-+static int raid6_find_bad_slot(struct r5conf *conf, struct stripe_head *sh,
++static int raid6_find_bad_slot(struct stripe_head *sh, unsigned int size,
 +			       int syndrome_disks)
 +{
-+	unsigned int size = RAID5_STRIPE_SIZE(conf);
 +	int disks = sh->disks;
 +	int d0_idx = raid6_d0(sh);
 +	int count = 0, bad = -1;
@@ -88,7 +87,7 @@ index 29d4f57e4b54..23a8de4548fe 100644
 +	unsigned int b;
 +	int i, slot;
 +
-+	ptrs = kmalloc_array(syndrome_disks + 2, sizeof(*ptrs), GFP_NOIO);
++	ptrs = kmalloc_objs(*ptrs, (size_t)syndrome_disks + 2, GFP_NOIO);
 +	buf = kmalloc(2 * size, GFP_NOIO);
 +	if (!ptrs || !buf)
 +		goto out;
@@ -100,7 +99,7 @@ index 29d4f57e4b54..23a8de4548fe 100644
 +	do {
 +		slot = raid6_idx_to_slot(i, sh, &count, syndrome_disks);
 +		if (slot < syndrome_disks)
-+			ptrs[slot] = page_address(sh->dev[i].page) +
++			ptrs[slot] = (u8 *)page_address(sh->dev[i].page) +
 +				     sh->dev[i].offset;
 +		i = raid6_next_disk(i, disks);
 +	} while (i != d0_idx);
@@ -108,8 +107,10 @@ index 29d4f57e4b54..23a8de4548fe 100644
 +	ptrs[syndrome_disks + 1] = buf + size;
 +	raid6_gen_syndrome(syndrome_disks + 2, size, ptrs);
 +
-+	p = page_address(sh->dev[sh->pd_idx].page) + sh->dev[sh->pd_idx].offset;
-+	q = page_address(sh->dev[sh->qd_idx].page) + sh->dev[sh->qd_idx].offset;
++	p = (u8 *)page_address(sh->dev[sh->pd_idx].page) +
++	    sh->dev[sh->pd_idx].offset;
++	q = (u8 *)page_address(sh->dev[sh->qd_idx].page) +
++	    sh->dev[sh->qd_idx].offset;
 +	for (b = 0; b < size; b++) {
 +		u8 pd = p[b] ^ buf[b];
 +		u8 qd = q[b] ^ buf[size + b];
@@ -163,7 +164,7 @@ index 29d4f57e4b54..23a8de4548fe 100644
 +	int count = 0, bad, i;
 +	struct md_rdev *rdev;
 +
-+	bad = raid6_find_bad_slot(conf, sh, syndrome_disks);
++	bad = raid6_find_bad_slot(sh, RAID5_STRIPE_SIZE(conf), syndrome_disks);
 +	/* an empty slot of the DDF layout matches no device */
 +	i = d0_idx;
 +	while (bad >= 0 &&
@@ -194,7 +195,7 @@ index 29d4f57e4b54..23a8de4548fe 100644
  static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
  				  struct stripe_head_state *s,
  				  int disks)
-@@ -4622,6 +4756,14 @@ static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
+@@ -4622,6 +4757,14 @@ static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
  			}
  		} else {
  			atomic64_add(RAID5_STRIPE_SECTORS(conf), &conf->mddev->resync_mismatches);
