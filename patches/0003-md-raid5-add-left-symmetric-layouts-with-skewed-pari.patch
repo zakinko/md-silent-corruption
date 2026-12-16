@@ -1,7 +1,7 @@
-From e6f5a2b400a3da60bbbe2767c91d25d903feb8b2 Mon Sep 17 00:00:00 2001
+From e5c3e51d06bf19847ff8ac80c77b1067132c9f01 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:20:21 +0900
-Subject: [PATCH] md/raid5: add left-symmetric layouts with skewed parity
+Subject: [PATCH 3/3] md/raid5: add left-symmetric layouts with skewed parity
 
 On an array of SSDs, rotating parity evenly makes every member take the
 same write load, so they all approach their endurance limit together.
@@ -21,7 +21,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  2 files changed, 56 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 37f660764bcd..e6c44758c97c 100644
+index 29d4f57e4b54..81355f0e43f0 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
 @@ -3063,6 +3063,16 @@ sector_t raid5_compute_sector(struct r5conf *conf, sector_t r_sector,
@@ -49,7 +49,7 @@ index 37f660764bcd..e6c44758c97c 100644
  			if (i < sh->pd_idx)
  				i += raid_disks;
  			i -= (sh->pd_idx + 1);
-@@ -7703,6 +7714,16 @@ static struct r5conf *setup_conf(struct mddev *mddev)
+@@ -7794,6 +7805,16 @@ static struct r5conf *setup_conf(struct mddev *mddev)
  			mdname(mddev), mddev->new_layout);
  		return ERR_PTR(-EIO);
  	}
@@ -66,7 +66,7 @@ index 37f660764bcd..e6c44758c97c 100644
  	min_disks = min_raid_disks(mddev->new_level);
  	if (mddev->raid_disks < min_disks) {
  		pr_warn("md/raid:%s: not enough configured devices (%d, minimum %d)\n",
-@@ -9048,6 +9069,15 @@ static int raid5_check_reshape(struct mddev *mddev)
+@@ -9158,6 +9179,15 @@ static int raid5_check_reshape(struct mddev *mddev)
  
  	if (mddev->new_layout >= 0 && !algorithm_valid_raid5(mddev->new_layout))
  		return -EINVAL;
@@ -82,7 +82,7 @@ index 37f660764bcd..e6c44758c97c 100644
  	if (new_chunk > 0) {
  		if (!is_power_of_2(new_chunk))
  			return -EINVAL;
-@@ -9155,6 +9185,9 @@ static void *raid6_takeover(struct mddev *mddev)
+@@ -9265,6 +9295,9 @@ static void *raid6_takeover(struct mddev *mddev)
  	if (mddev->raid_disks < 3)
  		return ERR_PTR(-EINVAL);
  
@@ -93,10 +93,10 @@ index 37f660764bcd..e6c44758c97c 100644
  	case ALGORITHM_LEFT_ASYMMETRIC:
  		new_layout = ALGORITHM_LEFT_ASYMMETRIC_6;
 diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
-index 1a61b474fc22..6d379903bb73 100644
+index e64be9ef8240..e8810176be1a 100644
 --- a/drivers/md/raid5.h
 +++ b/drivers/md/raid5.h
-@@ -766,10 +766,31 @@ static inline struct bio *r5_next_bio(struct r5conf *conf, struct bio *bio, sect
+@@ -776,10 +776,31 @@ static inline struct bio *r5_next_bio(struct r5conf *conf, struct bio *bio, sect
  #define ALGORITHM_PARITY_0_6		20
  #define ALGORITHM_PARITY_N_6		ALGORITHM_PARITY_N
  

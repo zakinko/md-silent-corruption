@@ -1,7 +1,7 @@
-From 1899e763d67411e29126ef2dec2fd8d4e4a92e80 Mon Sep 17 00:00:00 2001
+From 4920db8bc47b26606dc22e337f86c315cef1605f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:06:16 +0900
-Subject: [PATCH 2/2] md/raid1: repair from the majority copy
+Subject: [PATCH 2/3] md/raid1: repair from the majority copy
 
 Repair takes the first readable copy as the primary, copies it over
 every copy that differs, and does not write the primary itself.  When
@@ -18,7 +18,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 25 insertions(+), 11 deletions(-)
 
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index a01642675b23..9543784856d8 100644
+index 0068554aa93a..c56046059b81 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -2250,13 +2250,15 @@ static int r1_sync_agree(struct r1bio *r1_bio, int i, int vcnt)
