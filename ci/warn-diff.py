@@ -57,3 +57,10 @@ for diffname, prefix in (('kernel.diff', ('gcc-', 'clang-', 'smatch-')),
               + f'; on added lines {len(own)}')
         for w in own:
             print(f'  OWN {w[0]}:{w[1]}: {w[2]}: {w[3]}')
+        # in the touched files, by message alone: what a count change is
+        kb = collections.Counter((w[0], w[3]) for w in b if w[0] in add)
+        ka = collections.Counter((w[0], w[3]) for w in a if w[0] in add)
+        for k, v in sorted((ka - kb).items()):
+            print(f'  MORE x{v} {k[0]}: {k[1]}')
+        for k, v in sorted((kb - ka).items()):
+            print(f'  FEWER x{v} {k[0]}: {k[1]}')

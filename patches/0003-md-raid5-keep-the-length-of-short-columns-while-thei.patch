@@ -1,4 +1,4 @@
-From 03d751b33c63c1e25abc7f0ea89645b5838e92ba Mon Sep 17 00:00:00 2001
+From 1fd0b4a2ed34f552f57899f6c0a1508536de7edc Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 08:03:29 +0900
 Subject: [PATCH 3/3] md/raid5: keep the length of short columns while their
@@ -20,10 +20,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 75 insertions(+), 12 deletions(-)
 
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index c7058c851a19..29eb99245711 100644
+index 8447347869a3..61c7eca402fc 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -8275,9 +8275,11 @@ static int raid5_set_limits(struct mddev *mddev)
+@@ -8276,9 +8276,11 @@ static int raid5_set_limits(struct mddev *mddev)
  
  /*
   * ALGORITHM_PARITY_N_DISK: data devices may be smaller than dev_sectors,
@@ -38,7 +38,7 @@ index c7058c851a19..29eb99245711 100644
   */
  static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
  {
-@@ -8292,21 +8294,58 @@ static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
+@@ -8293,21 +8295,58 @@ static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
  			mdname(mddev));
  		return -EINVAL;
  	}
@@ -79,7 +79,7 @@ index c7058c851a19..29eb99245711 100644
 +		sector_t *col;
 +		int ret;
 +
-+		col = kcalloc(data_disks, sizeof(*col), GFP_KERNEL);
++		col = kcalloc((size_t)data_disks, sizeof(*col), GFP_KERNEL);
 +		if (!col)
 +			return -ENOMEM;
 +		for (i = 0; i < data_disks; i++)
@@ -101,7 +101,7 @@ index c7058c851a19..29eb99245711 100644
  	return 0;
  }
  
-@@ -8803,6 +8842,29 @@ abort:
+@@ -8804,6 +8843,29 @@ abort:
  	return err;
  }
  
@@ -131,7 +131,7 @@ index c7058c851a19..29eb99245711 100644
  static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  {
  	struct r5conf *conf = mddev->private;
-@@ -8851,7 +8913,7 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+@@ -8852,7 +8914,7 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  
  	for (disk = first; disk <= last; disk++) {
  		p = conf->disks + disk;
@@ -140,7 +140,7 @@ index c7058c851a19..29eb99245711 100644
  			clear_bit(In_sync, &rdev->flags);
  			rdev->raid_disk = disk;
  
-@@ -8863,9 +8925,6 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+@@ -8864,9 +8926,6 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  
  			if (rdev->saved_raid_disk != disk)
  				conf->fullsync = 1;
@@ -150,7 +150,7 @@ index c7058c851a19..29eb99245711 100644
  			WRITE_ONCE(p->rdev, rdev);
  
  			goto out;
-@@ -8876,7 +8935,8 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+@@ -8877,7 +8936,8 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  		tmp = p->rdev;
  		if (test_bit(WantReplacement, &tmp->flags) &&
  		    mddev->reshape_position == MaxSector &&
@@ -160,7 +160,7 @@ index c7058c851a19..29eb99245711 100644
  			clear_bit(In_sync, &rdev->flags);
  			set_bit(Replacement, &rdev->flags);
  			rdev->raid_disk = disk;
-@@ -9623,6 +9683,7 @@ static struct md_personality raid6_personality =
+@@ -9624,6 +9684,7 @@ static struct md_personality raid6_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,
@@ -168,7 +168,7 @@ index c7058c851a19..29eb99245711 100644
  	.size		= raid5_size,
  	.check_reshape	= raid6_check_reshape,
  	.start_reshape  = raid5_start_reshape,
-@@ -9656,6 +9717,7 @@ static struct md_personality raid5_personality =
+@@ -9657,6 +9718,7 @@ static struct md_personality raid5_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,
@@ -176,7 +176,7 @@ index c7058c851a19..29eb99245711 100644
  	.size		= raid5_size,
  	.check_reshape	= raid5_check_reshape,
  	.start_reshape  = raid5_start_reshape,
-@@ -9690,6 +9752,7 @@ static struct md_personality raid4_personality =
+@@ -9691,6 +9753,7 @@ static struct md_personality raid4_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,
