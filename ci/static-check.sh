@@ -45,7 +45,7 @@ build() {	# tag make-args...
 	grep -E 'warning:|error:' "$out/$tag.log" |
 		sed -E 's|^(\./)+||' |
 		grep -E '^drivers/md/|^include/|^arch/' |
-		sed -E 's/:[0-9]+:[0-9]+:/:/; s/:[0-9]+:/:/' |
+		sed -E 's/:[0-9]+:[0-9]+:/:/; s/:[0-9]+:/:/; s/^([^ :]+):[0-9]+ /\1: /' |
 		sed -E 's/__compiletime_assert_[0-9]+/__compiletime_assert_N/' |
 		sort >"$out/$tag.norm"
 }

@@ -1,4 +1,4 @@
-From d5938ffe3232f65a757ec3265d7aa4b9938d4db6 Mon Sep 17 00:00:00 2001
+From 49f2c5a2e55f8c90b3d213b437348e0e65d37218 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:08:18 +0900
 Subject: [PATCH] md/raid6: report which device is wrong during check
@@ -50,7 +50,7 @@ index c218b1ac2994..01c00d884c1e 100644
        slot
          This gives the role that the device has in the array.  It will
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 29d4f57e4b54..b4609a6899de 100644
+index 29d4f57e4b54..e570a11cbb64 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
 @@ -4488,6 +4488,141 @@ static void handle_parity_checks5(struct r5conf *conf, struct stripe_head *sh,
@@ -60,7 +60,7 @@ index 29d4f57e4b54..b4609a6899de 100644
 +/* Multiply by the generator {02} of the RAID-6 field, as lib/raid does. */
 +static u8 raid6_mul2(u8 x)
 +{
-+	return (x << 1) ^ ((x & 0x80) ? 0x1d : 0);
++	return (u8)((x << 1) ^ ((x & 0x80) ? 0x1d : 0));
 +}
 +
 +/*
