@@ -56,8 +56,13 @@ jobs:
           cd linux
           git remote add origin "$repo"
           git fetch -q --depth 1 origin "$ref"
-          git checkout -q FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$base"
+          # the branch moves on; deepen until the pinned base is there
+          n=0
+          until git cat-file -e "$base^{commit}" 2>/dev/null; do
+            n=$((n + 1)); [ $n -gt 10 ] && { echo "base $base not found"; exit 1; }
+            git fetch -q --deepen 100 origin "$ref"
+          done
+          git checkout -q "$base"
 
       - name: Apply patches
         run: |
@@ -130,8 +135,13 @@ jobs:
           cd linux
           git remote add origin "$repo"
           git fetch -q --depth 1 origin "$ref"
-          git checkout -q FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$base"
+          # the branch moves on; deepen until the pinned base is there
+          n=0
+          until git cat-file -e "$base^{commit}" 2>/dev/null; do
+            n=$((n + 1)); [ $n -gt 10 ] && { echo "base $base not found"; exit 1; }
+            git fetch -q --deepen 100 origin "$ref"
+          done
+          git checkout -q "$base"
 
       - name: Apply patches
         run: |

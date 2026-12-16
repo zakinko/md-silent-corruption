@@ -1,4 +1,4 @@
-From 9882ce25ae3e48064f44992d8d1cd9d82c98875f Mon Sep 17 00:00:00 2001
+From f71d9ee4ce5ca794d151c119f934ab116e921f6d Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:08:18 +0900
 Subject: [PATCH] md/raid6: report which device is wrong during check
@@ -50,10 +50,10 @@ index c218b1ac2994..01c00d884c1e 100644
        slot
          This gives the role that the device has in the array.  It will
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 37f660764bcd..20b60e88b28a 100644
+index 29d4f57e4b54..23a8de4548fe 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -4486,6 +4486,140 @@ static void handle_parity_checks5(struct r5conf *conf, struct stripe_head *sh,
+@@ -4488,6 +4488,140 @@ static void handle_parity_checks5(struct r5conf *conf, struct stripe_head *sh,
  	}
  }
  
@@ -194,7 +194,7 @@ index 37f660764bcd..20b60e88b28a 100644
  static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
  				  struct stripe_head_state *s,
  				  int disks)
-@@ -4620,6 +4754,14 @@ static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
+@@ -4622,6 +4756,14 @@ static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
  			}
  		} else {
  			atomic64_add(RAID5_STRIPE_SECTORS(conf), &conf->mddev->resync_mismatches);
