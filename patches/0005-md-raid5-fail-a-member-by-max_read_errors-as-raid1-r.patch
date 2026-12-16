@@ -1,8 +1,8 @@
-From d9c6247c888fe1afff32cc826ddea09d6a8ebfc9 Mon Sep 17 00:00:00 2001
+From 120ed5915bbc238834baab992d7d7d6f11354802 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:35:51 +0900
-Subject: [PATCH] md/raid5: fail a member by max_read_errors, as raid1/raid10
- do
+Subject: [PATCH 5/5] md/raid5: fail a member by max_read_errors, as
+ raid1/raid10 do
 
 raid5 counted every failed read in rdev->read_errors, cleared it on
 any successful read, and failed the member only after more than
@@ -12,30 +12,77 @@ array's max_read_errors had no effect on raid5/6.
 
 Count instead each read error that raid5 is about to correct by
 rewriting, the counterpart of fix_read_error() in raid1/raid10, decay
-the count with the same check_decay_read_errors(), now in md.h, and
-fail the member once it passes max_read_errors.  A dead member still
-fails, since every read it gets is counted.  This changes the default
-for raid5/6: a member is now failed after more than 20 corrected read
-errors (halved each hour), where it used to be kept.
+the count with the same check_decay_read_errors(), and fail the member
+once it passes max_read_errors.  The decay and the count move to md.h
+so that raid5 shares them with raid1/raid10.  The unit is the stripe
+block, 4 KiB unless stripe_size says otherwise, so one read over a bad
+area can count several times; the errors met by check, repair and
+resync are counted as well as those of normal reads.  As in raid1,
+nothing is counted while the array is read-only, since nothing is
+rewritten then.  A dead member still fails, since every read it gets
+is counted.  This changes the default for raid5/6: a member is now
+failed after more than 20 corrected read errors (halved each hour),
+where it used to be kept.
+
+check_decay_read_errors() now leaves the count alone when less than an
+hour has passed.  It used to set it to the value it had read, which
+could drop an error counted meanwhile by a read completing on another
+CPU; raid5 counts from read completion, where that can happen.
+
+Document max_read_errors in md.rst, which did not mention it.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/md.h       | 36 ++++++++++++++++++++++++++++++++++++
- drivers/md/raid1-10.c | 35 -----------------------------------
- drivers/md/raid5.c    | 40 +++++++++++++++++++++++++---------------
- 3 files changed, 61 insertions(+), 50 deletions(-)
+ Documentation/admin-guide/md.rst | 12 +++++++
+ drivers/md/md.h                  | 59 ++++++++++++++++++++++++++++++--
+ drivers/md/raid1-10.c            | 39 +--------------------
+ drivers/md/raid5.c               | 34 ++++++++++--------
+ 4 files changed, 89 insertions(+), 55 deletions(-)
 
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index fc2f657223b9..5ff2f5a1801a 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -386,6 +386,18 @@ All md devices contain:
+      This indicates the UUID of the array in the following format:
+      xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+ 
++  max_read_errors
++     The number of read errors a member may have corrected by rewriting
++     before it is failed (raid1, raid10, raid4/5/6).  The count is kept
++     per member, and halved for every hour since its last read error.
++     raid1 and raid10 count each read request that has to be repaired;
++     raid4/5/6 count each stripe block (``stripe_size``, 4 KiB by
++     default), so one large read over a
++     bad area can count several times.  Errors met by any read are
++     counted, including those of ``check``, ``repair`` and ``resync``.
++     Nothing is counted while the array is read-only, since nothing is
++     rewritten then.  Default is 20.
++
+   bitmap_type
+      [RW] When read, this file will display the current and available
+      bitmap for this array. The currently active bitmap will be enclosed
 diff --git a/drivers/md/md.h b/drivers/md/md.h
-index 324ed441d856..a38356f567df 100644
+index 324ed441d856..103f0a0b8e23 100644
 --- a/drivers/md/md.h
 +++ b/drivers/md/md.h
-@@ -979,6 +979,42 @@ extern void mddev_destroy_serial_pool(struct mddev *mddev,
+@@ -196,8 +196,8 @@ struct md_rdev {
+ 					 * only maintained for arrays that
+ 					 * support hot removal
+ 					 */
+-	atomic_t	read_errors;	/* number of consecutive read errors that
+-					 * we have tried to ignore.
++	atomic_t	read_errors;	/* number of read errors corrected by
++					 * rewriting, halved every hour
+ 					 */
+ 	time64_t	last_read_error;	/* monotonic time since our
+ 						 * last read error
+@@ -979,6 +979,61 @@ extern void mddev_destroy_serial_pool(struct mddev *mddev,
  struct md_rdev *md_find_rdev_nr_rcu(struct mddev *mddev, int nr);
  struct md_rdev *md_find_rdev_rcu(struct mddev *mddev, dev_t dev);
  
 +/*
-+ * Used by raid1/raid10 fix_read_error() and by raid5 read completion to
-+ * decay the per rdev read_errors.
++ * Used by rdev_count_read_error() to decay the per rdev read_errors.
 + * We halve the read error count for every hour that has elapsed
 + * since the last recorded read error.
 + */
@@ -59,6 +106,13 @@ index 324ed441d856..a38356f567df 100644
 +	rdev->last_read_error = cur_time_mon;
 +
 +	/*
++	 * Nothing to halve.  Setting the count it was read as would lose
++	 * an error counted meanwhile by a read completing on another CPU.
++	 */
++	if (!hours_since_last)
++		return;
++
++	/*
 +	 * if hours_since_last is > the number of bits in read_errors
 +	 * just set read errors to 0. We do this to avoid
 +	 * overflowing the shift of read_errors by hours_since_last.
@@ -69,14 +123,27 @@ index 324ed441d856..a38356f567df 100644
 +		atomic_set(&rdev->read_errors, read_errors >> hours_since_last);
 +}
 +
++/*
++ * Count a read error that is about to be corrected by rewriting, and say
++ * whether the device has now passed the array's max_read_errors.  Used by
++ * raid1/raid10 fix_read_error() and by raid5 read completion.
++ */
++static inline bool rdev_count_read_error(struct mddev *mddev,
++					 struct md_rdev *rdev, int *read_errors)
++{
++	check_decay_read_errors(mddev, rdev);
++	*read_errors = atomic_inc_return(&rdev->read_errors);
++	return *read_errors > atomic_read(&mddev->max_corr_read_errors);
++}
++
  static inline bool is_rdev_broken(struct md_rdev *rdev)
  {
  	return !disk_live(rdev->bdev->bd_disk);
 diff --git a/drivers/md/raid1-10.c b/drivers/md/raid1-10.c
-index 341a9785e3f2..5473b243f3b0 100644
+index 341a9785e3f2..e29628e1ff80 100644
 --- a/drivers/md/raid1-10.c
 +++ b/drivers/md/raid1-10.c
-@@ -193,41 +193,6 @@ static inline void flush_bio_list(struct mddev *mddev, struct bio *bio,
+@@ -193,49 +193,12 @@ static inline void flush_bio_list(struct mddev *mddev, struct bio *bio,
  	}
  }
  
@@ -118,38 +185,40 @@ index 341a9785e3f2..5473b243f3b0 100644
  static inline bool exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev)
  {
  	int max_read_errors = atomic_read(&mddev->max_corr_read_errors);
+ 	int read_errors;
+ 
+-	check_decay_read_errors(mddev, rdev);
+-	read_errors =  atomic_inc_return(&rdev->read_errors);
+-	if (read_errors > max_read_errors) {
++	if (rdev_count_read_error(mddev, rdev, &read_errors)) {
+ 		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Raid device exceeded read_error threshold [cur %d:max %d]\n",
+ 			  mdname(mddev), rdev->bdev, read_errors, max_read_errors);
+ 		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Failing raid device\n",
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 8e9af937c23e..fa7aedaa4382 100644
+index 278669180a92..fbcbda9015ea 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -2761,6 +2761,26 @@ static void shrink_stripes(struct r5conf *conf)
+@@ -2761,6 +2761,19 @@ static void shrink_stripes(struct r5conf *conf)
  	conf->slab_cache = NULL;
  }
  
-+/*
-+ * Count a read error that is about to be corrected by rewriting, as
-+ * raid1/raid10 fix_read_error() does, and say whether the device has
-+ * passed the array's max_read_errors.
-+ */
 +static bool raid5_exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev)
 +{
-+	int max_read_errors = atomic_read(&mddev->max_corr_read_errors);
 +	int read_errors;
 +
-+	check_decay_read_errors(mddev, rdev);
-+	read_errors = atomic_inc_return(&rdev->read_errors);
-+	if (read_errors <= max_read_errors)
++	if (!rdev_count_read_error(mddev, rdev, &read_errors))
 +		return false;
 +	if (!test_bit(Faulty, &rdev->flags))
 +		pr_warn("md/raid:%s: %pg: Raid device exceeded read_error threshold [cur %d:max %d], failing device\n",
-+			mdname(mddev), rdev->bdev, read_errors, max_read_errors);
++			mdname(mddev), rdev->bdev, read_errors,
++			atomic_read(&mddev->max_corr_read_errors));
 +	return true;
 +}
 +
  static void raid5_end_read_request(struct bio * bi)
  {
  	struct stripe_head *sh = bi->bi_private;
-@@ -2818,17 +2838,11 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2818,18 +2831,12 @@ static void raid5_end_read_request(struct bio * bi)
  			 * must be preparing for prexor in rmw
  			 */
  			set_bit(R5_OrigPageUPTDODATE, &sh->dev[i].flags);
@@ -159,6 +228,7 @@ index 8e9af937c23e..fa7aedaa4382 100644
  	} else {
  		int retry = 0;
  		int set_bad = 0;
+ 		bool beyond = false;
 -		int max_nr_stripes = READ_ONCE(conf->max_nr_stripes);
  
  		clear_bit(R5_UPTODATE, &sh->dev[i].flags);
@@ -167,7 +237,7 @@ index 8e9af937c23e..fa7aedaa4382 100644
  		if (test_bit(R5_ReadRepl, &sh->dev[i].flags))
  			pr_warn_ratelimited(
  				"md/raid:%s: read error on replacement device (sector %llu on %pg).\n",
-@@ -2850,15 +2864,11 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2852,15 +2859,12 @@ static void raid5_end_read_request(struct bio * bi)
  				mdname(conf->mddev),
  				(unsigned long long)s,
  				rdev->bdev);
@@ -181,6 +251,7 @@ index 8e9af937c23e..fa7aedaa4382 100644
 -				    mdname(conf->mddev), rdev->bdev);
 -			}
 +		} else if (bi->bi_status != BLK_STS_PROTECTION &&
++			   !conf->mddev->ro &&
 +			   (test_bit(R5_ReadNoMerge, &sh->dev[i].flags) ||
 +			    (sh->qd_idx >= 0 && sh->pd_idx == i)) &&
 +			   raid5_exceed_read_errors(conf->mddev, rdev)) {

@@ -10,7 +10,7 @@
 # every patch.
 set -u
 n=${1:?number of patches}
-objs="drivers/md/md.o drivers/md/raid1.o drivers/md/raid10.o drivers/md/raid5.o"
+objs="drivers/md/md.o drivers/md/raid1.o drivers/md/raid10.o drivers/md/raid5.o drivers/md/raid5-ppl.o"
 out=$PWD/../static
 mkdir -p "$out"
 rc=0
