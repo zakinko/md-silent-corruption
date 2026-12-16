@@ -259,20 +259,20 @@ index 29d4f57e4b54..89af3889ebfc 100644
  	lim.max_write_zeroes_sectors = 0;
  	lim.max_hw_wzeroes_unmap_sectors = 0;
 diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
-index e64be9ef8240..db048e2fd46d 100644
+index e64be9ef8240..128188abce29 100644
 --- a/drivers/md/raid5.h
 +++ b/drivers/md/raid5.h
-@@ -220,6 +220,10 @@ struct stripe_head {
- 						  */
- 	enum check_states	check_state;
- 	enum reconstruct_states reconstruct_state;
+@@ -205,6 +205,10 @@ struct stripe_head {
+ 	struct r5conf		*raid_conf;
+ 	short			generation;	/* increments with every
+ 						 * reshape */
 +	/* a read of one copy (bio->bi_read_copy) is pending on this stripe */
 +	u8			read_copy;
 +	bool			read_copy_armed;
 +	short			read_copy_idx;
- 	spinlock_t		stripe_lock;
- 	int			cpu;
- 	struct r5worker_group	*group;
+ 	sector_t		sector;		/* sector of this row */
+ 	short			pd_idx;		/* parity disk index */
+ 	short			qd_idx;		/* 'Q' disk index for raid6 */
 -- 
 2.54.0 (Apple Git-157)
 

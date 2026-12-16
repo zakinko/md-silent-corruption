@@ -149,7 +149,7 @@ jobs:
         run: |
           cd linux
           for p in ../patches/0005-*.patch ../patches/0006-*.patch ../patches/0007-*.patch; do
-            ./scripts/checkpatch.pl --strict --codespell "$p" | tail -3
+            ./scripts/checkpatch.pl --strict --codespell "$p" | grep -E -A3 "^(ERROR|WARNING|CHECK)|^total:" || true
           done
 
       - name: Warnings before and after
@@ -177,7 +177,7 @@ jobs:
               sort > ../s-$1.txt || true
             make $LL -k C=2 CHECK="$PWD/../smatch/smatch -p=kernel" \
               $objs 2>&1 | grep -E '(warn|error):' |
-              sed -E 's/:[0-9]+ /: /' | sort > ../m-$1.txt || true
+              sed -E 's/:[0-9]+ /: /; s/line [0-9]+/line N/' | sort > ../m-$1.txt || true
           }
           git -c user.name=ci -c user.email=ci@localhost am -q \
             ../patches/000[1234]-*.patch

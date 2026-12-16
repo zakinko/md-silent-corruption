@@ -131,7 +131,7 @@ index 0cc09b975d8f..8e8c171ae3b3 100644
  	/*
  	 * The bvec gap bit indicates the lowest set bit in any address offset
 diff --git a/include/linux/blkdev.h b/include/linux/blkdev.h
-index 215753171cef..224d5b3d97b7 100644
+index 215753171cef..4a4539d00fe7 100644
 --- a/include/linux/blkdev.h
 +++ b/include/linux/blkdev.h
 @@ -429,6 +429,9 @@ struct queue_limits {
@@ -139,7 +139,7 @@ index 215753171cef..224d5b3d97b7 100644
  	unsigned int		write_stream_granularity;
  
 +	/* number of copies a read can select with bio->bi_read_copy */
-+	unsigned char		max_read_copies;
++	unsigned int		max_read_copies;
 +
  	unsigned int		max_open_zones;
  	unsigned int		max_active_zones;
@@ -148,7 +148,7 @@ index 215753171cef..224d5b3d97b7 100644
  	return bdev_limits(bdev)->max_write_streams;
  }
  
-+static inline unsigned char bdev_max_read_copies(struct block_device *bdev)
++static inline unsigned int bdev_max_read_copies(struct block_device *bdev)
 +{
 +	return bdev_limits(bdev)->max_read_copies;
 +}
