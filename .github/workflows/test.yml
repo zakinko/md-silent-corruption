@@ -138,10 +138,10 @@ jobs:
 
       - name: Build sparse and smatch
         run: |
-          git clone -q --depth 1 https://git.kernel.org/pub/scm/devel/sparse/sparse.git tools/sparse-src
-          make -s -C tools/sparse-src -j"$(nproc)" PREFIX="$PWD/tools" install >/dev/null
+          # smatch is a fork of sparse and builds both
           git clone -q --depth 1 https://github.com/error27/smatch.git tools/smatch
           make -s -C tools/smatch -j"$(nproc)" >/dev/null
+          mkdir -p tools/bin && cp tools/smatch/sparse tools/bin/sparse
           tools/bin/sparse --version; ls -l tools/smatch/smatch
 
       - name: Fetch upstream at the pinned base
@@ -152,7 +152,10 @@ jobs:
           git init -q linux
           cd linux
           git remote add origin "$repo"
-          git fetch -q --depth 1 origin "$ref"
+          for i in 1 2 3 4 5; do
+            git fetch -q --depth 1 origin "$ref" && break
+            sleep 60
+          done
           git checkout -q FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$base"
           cd ..
