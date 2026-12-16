@@ -349,16 +349,21 @@ events_sync_result() {
 # put together through sysfs, without metadata.
 ev_build() {
 	md=/sys/block/md_ev/md
-	echo none > $md/metadata_version
-	echo raid1 > $md/level
-	echo 2 > $md/raid_disks
-	for d in vda vdb; do cat /sys/block/$d/dev > $md/new_dev; done
-	echo 0 > $md/dev-vda/slot
-	echo 1 > $md/dev-vdb/slot
-	echo 16384 > $md/component_size
-	echo none > $md/resync_start
-	echo active > $md/array_state
-	[ "$(cat $md/array_state)" != clear ]
+	ev_set none metadata_version && ev_set raid1 level &&
+	ev_set 2 raid_disks || return 1
+	for d in vda vdb; do ev_set "$(cat /sys/block/$d/dev)" new_dev || return 1; done
+	ev_set 0 dev-vda/slot && ev_set 1 dev-vdb/slot &&
+	ev_set 16384 component_size && ev_set none resync_start &&
+	ev_set active array_state || return 1
+	case $(cat $md/array_state) in
+	clean|active) ;;
+	*) echo "  md_ev is $(cat $md/array_state)"; dmesg | tail -5; return 1 ;;
+	esac
+}
+
+ev_set() {	# value attribute
+	echo "$1" > $md/$2 ||
+		{ echo "  writing $1 to $2 failed"; dmesg | tail -3; return 1; }
 }
 
 events_sync_result_reset() {
@@ -368,7 +373,7 @@ events_sync_result_reset() {
 	echo "  built: $(cat $md/array_state) $(cat $md/dev-*/state | tr '\n' ' ')"
 	check_array md_ev check
 	r=$(result md_ev); echo "  after check: $r"
-	expect "events-control: check on md_ev reports completed" \
+	expect "events: check on md_ev reports completed" \
 		$([ "$r" = completed ]; echo $?)
 	echo clear > $md/array_state
 	expect "events-control: md_ev outlives the stop" \
