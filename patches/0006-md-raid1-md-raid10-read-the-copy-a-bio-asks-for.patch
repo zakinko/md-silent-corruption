@@ -1,7 +1,7 @@
-From 18cc6943595de6647a91f7fd0a5d7f7e8a8d2705 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:58 +0900
-Subject: [PATCH 2/3] md/raid1, md/raid10: read the copy a bio asks for
+Subject: [PATCH 6/7] md/raid1, md/raid10: read the copy a bio asks for
 
 Honour bi_read_copy: copy n is mirror n - 1 on raid1, and the n-th
 copy in the order raid10_find_phys() lays them out on raid10.  A copy
@@ -17,12 +17,12 @@ so the member is not failed for it.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Documentation/admin-guide/md.rst | 16 ++++++++++
- drivers/md/raid1.c               | 42 ++++++++++++++++++++++++-
+ drivers/md/raid1.c               | 50 +++++++++++++++++++++++++++++-
  drivers/md/raid10.c              | 53 ++++++++++++++++++++++++++++++--
- 3 files changed, 108 insertions(+), 3 deletions(-)
+ 3 files changed, 116 insertions(+), 3 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 9eed12c73631..38c912c4cce0 100644
+index c218b1ac2994..fe631b287cae 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
 @@ -177,6 +177,22 @@ Once started with RUN_ARRAY, uninitialized spares can be added with
@@ -49,7 +49,7 @@ index 9eed12c73631..38c912c4cce0 100644
  -------------------
  
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 9543784856d8..02893d14b224 100644
+index 2be443621be1..0efc6529a445 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -401,7 +401,12 @@ static void raid1_end_read_request(struct bio *bio)
@@ -121,7 +121,7 @@ index 9543784856d8..02893d14b224 100644
  	r1_bio->bios[rdisk] = read_bio;
  
  	read_bio->bi_iter.bi_sector = r1_bio->sector +
-@@ -3264,6 +3303,7 @@ static int raid1_set_limits(struct mddev *mddev)
+@@ -3282,6 +3321,7 @@ static int raid1_set_limits(struct mddev *mddev)
  	lim.logical_block_size = mddev->logical_block_size;
  	lim.features |= BLK_FEAT_ATOMIC_WRITES;
  	lim.features |= BLK_FEAT_PCI_P2PDMA;
@@ -129,8 +129,23 @@ index 9543784856d8..02893d14b224 100644
  	err = mddev_stack_rdev_limits(mddev, &lim, MDDEV_STACK_INTEGRITY);
  	if (err)
  		return err;
+@@ -3523,6 +3563,14 @@ static int raid1_reshape(struct mddev *mddev)
+ 
+ 	unfreeze_array(conf);
+ 
++	if (!mddev_is_dm(mddev)) {
++		struct queue_limits lim;
++
++		lim = queue_limits_start_update(mddev->gendisk->queue);
++		lim.max_read_copies = min_t(int, raid_disks, U8_MAX);
++		queue_limits_commit_update(mddev->gendisk->queue, &lim);
++	}
++
+ 	set_bit(MD_RECOVERY_RECOVER, &mddev->recovery);
+ 	set_bit(MD_RECOVERY_NEEDED, &mddev->recovery);
+ 	md_wakeup_thread(mddev->thread);
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 68f42cad32a5..168118fad9be 100644
+index 8a3bfd0421d3..c3956c67a8f7 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
 @@ -415,7 +415,12 @@ static void raid10_end_read_request(struct bio *bio)
@@ -147,10 +162,10 @@ index 68f42cad32a5..168118fad9be 100644
  		uptodate = 1;
  	} else {
  		/* If all other devices that store this block have
-@@ -731,6 +736,44 @@ static sector_t raid10_find_virt(struct r10conf *conf, sector_t sector, int dev)
-  * FIXME: possibly should rethink readbalancing and do it differently
-  * depending on near_copies / far_copies geometry.
-  */
+@@ -712,6 +717,44 @@ static sector_t raid10_find_virt(struct r10conf *conf, sector_t sector, int dev)
+ 	return (vchunk << geo->chunk_shift) + offset;
+ }
+ 
 +/*
 + * The caller asked for one copy by number: slot n - 1 in the order
 + * raid10_find_phys() lays the copies out.  There is no falling back to
@@ -189,9 +204,9 @@ index 68f42cad32a5..168118fad9be 100644
 +	return rdev;
 +}
 +
- static struct md_rdev *read_balance(struct r10conf *conf,
- 				    struct r10bio *r10_bio,
- 				    int *max_sectors)
+ /*
+  * This routine returns the disk from which the requested read should
+  * be done. There is a per-array 'next expected sequential IO' sector
 @@ -1169,7 +1212,11 @@ static void raid10_read_request(struct mddev *mddev, struct bio *bio,
  
  	regular_request_wait(mddev, conf, bio, r10_bio->sectors);

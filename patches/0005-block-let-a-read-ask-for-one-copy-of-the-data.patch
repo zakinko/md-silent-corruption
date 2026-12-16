@@ -1,7 +1,7 @@
-From 265fe1bfa329fee6190d0483404a699fa29de339 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:57 +0900
-Subject: [PATCH 1/3] block: let a read ask for one copy of the data
+Subject: [PATCH 5/7] block: let a read ask for one copy of the data
 
 When btrfs finds a checksum mismatch it reads the block again with
 another mirror_num, but only over the copies it keeps itself.  On an md
