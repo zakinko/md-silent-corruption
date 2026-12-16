@@ -373,7 +373,7 @@ raid5_recovery raid5-knob-on-recovery 1
 
 write_err() {	# 0 if a write to md0 fails with an I/O error
 	dd if=/dev/zero of=/dev/md0 bs=4k count=1 oflag=direct 2>&1 |
-		grep -q 'I/O error'
+		grep -qE 'I/O error|Input/output error'
 }
 
 flush_ok() {	# an empty flush, as fsync of the block device sends
@@ -524,7 +524,7 @@ mon_start() {	# policy-line (may be empty)
 	rm -f /run/events
 	touch /run/events
 	mdadm --monitor --config=/etc/mdadm.conf --program=/ev.sh \
-		--delay=1 /dev/md0 >/run/monitor.log 2>&1 &
+		--delay=1 /dev/md0 >/run/monitor.log 2>&1 3<&- &
 	monpid=$!
 	sleep 2
 }
@@ -629,7 +629,7 @@ mon_stop_writes() {	# name policy
 	echo "stripe_lost=$lost degraded=$(cat /sys/block/md0/md/degraded)"
 	if [ -n "$2" ]; then
 		expect "$name: BadBlocksStopWrites is raised once" \
-			$([ "$(grep -c '^BadBlocksStopWrites /dev/md0 ' /run/events)" = 1 ]; echo $?)
+			$([ "$(grep -c '^BadBlocksStopWrites /dev/md0' /run/events)" = 1 ]; echo $?)
 		expect "$name: writes are refused" $(can_write; [ $? != 0 ]; echo $?)
 		expect "$name: no member is failed" \
 			$([ "$(cat /sys/block/md0/md/degraded)" = 0 ]; echo $?)
@@ -717,7 +717,7 @@ mon_degraded_stop_writes() {
 	mon_stop
 	echo "stripe_lost=$(cat /sys/block/md0/md/stripe_lost) vda: $(dev_state vda)"
 	expect "$name: BadBlocksStopWrites is raised" \
-		$(grep -q '^BadBlocksStopWrites /dev/md0 ' /run/events; echo $?)
+		$(grep -q '^BadBlocksStopWrites /dev/md0' /run/events; echo $?)
 	expect "$name: the member is kept" $(dev_state vda | grep -q faulty; [ $? != 0 ]; echo $?)
 	mon_done
 }
