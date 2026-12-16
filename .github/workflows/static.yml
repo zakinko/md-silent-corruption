@@ -1,0 +1,160 @@
+name: static checks
+
+# By hand only: compiler warnings at W=123 with gcc and clang, sparse,
+# smatch and checkpatch for the kernel patches; -Wall -Wextra -Wpedantic
+# and scan-build for the mdadm patches, and mdadm's own test of the
+# Monitor bad block policy.  Each count is taken before and after the
+# patches under test, so warnings already in the tree are told apart.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: static-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    name: kernel-${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev \
+            clang lld llvm sparse codespell libsqlite3-dev
+          git clone -q --depth 1 https://repo.or.cz/smatch.git smatch
+          make -s -C smatch -j"$(nproc)"
+
+      - name: Fetch upstream at the pinned base
+        run: |
+          base=$(cat ci/BASE)
+          repo=https://github.com/torvalds/linux.git ref=$base
+          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
+          git init -q linux
+          cd linux
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$ref"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$base"
+
+      - name: checkpatch
+        if: matrix.cc == 'gcc'
+        run: |
+          cd linux
+          for p in ../patches/0004-*.patch ../patches/0005-*.patch ../patches/0006-*.patch; do
+            ./scripts/checkpatch.pl --strict --codespell "$p" | tail -3
+          done
+
+      - name: Warnings before and after
+        run: |
+          cd linux
+          LL=; [ ${{ matrix.cc }} = clang ] && LL=LLVM=1
+          make -s $LL defconfig
+          ./scripts/config -e MD -e BLK_DEV_MD -m MD_RAID1 -m MD_RAID456
+          make -s $LL olddefconfig
+          make -s $LL -j"$(nproc)" prepare
+          objs="drivers/md/raid5.o drivers/md/md.o drivers/md/raid1.o"
+          run() {	# tag
+            # touch so every object is rebuilt, and keep only the
+            # diagnostic lines with line numbers dropped, so that the
+            # same warning on a moved line compares equal
+            touch drivers/md/raid5.c drivers/md/md.c drivers/md/raid1.c
+            make $LL -j"$(nproc)" W=123 $objs 2>&1 |
+              grep -E '(warning|error):' | sed -E 's/:[0-9]+:[0-9]+:/:/' |
+              sort > ../w-$1.txt || true
+            touch drivers/md/raid5.c drivers/md/md.c drivers/md/raid1.c
+            make $LL -j"$(nproc)" C=2 $objs 2>&1 |
+              grep -E '(warning|error):' | sed -E 's/:[0-9]+:[0-9]+:/:/' |
+              sort > ../s-$1.txt || true
+            make $LL -j"$(nproc)" C=2 CHECK="$PWD/../smatch/smatch -p=kernel" \
+              $objs 2>&1 | grep -E '(warn|error):' |
+              sed -E 's/:[0-9]+ /: /' | sort > ../m-$1.txt || true
+          }
+          git -c user.name=ci -c user.email=ci@localhost am -q \
+            ../patches/000[123]-*.patch
+          run before
+          git -c user.name=ci -c user.email=ci@localhost am -q \
+            ../patches/000[4-9]-*.patch
+          git log --oneline -n 6
+          run after
+          for k in w s m; do
+            echo "== $k: before $(wc -l < ../$k-before.txt) after $(wc -l < ../$k-after.txt)"
+            for f in raid5.c md.c raid1.c; do
+              echo "   $f: $(grep -c "md/$f" ../$k-before.txt) -> $(grep -c "md/$f" ../$k-after.txt)"
+            done
+            echo "   new:"
+            comm -13 ../$k-before.txt ../$k-after.txt | sed 's/^/     /'
+          done
+          ! comm -13 ../w-before.txt ../w-after.txt | grep -q . &&
+          ! comm -13 ../s-before.txt ../s-after.txt | grep -q . &&
+          ! comm -13 ../m-before.txt ../m-after.txt | grep -q .
+
+  mdadm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    name: mdadm-${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            build-essential clang clang-tools libudev-dev pkg-config
+
+      - name: Warnings before and after
+        run: |
+          git init -q mdadm
+          cd mdadm
+          git remote add origin https://github.com/md-raid-utilities/mdadm.git
+          git fetch -q --depth 1 origin "$(cat ../ci/MDADM_BASE)"
+          git checkout -q FETCH_HEAD
+          W="-Wall -Wextra -Wpedantic -Wno-unused-parameter"
+          run() {	# tag
+            make -s clean
+            make -s CC=${{ matrix.cc }} CWFLAGS="$W" -j"$(nproc)" mdadm mdmon 2>&1 |
+              grep -E '(warning|error):' | sed -E 's/:[0-9]+:[0-9]+:/:/' |
+              sort > ../w-$1.txt || true
+            make -s clean
+            scan-build --status-bugs -o ../sb-$1 make -s CC=${{ matrix.cc }} \
+              -j"$(nproc)" mdadm mdmon 2>&1 | grep -E 'warning:' |
+              sed -E 's/:[0-9]+:[0-9]+:/:/' | sort > ../b-$1.txt || true
+          }
+          run before
+          git -c user.name=ci -c user.email=ci@localhost am -q ../mdadm-patches/*.patch
+          git log --oneline -n 3
+          run after
+          for k in w b; do
+            echo "== $k: before $(wc -l < ../$k-before.txt) after $(wc -l < ../$k-after.txt)"
+            echo "   new:"
+            comm -13 ../$k-before.txt ../$k-after.txt | sed 's/^/     /'
+          done
+          # the patched build with the strict flags and -Werror, for the
+          # files the patches touch
+          make -s clean
+          make -s CC=${{ matrix.cc }} CWFLAGS="$W -Werror" mdmonitor.o policy.o sysfs.o
+          ! comm -13 ../w-before.txt ../w-after.txt | grep -q . &&
+          ! comm -13 ../b-before.txt ../b-after.txt | grep -q .
+
+      - name: mdadm's own test of the Monitor bad block policy
+        if: matrix.cc == 'gcc'
+        run: |
+          cd mdadm
+          make -s clean
+          make -s -j"$(nproc)" mdadm
+          sudo modprobe raid456 || true
+          sudo modprobe loop || true
+          sudo ./test --tests=05r5-monitor-badblocks --save-logs --logdir=$PWD/logs ||
+            { cat logs/* 2>/dev/null | tail -80; exit 1; }

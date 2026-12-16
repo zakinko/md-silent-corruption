@@ -1,7 +1,7 @@
 From 5b550ae81317b7fb4cc871afdab6251bc2df7194 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:06:54 +0900
-Subject: [PATCH 2/2] Monitor: allow failing a member that a check singled out
+Subject: [PATCH 2/3] Monitor: allow failing a member that a check singled out
 
 A DeviceMismatch event says that a member held data different from
 the other copies.  On a three-way or wider mirror the kernel charges

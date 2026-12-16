@@ -1,7 +1,7 @@
-From 2a7900bcff8fb56232dd3bb152f2f01eacf9a8d7 Mon Sep 17 00:00:00 2001
+From f60f31cc94800516971a879390ccac79a56269f3 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:08:43 +0900
-Subject: [PATCH 5/5] Documentation: md: describe lost_stripe_readonly and
+Subject: [PATCH 6/6] Documentation: md: describe lost_stripe_readonly and
  stripe_lost
 
 Add the two raid4/5/6 attributes added by the previous patches to the
@@ -14,10 +14,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 12 insertions(+)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..64ae3071e836 100644
+index c218b1ac2994..983d3ed670b1 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -821,3 +821,15 @@ These currently include:
+@@ -823,3 +823,15 @@ These currently include:
  
    ppl_write_hint
        NVMe stream ID to be set for each PPL write request.

@@ -32,12 +32,13 @@ jobs:
             patches: '*'
             mdadm_patches: '*'
             expect_fail: ''
-          # without the repair patch, repair copies from the bad first
-          # member; the test has to catch that
+          # without the repair patches, repair copies from the bad first
+          # member and writes stale pages over a known bad block; the
+          # test has to catch both
           - name: without-repair-fix
-            patches: '000[13-9]-*'
+            patches: '000[14-9]-*'
             mdadm_patches: '*'
-            expect_fail: four-way-first-bad-repair
+            expect_fail: four-way-first-bad-repair three-way-first-bad-repair two-way-badblock-repair
           # without the mdadm bad block policy, Monitor neither reports
           # nor acts; its cases (named mon-bb-*) have to fail, and only them
           - name: without-mdadm-badblocks
@@ -60,11 +61,16 @@ jobs:
       - name: Fetch upstream at the pinned base
         run: |
           base=$(cat ci/BASE)
+          # ci/BASE_REPO, if present, names another tree and the branch
+          # that holds the base, for trees that do not serve a bare commit
+          repo=https://github.com/torvalds/linux.git ref=$base
+          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
           git init -q linux
           cd linux
-          git remote add origin https://github.com/torvalds/linux.git
-          git fetch -q --depth 1 origin "$base"
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$ref"
           git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$base"
 
       - name: Apply patches
         run: |
