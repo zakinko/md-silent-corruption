@@ -1,4 +1,4 @@
-From 38055cbcae6f28658c6128da3715df3941c357a2 Mon Sep 17 00:00:00 2001
+From 73c5fa645da97f62743ed10e5de41aa8427ed0ec Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 08:03:29 +0900
 Subject: [PATCH 3/3] md/raid5: keep the length of short columns while their
@@ -20,10 +20,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 75 insertions(+), 12 deletions(-)
 
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index cc6e78a9a99b..1d7db9d9528f 100644
+index 1e0881f89bab..85c9401611db 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -8181,9 +8181,11 @@ static int raid5_set_limits(struct mddev *mddev)
+@@ -8274,9 +8274,11 @@ static int raid5_set_limits(struct mddev *mddev)
  
  /*
   * ALGORITHM_PARITY_N_DISK: data devices may be smaller than dev_sectors,
@@ -38,7 +38,7 @@ index cc6e78a9a99b..1d7db9d9528f 100644
   */
  static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
  {
-@@ -8198,21 +8200,58 @@ static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
+@@ -8291,21 +8293,58 @@ static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
  			mdname(mddev));
  		return -EINVAL;
  	}
@@ -101,7 +101,7 @@ index cc6e78a9a99b..1d7db9d9528f 100644
  	return 0;
  }
  
-@@ -8697,6 +8736,29 @@ abort:
+@@ -8802,6 +8841,29 @@ abort:
  	return err;
  }
  
@@ -131,7 +131,7 @@ index cc6e78a9a99b..1d7db9d9528f 100644
  static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  {
  	struct r5conf *conf = mddev->private;
-@@ -8745,14 +8807,11 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+@@ -8850,7 +8912,7 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  
  	for (disk = first; disk <= last; disk++) {
  		p = conf->disks + disk;
@@ -139,6 +139,9 @@ index cc6e78a9a99b..1d7db9d9528f 100644
 +		if (p->rdev == NULL && raid5_slot_fits(conf, disk, rdev)) {
  			clear_bit(In_sync, &rdev->flags);
  			rdev->raid_disk = disk;
+ 
+@@ -8862,9 +8924,6 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+ 
  			if (rdev->saved_raid_disk != disk)
  				conf->fullsync = 1;
 -			/* md_add_new_disk() let in only a full-size device */
@@ -146,8 +149,8 @@ index cc6e78a9a99b..1d7db9d9528f 100644
 -				WRITE_ONCE(p->col_sectors, mddev->dev_sectors);
  			WRITE_ONCE(p->rdev, rdev);
  
- 			err = log_modify(conf, rdev, true);
-@@ -8765,7 +8824,8 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+ 			goto out;
+@@ -8875,7 +8934,8 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  		tmp = p->rdev;
  		if (test_bit(WantReplacement, &tmp->flags) &&
  		    mddev->reshape_position == MaxSector &&
@@ -157,7 +160,7 @@ index cc6e78a9a99b..1d7db9d9528f 100644
  			clear_bit(In_sync, &rdev->flags);
  			set_bit(Replacement, &rdev->flags);
  			rdev->raid_disk = disk;
-@@ -9512,6 +9572,7 @@ static struct md_personality raid6_personality =
+@@ -9622,6 +9682,7 @@ static struct md_personality raid6_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,
@@ -165,7 +168,7 @@ index cc6e78a9a99b..1d7db9d9528f 100644
  	.size		= raid5_size,
  	.check_reshape	= raid6_check_reshape,
  	.start_reshape  = raid5_start_reshape,
-@@ -9545,6 +9606,7 @@ static struct md_personality raid5_personality =
+@@ -9655,6 +9716,7 @@ static struct md_personality raid5_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,
@@ -173,7 +176,7 @@ index cc6e78a9a99b..1d7db9d9528f 100644
  	.size		= raid5_size,
  	.check_reshape	= raid5_check_reshape,
  	.start_reshape  = raid5_start_reshape,
-@@ -9579,6 +9641,7 @@ static struct md_personality raid4_personality =
+@@ -9689,6 +9751,7 @@ static struct md_personality raid4_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,
