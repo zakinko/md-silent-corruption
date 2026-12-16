@@ -66,9 +66,16 @@ jobs:
           git init -q linux
           cd linux
           git remote add origin "$repo"
-          git fetch -q --depth 1 origin "$ref"
-          git checkout -q FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$base"
+          for i in 1 2 3 4 5; do
+            git fetch -q --depth 1 origin "$ref" && break
+            sleep 60
+          done
+          # the branch moves on; go back along it to the pinned base
+          for i in $(seq 20); do
+            git cat-file -e "$base^{commit}" 2>/dev/null && break
+            git fetch -q --deepen=100 origin "$ref"
+          done
+          git checkout -q "$base"
 
       - name: Apply patches
         run: |
@@ -156,8 +163,12 @@ jobs:
             git fetch -q --depth 1 origin "$ref" && break
             sleep 60
           done
-          git checkout -q FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$base"
+          # the branch moves on; go back along it to the pinned base
+          for i in $(seq 20); do
+            git cat-file -e "$base^{commit}" 2>/dev/null && break
+            git fetch -q --deepen=100 origin "$ref"
+          done
+          git checkout -q "$base"
           cd ..
           git init -q mdadm
           cd mdadm
