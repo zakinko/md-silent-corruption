@@ -1,7 +1,7 @@
-From e358e06888902dd7f9cdea9ef7713b6e985a7c07 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:33:33 +0900
-Subject: [PATCH 4/5] md: name the waiting sync action in /proc/mdstat
+Subject: [PATCH 5/6] md: name the waiting sync action in /proc/mdstat
 
 While a sync action waits for another array that shares a device,
 /proc/mdstat shows "resync=DELAYED" whatever the action is.  A check,
@@ -18,10 +18,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 14 insertions(+), 7 deletions(-)
 
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index e66d01aaabd7..133ab6e9dfc3 100644
+index 6f38b44c822e..5f6c0434ac54 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -8894,6 +8894,18 @@ static void status_personalities(struct seq_file *seq)
+@@ -9059,6 +9059,18 @@ static void status_personalities(struct seq_file *seq)
  	seq_puts(seq, "\n");
  }
  
@@ -40,7 +40,7 @@ index e66d01aaabd7..133ab6e9dfc3 100644
  static int status_resync(struct seq_file *seq, struct mddev *mddev)
  {
  	sector_t max_sectors, resync, res;
-@@ -8953,7 +8965,7 @@ static int status_resync(struct seq_file *seq, struct mddev *mddev)
+@@ -9118,7 +9130,7 @@ static int status_resync(struct seq_file *seq, struct mddev *mddev)
  		return 0;
  	}
  	if (resync < MD_RESYNC_ACTIVE) {
@@ -49,7 +49,7 @@ index e66d01aaabd7..133ab6e9dfc3 100644
  		return 1;
  	}
  
-@@ -8983,12 +8995,7 @@ static int status_resync(struct seq_file *seq, struct mddev *mddev)
+@@ -9148,12 +9160,7 @@ static int status_resync(struct seq_file *seq, struct mddev *mddev)
  		seq_printf(seq, "] ");
  	}
  	seq_printf(seq, " %s =%3u.%u%% (%llu/%llu)",

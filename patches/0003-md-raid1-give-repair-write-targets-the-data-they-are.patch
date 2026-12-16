@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 23:45:32 +0900
+Subject: [PATCH 3/6] md/raid1: give repair write targets the data they are to
+ write
+
+During repair, an In_sync device with a known bad block in the range is
+not read but made a write target, so that the write can clear the bad
+block.  For check and repair each bio has its own pages, and
+process_checks() copies the primary's data only into the bios that were
+read.  The write target keeps whatever its pages last held, usually
+another range read in an earlier window, and that is what gets written.
+The write succeeds, so end_sync_write() also clears the bad block, and
+mismatch_cnt does not count it: the wrong data is left without a trace.
+
+Copy the primary's data into such bios as well, as raid10's
+sync_request_write() does for the replacement it did not compare.
+
+Fixes: d57368afe63b ("md/RAID1: Add missing case for attempting to repair known bad blocks.")
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid1.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
+index 93798bc8cb93..2be443621be1 100644
+--- a/drivers/md/raid1.c
++++ b/drivers/md/raid1.c
+@@ -2382,6 +2382,15 @@ static void process_checks(struct r1bio *r1_bio)
+ 		int page_len[RESYNC_PAGES] = { 0 };
+ 		struct bvec_iter_all iter_all;
+ 
++		/*
++		 * An In_sync device with a bad block here was made a write
++		 * target and never read: give it the primary's data, not
++		 * whatever its own pages last held.
++		 */
++		if (sbio->bi_end_io == end_sync_write) {
++			bio_copy_data(sbio, pbio);
++			continue;
++		}
+ 		if (sbio->bi_end_io != end_sync_read)
+ 			continue;
+ 		/* Now we can 'fixup' the error value */
+-- 
+2.54.0 (Apple Git-157)
+

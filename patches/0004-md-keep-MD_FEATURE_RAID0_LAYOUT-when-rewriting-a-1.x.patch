@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 00:33:28 +0900
+Subject: [PATCH 4/6] md: keep MD_FEATURE_RAID0_LAYOUT when rewriting a 1.x
+ superblock
+
+super_1_validate() sets the layout of a RAID0 array to -1 unless the
+superblock carries MD_FEATURE_RAID0_LAYOUT, but super_1_sync() clears
+feature_map and never sets that flag again.  The first superblock
+update the kernel makes therefore drops it, and a multi-zone array
+that was created with an explicit layout no longer assembles unless
+raid0.default_layout is set.
+
+Set the flag again when the layout is positive, as it is when it came
+from a superblock carrying the flag or was set before the array was
+started.  A takeover to raid0 leaves the layout at 0, which raid0
+handles exactly as -1; the flag is left off for it, so that such an
+array does not acquire a feature bit that kernels predating it refuse
+to assemble.
+
+Fixes: 33f2c35a54df ("md: add feature flag MD_FEATURE_RAID0_LAYOUT")
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/md.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/md/md.c b/drivers/md/md.c
+index 5a4095d04fbb..6f38b44c822e 100644
+--- a/drivers/md/md.c
++++ b/drivers/md/md.c
+@@ -2319,6 +2319,16 @@ static void super_1_sync(struct mddev *mddev, struct md_rdev *rdev)
+ 		sb->feature_map = cpu_to_le32(MD_FEATURE_BITMAP_OFFSET);
+ 	}
+ 
++	/*
++	 * super_1_validate() sets the layout to -1 when the flag is absent,
++	 * so a positive layout came with the flag and must keep it.  A
++	 * takeover to raid0 leaves the layout at 0, which raid0 treats as
++	 * -1; do not set the flag for it, so that the superblock of such an
++	 * array stays readable by kernels that do not know the flag.
++	 */
++	if (mddev->level == 0 && mddev->layout > 0)
++		sb->feature_map |= cpu_to_le32(MD_FEATURE_RAID0_LAYOUT);
++
+ 	if (rdev->raid_disk >= 0 && !test_bit(Journal, &rdev->flags) &&
+ 	    !test_bit(In_sync, &rdev->flags)) {
+ 		sb->feature_map |=
+-- 
+2.54.0 (Apple Git-157)
+

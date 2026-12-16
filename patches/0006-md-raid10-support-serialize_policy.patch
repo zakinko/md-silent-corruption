@@ -1,7 +1,7 @@
-From 6792f4af353ff97233433496b9d4bc54230995d8 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:34:20 +0900
-Subject: [PATCH 5/5] md/raid10: support serialize_policy
+Subject: [PATCH 6/6] md/raid10: support serialize_policy
 
 serialize_policy makes raid1 hold back a write to a member until any
 overlapping write to the same member has completed, so that the
@@ -25,20 +25,20 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  5 files changed, 125 insertions(+), 94 deletions(-)
 
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 133ab6e9dfc3..b33808547cf5 100644
+index 5f6c0434ac54..1115d630defe 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -5978,7 +5978,8 @@ __ATTR(fail_last_dev, S_IRUGO | S_IWUSR, fail_last_dev_show,
+@@ -6116,7 +6116,8 @@ __ATTR(fail_last_dev, S_IRUGO | S_IWUSR, fail_last_dev_show,
  
  static ssize_t serialize_policy_show(struct mddev *mddev, char *page)
  {
 -	if (mddev->pers == NULL || (mddev->pers->head.id != ID_RAID1))
-+	if (mddev->pers == NULL || (mddev->pers->head.id != ID_RAID1 &&
-+				    mddev->pers->head.id != ID_RAID10))
++	if (!mddev->pers || (mddev->pers->head.id != ID_RAID1 &&
++			     mddev->pers->head.id != ID_RAID10))
  		return sprintf(page, "n/a\n");
  	else
  		return sprintf(page, "%d\n",
-@@ -5987,7 +5988,7 @@ static ssize_t serialize_policy_show(struct mddev *mddev, char *page)
+@@ -6125,7 +6126,7 @@ static ssize_t serialize_policy_show(struct mddev *mddev, char *page)
  
  /*
   * Setting MD_SERIALIZE_POLICY enforce write IO is not reordered
@@ -47,14 +47,14 @@ index 133ab6e9dfc3..b33808547cf5 100644
   */
  static ssize_t
  serialize_policy_store(struct mddev *mddev, const char *buf, size_t len)
-@@ -6005,8 +6006,9 @@ serialize_policy_store(struct mddev *mddev, const char *buf, size_t len)
+@@ -6143,8 +6144,9 @@ serialize_policy_store(struct mddev *mddev, const char *buf, size_t len)
  	err = mddev_suspend_and_lock(mddev);
  	if (err)
  		return err;
 -	if (mddev->pers == NULL || (mddev->pers->head.id != ID_RAID1)) {
 -		pr_err("md: serialize_policy is only effective for raid1\n");
-+	if (mddev->pers == NULL || (mddev->pers->head.id != ID_RAID1 &&
-+				    mddev->pers->head.id != ID_RAID10)) {
++	if (!mddev->pers || (mddev->pers->head.id != ID_RAID1 &&
++			     mddev->pers->head.id != ID_RAID10)) {
 +		pr_err("md: serialize_policy is only effective for raid1 and raid10\n");
  		err = -EINVAL;
  		goto unlock;
@@ -174,7 +174,7 @@ index 341a9785e3f2..73a82eec1427 100644
 +	spin_unlock_irqrestore(&serial->serial_lock, flags);
 +}
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 9543784856d8..3378df868694 100644
+index 2be443621be1..74d337fe497f 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -51,94 +51,13 @@ static void raid1_free(struct mddev *mddev, void *priv);
@@ -313,7 +313,7 @@ index 9543784856d8..3378df868694 100644
  
  		r1_bio->bios[i] = mbio;
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 68f42cad32a5..732ab25fe35e 100644
+index 8a3bfd0421d3..76ecb9ef84a1 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
 @@ -16,6 +16,7 @@
