@@ -469,15 +469,20 @@ copy_r5_more() {
 	r5_more_create || return
 
 	# a read across the chunk boundary: each data block is the copy asked
-	# for.  Copy 2 of the second block is rebuilt from P and the bad first
-	# block, so it carries the bad byte.
+	# for.  Copy 2 of the second block is rebuilt from P and the first
+	# block as the bad member holds it, so it carries the bad bytes the
+	# first block has in copy 1.  (dm-flakey corrupts one byte per bio,
+	# so which pages are bad depends on how the writes were merged.)
 	r=$(readcopy_n /dev/md0 0 1 131072 1); echo "  copy 1, 128 KiB: $r"
-	expect "$name: copy 1 across chunks is what the members hold" \
-		$([ "$(field "$r" pages)" = "$(h16 40)$(h16 78)" ]; echo $?)
+	p1=$(field "$r" pages)
+	first=$(echo $p1 | cut -c1-32)
+	expect "$name: copy 1 across chunks shows the bad member" \
+		$([ "$first" != "$(h16 78)" ] &&
+		  [ "$(echo $p1 | cut -c33-64)" = "$(h16 78)" ]; echo $?)
 	r=$(readcopy_n /dev/md0 0 2 131072 1); echo "  copy 2, 128 KiB: $r"
 	expect "$name: copy 2 across chunks rebuilds every data block" \
 		$([ "$(field "$r" err)" = 0 ] &&
-		  [ "$(field "$r" pages)" = "$(h16 78)$(h16 40)" ]; echo $?)
+		  [ "$(field "$r" pages)" = "$(h16 78)$first" ]; echo $?)
 
 	# the choice is not passed through a stacked device
 	dmsetup create --noudevsync above --table \
@@ -514,6 +519,8 @@ copy_r5_more() {
 		dmesg -c >/dev/null
 		insmod /readcopy.ko dev=/dev/md0 sector=0 copy=2 count=20000 2>/dev/null &
 		pid=$!
+		# let the reads start: once check runs, new ones are refused
+		sleep 0.3
 		echo check > /sys/block/md0/md/sync_action
 		wait_pid $pid 60 || { hung=1; break; }
 		r=$(dmesg | sed -n 's/.*readcopy-n: //p' | tail -1)
