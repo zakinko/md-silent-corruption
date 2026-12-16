@@ -1,4 +1,4 @@
-From f6b0e10fca1caf5d678f591777ab637fe2133fd2 Mon Sep 17 00:00:00 2001
+From daa5c5f4c553917afec8468b6a38f70965508a3f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 01:43:00 +0900
 Subject: [PATCH 2/2] md/raid5: add stripe_cache_drop to forget cached stripe
@@ -19,9 +19,9 @@ cached, and with a journal, which may keep data only in the cache.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst |  6 ++
- drivers/md/raid5.c               | 96 ++++++++++++++++++++++++++++++++
- 2 files changed, 102 insertions(+)
+ Documentation/admin-guide/md.rst |   6 ++
+ drivers/md/raid5.c               | 101 +++++++++++++++++++++++++++++++
+ 2 files changed, 107 insertions(+)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index 6aa829bb2859..dffc8c69b081 100644
@@ -41,10 +41,10 @@ index 6aa829bb2859..dffc8c69b081 100644
        number of times a stripe requiring preread will be bypassed by
        a stripe that does not require preread.  For fairness defaults
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 4aa09156a2ca..7ce6fae64eaf 100644
+index 4aa09156a2ca..de38df43a7bb 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -7470,6 +7470,101 @@ stripe_cache_active_show(struct mddev *mddev, char *page)
+@@ -7470,6 +7470,106 @@ stripe_cache_active_show(struct mddev *mddev, char *page)
  static struct md_sysfs_entry
  raid5_stripecache_active = __ATTR_RO(stripe_cache_active);
  
@@ -60,9 +60,13 @@ index 4aa09156a2ca..7ce6fae64eaf 100644
 +			     sector_t end)
 +{
 +	struct stripe_head *sh;
-+	int b, i, dropped = 0;
++	unsigned int b;
++	int i, dropped = 0;
 +
-+	for (b = 0; b < NR_HASH; b++) {
++	/* the table is replaced when it grows, under cache_size_mutex */
++	mutex_lock(&conf->cache_size_mutex);
++	for (b = 0; b <= conf->hash_mask; b++) {
++		/* the table size is a multiple of NR_STRIPE_HASH_LOCKS */
 +		int hash = b & STRIPE_HASH_LOCKS_MASK;
 +
 +		lock_device_hash_lock(conf, hash);
@@ -92,6 +96,7 @@ index 4aa09156a2ca..7ce6fae64eaf 100644
 +		unlock_device_hash_lock(conf, hash);
 +		cond_resched();
 +	}
++	mutex_unlock(&conf->cache_size_mutex);
 +	return dropped;
 +}
 +
@@ -146,7 +151,7 @@ index 4aa09156a2ca..7ce6fae64eaf 100644
  static ssize_t
  raid5_show_group_thread_cnt(struct mddev *mddev, char *page)
  {
-@@ -7546,6 +7641,7 @@ raid5_group_thread_cnt = __ATTR(group_thread_cnt, S_IRUGO | S_IWUSR,
+@@ -7546,6 +7646,7 @@ raid5_group_thread_cnt = __ATTR(group_thread_cnt, S_IRUGO | S_IWUSR,
  static struct attribute *raid5_attrs[] =  {
  	&raid5_stripecache_size.attr,
  	&raid5_stripecache_active.attr,
