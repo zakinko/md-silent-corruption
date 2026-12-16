@@ -1,4 +1,4 @@
-From b3d264823f070054f8644d4c8bc2ab50cb716518 Mon Sep 17 00:00:00 2001
+From 8536d448279d6fe0324729150dd022dde03a5d37 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 08:03:29 +0900
 Subject: [PATCH 2/3] md: record per-slot sizes in the v1 superblock
@@ -21,13 +21,13 @@ past that would leave no room to write it.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/md.c                | 120 ++++++++++++++++++++++++++++++++-
+ drivers/md/md.c                | 121 ++++++++++++++++++++++++++++++++-
  drivers/md/md.h                |   7 ++
  include/uapi/linux/raid/md_p.h |  16 ++++-
- 3 files changed, 138 insertions(+), 5 deletions(-)
+ 3 files changed, 139 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 05d0890fc1f4..e78429d56aa5 100644
+index 05d0890fc1f4..6384315797a6 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
 @@ -921,6 +921,7 @@ static void mddev_free(struct mddev *mddev)
@@ -38,7 +38,7 @@ index 05d0890fc1f4..e78429d56aa5 100644
  	kfree(mddev);
  }
  
-@@ -1834,12 +1835,41 @@ super_90_allow_new_offset(struct md_rdev *rdev, unsigned long long new_offset)
+@@ -1834,12 +1835,42 @@ super_90_allow_new_offset(struct md_rdev *rdev, unsigned long long new_offset)
   * version 1 superblock
   */
  
@@ -52,7 +52,8 @@ index 05d0890fc1f4..e78429d56aa5 100644
 +
 +static __le64 *sb1_columns(struct mdp_superblock_1 *sb)
 +{
-+	return (__le64 *)((u8 *)sb + sb1_columns_offset(sb));
++	/* 8 byte aligned: the page is, and so is the offset */
++	return (__le64 *)(void *)((u8 *)sb + sb1_columns_offset(sb));
 +}
 +
 +/* Devices a v1 superblock can list with @nr_columns column sizes after
@@ -81,7 +82,7 @@ index 05d0890fc1f4..e78429d56aa5 100644
  	__le32 *isuper = (__le32*)sb;
  
  	disk_csum = sb->sb_csum;
-@@ -1905,6 +1935,13 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
+@@ -1905,6 +1936,13 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
  	    (le32_to_cpu(sb->feature_map) & ~MD_FEATURE_ALL) != 0)
  		return -EINVAL;
  
@@ -95,7 +96,7 @@ index 05d0890fc1f4..e78429d56aa5 100644
  	if (calc_sb_1_csum(sb) != sb->sb_csum) {
  		pr_warn("md: invalid superblock checksum on %pg\n",
  			rdev->bdev);
-@@ -1948,7 +1985,7 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
+@@ -1948,7 +1986,7 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
  		rdev->new_data_offset += (s32)le32_to_cpu(sb->new_offset);
  	atomic_set(&rdev->corrected_errors, le32_to_cpu(sb->cnt_corrected_read));
  
@@ -104,7 +105,7 @@ index 05d0890fc1f4..e78429d56aa5 100644
  	bmask = queue_logical_block_size(rdev->bdev->bd_disk->queue)-1;
  	if (rdev->sb_size & bmask)
  		rdev->sb_size = (rdev->sb_size | bmask) + 1;
-@@ -2104,6 +2141,22 @@ static int super_1_validate(struct mddev *mddev, struct md_rdev *freshest, struc
+@@ -2104,6 +2142,22 @@ static int super_1_validate(struct mddev *mddev, struct md_rdev *freshest, struc
  
  		mddev->max_disks =  (4096-256)/2;
  
@@ -127,7 +128,7 @@ index 05d0890fc1f4..e78429d56aa5 100644
  		if (!mddev->logical_block_size)
  			mddev->logical_block_size = le32_to_cpu(sb->logical_block_size);
  
-@@ -2283,6 +2336,7 @@ static void super_1_sync(struct mddev *mddev, struct md_rdev *rdev)
+@@ -2283,6 +2337,7 @@ static void super_1_sync(struct mddev *mddev, struct md_rdev *rdev)
  	sb->feature_map = 0;
  	sb->pad0 = 0;
  	sb->recovery_offset = cpu_to_le64(0);
@@ -135,7 +136,7 @@ index 05d0890fc1f4..e78429d56aa5 100644
  	memset(sb->pad3, 0, sizeof(sb->pad3));
  
  	sb->utime = cpu_to_le64((__u64)mddev->utime);
-@@ -2437,6 +2491,23 @@ retry:
+@@ -2437,6 +2492,23 @@ retry:
  			sb->dev_roles[i] = cpu_to_le16(MD_DISK_ROLE_SPARE);
  	}
  
@@ -159,7 +160,7 @@ index 05d0890fc1f4..e78429d56aa5 100644
  	sb->sb_csum = calc_sb_1_csum(sb);
  }
  
-@@ -2632,6 +2703,42 @@ static bool rdev_read_only(struct md_rdev *rdev)
+@@ -2632,6 +2704,42 @@ static bool rdev_read_only(struct md_rdev *rdev)
  		(rdev->meta_bdev && bdev_read_only(rdev->meta_bdev));
  }
  
@@ -202,7 +203,7 @@ index 05d0890fc1f4..e78429d56aa5 100644
  static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
  {
  	char b[BDEVNAME_SIZE];
-@@ -2652,8 +2759,12 @@ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
+@@ -2652,8 +2760,12 @@ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
  			/* Cannot change size, so fail
  			 * If mddev->level <= 0, then we don't care
  			 * about aligning sizes (e.g. linear)
@@ -216,7 +217,7 @@ index 05d0890fc1f4..e78429d56aa5 100644
  				return -ENOSPC;
  		} else
  			mddev->dev_sectors = rdev->sectors;
-@@ -7144,6 +7255,9 @@ static void md_clean(struct mddev *mddev)
+@@ -7144,6 +7256,9 @@ static void md_clean(struct mddev *mddev)
  	mddev->array_sectors = 0;
  	mddev->external_size = 0;
  	mddev->dev_sectors = 0;
