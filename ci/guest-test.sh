@@ -285,7 +285,7 @@ f1_case() {
 	for g in --level=6 --layout=left-symmetric --chunk=128; do
 		out=$(mdadm --grow /dev/md0 $g 2>&1)
 		expect "$name: mdadm --grow $g is refused for the layout" \
-			$(echo "$out" | grep -q "skewed parity layout"; echo $?)
+			$(echo "$out" | grep -q "skewed-parity RAID5 array"; echo $?)
 	done
 	for a in level=6 layout=2 layout=32 chunk_size=131072 raid_disks=5; do
 		expect "$name: kernel refuses md/${a%%=*} <- ${a#*=}" \
@@ -342,7 +342,7 @@ f1_grow_case() {
 	mdadm /dev/md0 --add /dev/vdd >/dev/null 2>&1
 	out=$(mdadm --grow /dev/md0 --raid-devices=4 2>&1)
 	expect "$name: mdadm --grow --raid-devices=4 is refused for the layout" \
-		$(echo "$out" | grep -q "skewed parity layout"; echo $?)
+		$(echo "$out" | grep -q "skewed-parity RAID5 array"; echo $?)
 	expect "$name: still three devices, no reshape" $(
 		[ "$(cat /sys/block/md0/md/raid_disks)" = 3 ] &&
 		[ "$(cat /sys/block/md0/md/reshape_position)" = none ]; echo $?)
