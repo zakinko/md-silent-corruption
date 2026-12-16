@@ -608,8 +608,13 @@ mon_fail() {
 	mon_create 3 0 /dev/vda /dev/vdb /dev/vdc ||
 		{ expect "$name: create array" 1; mon_done; return; }
 	mon_start "POLICY badblocks=replace"
+	dmesg -n 8
 	set_bb vda $ERR_START
-	sleep 6
+	for i in 1 2 3 4 5 6 7 8; do
+		echo "t=$i action=$(cat /sys/block/md0/md/sync_action) completed=$(cat /sys/block/md0/md/sync_completed) min=$(cat /sys/block/md0/md/sync_min) mismatch=$(cat /sys/block/md0/md/mismatch_cnt) bb=$(cat /sys/block/md0/md/dev-vda/bad_blocks | tr '\n' ' ') vda=$(dev_state vda)"
+		sleep 1
+	done
+	dmesg -n 4
 	mon_stop
 	echo "vda: $(dev_state vda) bad_blocks: $(cat /sys/block/md0/md/dev-vda/bad_blocks | tr '\n' ' ')"
 	echo "sync_min=$(cat /sys/block/md0/md/sync_min) sync_action=$(cat /sys/block/md0/md/sync_action)"
