@@ -403,6 +403,26 @@ copy_checks() {
 	off=$(cat /sys/block/md0/md/dev-${b#/dev/}/offset)
 	byte=$(dd if=$b bs=512 skip=$off count=1 2>/dev/null | od -An -tx1 -j21 -N1 | tr -d ' ')
 	expect "$name: the bad member is left as it was" $([ "$byte" = 40 ]; echo $?)
+	if [ $level = 6 ]; then
+		# copy 3 and copy 1 of one block at the same time
+		dmesg -c >/dev/null
+		insmod /readcopy.ko dev=/dev/md0 sector=0 copy=1 copy_b=3 count=5000 2>/dev/null &
+		pid=$!
+		hung=0
+		wait_pid $pid 120 || hung=1
+		r=$(dmesg | sed -n 's/.*readcopy-n: //p' | tail -1)
+		r2=$(dmesg | sed -n 's/.*readcopy-b: //p' | tail -1)
+		echo "  copy 1: $r"
+		echo "  copy 3: $r2"
+		expect "$name: copy 1 beside copy 3 is always the member's data" \
+			$([ $hung = 0 ] && [ "$(field "$r" err)" = 0 ] && [ "$(field "$r" good)" = 0 ]; echo $?)
+		expect "$name: copy 3 beside copy 1 is always rebuilt from Q" \
+			$([ $hung = 0 ] && [ "$(field "$r2" err)" = 0 ] && [ "$(field "$r2" bad)" = 0 ]; echo $?)
+		# copy 2 is rebuilt from P and does not need Q, on the first member
+		qoff=$(cat /sys/block/md0/md/dev-vda/offset)
+		echo "$qoff 8" > /sys/block/md0/md/dev-vda/bad_blocks
+		copy_is $name /dev/md0 2 "0 7838787878" "does not need Q"
+	fi
 	if [ $level = 5 ]; then
 		# a copy rebuilt from parity needs every member
 		mdadm /dev/md0 --fail /dev/vdb >/dev/null 2>&1
@@ -437,9 +457,12 @@ wait_pid() {	# pid seconds -> 0 if it exited in time
 r5_more_create() {
 	dmsetup create --noudevsync bad --table "$(dm_table bad /dev/vdd good)"
 	b=/dev/$(dm_node bad)
+	# the second member through dm too, so that its reads can be delayed
+	dmsetup create --noudevsync slow --table "$(dm_table slow /dev/vda good)"
+	s=/dev/$(dm_node slow)
 	if ! mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=4 \
 		--chunk=64 --metadata=1.2 --bitmap=none --assume-clean \
-		$b /dev/vda /dev/vdb /dev/vdc; then
+		$b $s /dev/vdb /dev/vdc; then
 		expect "$name: create array" 1
 		return 1
 	fi
@@ -453,6 +476,7 @@ r5_more_create() {
 r5_more_remove() {
 	mdadm --stop /dev/md0 >/dev/null 2>&1
 	dmsetup remove --noudevsync bad
+	dmsetup remove --noudevsync slow
 	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
 	dmesg -c >/dev/null
 }
@@ -461,6 +485,115 @@ h16() {	# byte -> the byte 16 times
 	j=0 o=
 	while [ $j -lt 16 ]; do o=$o$1; j=$((j + 1)); done
 	echo $o
+}
+
+set_error() {	# dm-name dev member-offset: a read error on the 4 KiB there
+	printf '0 %s linear %s 0\n%s 8 error\n%s %s linear %s %s\n' \
+		$3 $2 $3 $(($3 + 8)) $((SECTORS - $3 - 8)) $2 $(($3 + 8)) |
+		dmsetup reload --noudevsync $1 && dmsetup resume --noudevsync $1
+}
+
+# Copy reads against each other, against check, and against bad blocks
+# and read errors on the members they need or do not need.  Sector 0 is
+# block 0 of the bad member, sector 128 block 0 of the second member;
+# both are in the first stripe, whose P is on the fourth member.
+copy_r5_races() {
+	name=copy-raid5-races
+	echo "=== $name"
+	r5_more_create || return
+	sb=/sys/block/md0/md/dev-${b#/dev/}
+	# leave the bad byte only in block 0 of the first chunk row, so that
+	# a check of that row tells whether it saw the member there
+	dd if=$W/x of=$b bs=512 seek=$((off + 8)) count=120 conv=notrunc \
+		oflag=direct 2>/dev/null
+
+	# copy 1 and copy 2 of one block at the same time: each gets its own
+	dmesg -c >/dev/null
+	insmod /readcopy.ko dev=/dev/md0 sector=0 copy=1 copy_b=2 count=20000 2>/dev/null &
+	pid=$!
+	hung=0
+	wait_pid $pid 120 || hung=1
+	expect "$name: copy 1 and copy 2 at once finish" $hung
+	[ $hung = 1 ] && { echo "  (array left as it is)"; return; }
+	r=$(dmesg | sed -n 's/.*readcopy-n: //p' | tail -1)
+	r2=$(dmesg | sed -n 's/.*readcopy-b: //p' | tail -1)
+	echo "  copy 1: $r"
+	echo "  copy 2: $r2"
+	expect "$name: copy 1 beside copy 2 is always the member's data" \
+		$([ "$(field "$r" err)" = 0 ] && [ "$(field "$r" good)" = 0 ]; echo $?)
+	expect "$name: copy 2 beside copy 1 is always rebuilt" \
+		$([ "$(field "$r2" err)" = 0 ] && [ "$(field "$r2" bad)" = 0 ]; echo $?)
+
+	# a read still waiting for a member when check starts: check waits
+	# for it, and the read returns the rebuilt data
+	printf '0 %s delay /dev/vda 0 3000\n' $SECTORS |
+		dmsetup reload --noudevsync slow && dmsetup resume --noudevsync slow
+	dmesg -c >/dev/null
+	insmod /readcopy.ko dev=/dev/md0 sector=0 copy=2 2>/dev/null &
+	pid=$!
+	sleep 1
+	echo 0 > /sys/block/md0/md/sync_min
+	echo 128 > /sys/block/md0/md/sync_max
+	echo check > /sys/block/md0/md/sync_action
+	hung=0
+	wait_pid $pid 60 || hung=1
+	dm_set slow /dev/vda good
+	r=$(dmesg | sed -n 's/.*readcopy-n: //p' | tail -1)
+	echo "  copy 2 with check started behind it: $r"
+	expect "$name: copy 2 in flight when check starts finishes" $hung
+	[ $hung = 1 ] && { echo "  (array left as it is)"; return; }
+	expect "$name: copy 2 in flight when check starts is rebuilt" \
+		$([ "$(field "$r" err)" = 0 ] && [ "$(field "$r" good)" = 1 ]; echo $?)
+	# check stops at sync_max and waits there; read the count, then end it
+	n=0
+	while [ "$(cut -d' ' -f1 /sys/block/md0/md/sync_completed)" != 128 ] &&
+	      [ "$(cat /sys/block/md0/md/sync_action)" != idle ] && [ $n -lt 120 ]; do
+		n=$((n + 1)); sleep 1
+	done
+	mm=$(cat /sys/block/md0/md/mismatch_cnt)
+	echo idle > /sys/block/md0/md/sync_action
+	n=0
+	while [ "$(cat /sys/block/md0/md/sync_action)" != idle ] && [ $n -lt 30 ]; do
+		n=$((n + 1)); sleep 1
+	done
+	echo max > /sys/block/md0/md/sync_max
+	echo 0 > /sys/block/md0/md/sync_min
+	echo "  that check, of the first chunk row: mismatch_cnt=$mm"
+	# what was rebuilt is not left in the stripe cache, where check
+	# would take it for the member's data
+	expect "$name: check after copy 2 still sees the bad member" \
+		$([ "$mm" -gt 0 ]; echo $?)
+
+	# copy 2 of the second member's block needs the bad member's block: a
+	# read error there fails it, and the member stays
+	set_error bad /dev/vdd $off
+	r=$(readcopy_n /dev/md0 128 2 4096 1); echo "  copy 2 needing a read error: $r"
+	dm_set bad /dev/vdd good
+	expect "$name: copy 2 fails on a read error where it is rebuilt from" \
+		$([ "$(field "$r" err)" = 1 ]; echo $?)
+	state=$(cat $sb/state)
+	expect "$name: the member is not failed for it" \
+		$(case $state in (*faulty*) echo 1 ;; (*) echo 0 ;; esac)
+
+	# a bad block on the member that holds the block: copy 2 does not
+	# need it and writes nothing there
+	echo "$off 8" > $sb/bad_blocks
+	bbl=$(cat $sb/bad_blocks)
+	r=$(readcopy_n /dev/md0 0 2 4096 1); echo "  copy 2 over a bad block: $r"
+	expect "$name: copy 2 is rebuilt over a bad block" \
+		$([ "$(field "$r" err)" = 0 ] && [ "$(field "$r" good)" = 1 ]; echo $?)
+	sleep 1
+	byte=$(dd if=$b bs=512 skip=$off count=1 2>/dev/null | od -An -tx1 -j21 -N1 | tr -d ' ')
+	echo "  member byte 22: $byte, bad_blocks: $(cat $sb/bad_blocks | tr '\n' ' ')"
+	expect "$name: nothing is written over the bad block" \
+		$([ "$byte" = 40 ] && [ "$(cat $sb/bad_blocks)" = "$bbl" ]; echo $?)
+
+	# that bad block is in the stripe of the second member's block too;
+	# copy 1 of that block does not need it
+	r=$(readcopy_n /dev/md0 128 1 4096 1); echo "  copy 1 beside a bad block: $r"
+	expect "$name: copy 1 does not need the other members" \
+		$([ "$(field "$r" err)" = 0 ] && [ "$(field "$r" good)" = 1 ]; echo $?)
+	r5_more_remove
 }
 
 copy_r5_more() {
@@ -548,6 +681,7 @@ copy_r5_more() {
 	# writes to the next data block of the same stripes (sector 192 is
 	# block 8 of the second chunk) while copy 2 of block 8 of the first
 	# chunk is read over and over
+	dmesg -c >/dev/null
 	insmod /readcopy.ko dev=/dev/md0 sector=64 copy=2 count=20000 2>/dev/null &
 	pid=$!
 	i=0
@@ -559,6 +693,10 @@ copy_r5_more() {
 	wait_pid $pid 60 || hung=1
 	expect "$name: copy reads alongside writes finish" $hung
 	[ $hung = 1 ] && { echo "  (array left as it is)"; return; }
+	r=$(dmesg | sed -n 's/.*readcopy-n: //p' | tail -1)
+	echo "  copy 2 alongside writes: $r"
+	expect "$name: copy reads alongside writes succeed" \
+		$([ "$(field "$r" err)" = 0 ]; echo $?)
 	r5_more_remove
 }
 
@@ -572,6 +710,7 @@ if [ -f /readcopy.ko ]; then
 	echo "=== copy-unsupported"
 	copy_is copy-unsupported /dev/vda 1 "-95 0000000000" "is refused by a plain disk"
 	copy_is copy-unsupported /dev/vda 0 "0 0000000000" "0 reads as before"
+	copy_r5_races
 	# last: before the fixes the reads alongside check and writes hang
 	copy_r5_more
 else
