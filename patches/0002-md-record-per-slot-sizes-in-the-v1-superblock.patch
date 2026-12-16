@@ -1,4 +1,4 @@
-From 8536d448279d6fe0324729150dd022dde03a5d37 Mon Sep 17 00:00:00 2001
+From 9a524ef68a29a20b59cf0681e10782a400ef1ac2 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 08:03:29 +0900
 Subject: [PATCH 2/3] md: record per-slot sizes in the v1 superblock
@@ -19,15 +19,23 @@ The table takes room dev_roles[] could have grown into, so max_disks
 shrinks by four devices per column while it is there; a device number
 past that would leave no room to write it.
 
+nr_columns was padding written as zero, so a superblock that has it set
+without the feature is refused, and so is an array with a table whose
+personality has no use for one.  An mdadm that does not know the
+feature keeps the bit and the table when it rewrites a superblock, but
+sums only up to dev_roles[]; that member is then refused on its
+checksum, as any superblock whose sum does not match, until an mdadm
+that knows the feature rewrites it.
+
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/md.c                | 121 ++++++++++++++++++++++++++++++++-
+ drivers/md/md.c                | 140 ++++++++++++++++++++++++++++++++-
  drivers/md/md.h                |   7 ++
- include/uapi/linux/raid/md_p.h |  16 ++++-
- 3 files changed, 139 insertions(+), 5 deletions(-)
+ include/uapi/linux/raid/md_p.h |  16 +++-
+ 3 files changed, 158 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 05d0890fc1f4..6384315797a6 100644
+index 05d0890fc1f4..daed16d552a4 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
 @@ -921,6 +921,7 @@ static void mddev_free(struct mddev *mddev)
@@ -82,10 +90,14 @@ index 05d0890fc1f4..6384315797a6 100644
  	__le32 *isuper = (__le32*)sb;
  
  	disk_csum = sb->sb_csum;
-@@ -1905,6 +1936,13 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
+@@ -1905,6 +1936,17 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
  	    (le32_to_cpu(sb->feature_map) & ~MD_FEATURE_ALL) != 0)
  		return -EINVAL;
  
++	/* nr_columns was pad3, which is zero without the feature */
++	if (!(le32_to_cpu(sb->feature_map) & MD_FEATURE_COLUMN_SIZES) &&
++	    sb->nr_columns)
++		return -EINVAL;
 +	if ((le32_to_cpu(sb->feature_map) & MD_FEATURE_COLUMN_SIZES) &&
 +	    (!sb->nr_columns ||
 +	     le32_to_cpu(sb->nr_columns) > le32_to_cpu(sb->raid_disks) ||
@@ -96,7 +108,7 @@ index 05d0890fc1f4..6384315797a6 100644
  	if (calc_sb_1_csum(sb) != sb->sb_csum) {
  		pr_warn("md: invalid superblock checksum on %pg\n",
  			rdev->bdev);
-@@ -1948,7 +1986,7 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
+@@ -1948,7 +1990,7 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
  		rdev->new_data_offset += (s32)le32_to_cpu(sb->new_offset);
  	atomic_set(&rdev->corrected_errors, le32_to_cpu(sb->cnt_corrected_read));
  
@@ -105,7 +117,7 @@ index 05d0890fc1f4..6384315797a6 100644
  	bmask = queue_logical_block_size(rdev->bdev->bd_disk->queue)-1;
  	if (rdev->sb_size & bmask)
  		rdev->sb_size = (rdev->sb_size | bmask) + 1;
-@@ -2104,6 +2142,22 @@ static int super_1_validate(struct mddev *mddev, struct md_rdev *freshest, struc
+@@ -2104,6 +2146,22 @@ static int super_1_validate(struct mddev *mddev, struct md_rdev *freshest, struc
  
  		mddev->max_disks =  (4096-256)/2;
  
@@ -128,7 +140,7 @@ index 05d0890fc1f4..6384315797a6 100644
  		if (!mddev->logical_block_size)
  			mddev->logical_block_size = le32_to_cpu(sb->logical_block_size);
  
-@@ -2283,6 +2337,7 @@ static void super_1_sync(struct mddev *mddev, struct md_rdev *rdev)
+@@ -2283,6 +2341,7 @@ static void super_1_sync(struct mddev *mddev, struct md_rdev *rdev)
  	sb->feature_map = 0;
  	sb->pad0 = 0;
  	sb->recovery_offset = cpu_to_le64(0);
@@ -136,7 +148,7 @@ index 05d0890fc1f4..6384315797a6 100644
  	memset(sb->pad3, 0, sizeof(sb->pad3));
  
  	sb->utime = cpu_to_le64((__u64)mddev->utime);
-@@ -2437,6 +2492,23 @@ retry:
+@@ -2437,6 +2496,23 @@ retry:
  			sb->dev_roles[i] = cpu_to_le16(MD_DISK_ROLE_SPARE);
  	}
  
@@ -160,7 +172,7 @@ index 05d0890fc1f4..6384315797a6 100644
  	sb->sb_csum = calc_sb_1_csum(sb);
  }
  
-@@ -2632,6 +2704,42 @@ static bool rdev_read_only(struct md_rdev *rdev)
+@@ -2632,6 +2708,42 @@ static bool rdev_read_only(struct md_rdev *rdev)
  		(rdev->meta_bdev && bdev_read_only(rdev->meta_bdev));
  }
  
@@ -203,7 +215,7 @@ index 05d0890fc1f4..6384315797a6 100644
  static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
  {
  	char b[BDEVNAME_SIZE];
-@@ -2652,8 +2760,12 @@ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
+@@ -2652,8 +2764,12 @@ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
  			/* Cannot change size, so fail
  			 * If mddev->level <= 0, then we don't care
  			 * about aligning sizes (e.g. linear)
@@ -217,7 +229,36 @@ index 05d0890fc1f4..6384315797a6 100644
  				return -ENOSPC;
  		} else
  			mddev->dev_sectors = rdev->sectors;
-@@ -7144,6 +7256,9 @@ static void md_clean(struct mddev *mddev)
+@@ -4252,6 +4368,13 @@ level_store(struct mddev *mddev, const char *buf, size_t len)
+ 		rv = -EINVAL;
+ 		goto out_unlock;
+ 	}
++	if (mddev->column_sectors && !pers->min_add_sectors) {
++		put_pers(pers);
++		pr_warn("md: %s: %s cannot use recorded column sizes\n",
++			mdname(mddev), clevel);
++		rv = -EINVAL;
++		goto out_unlock;
++	}
+ 
+ 	rdev_for_each(rdev, mddev)
+ 		rdev->new_raid_disk = rdev->raid_disk;
+@@ -6915,6 +7038,14 @@ int md_run(struct mddev *mddev)
+ 		return -EINVAL;
+ 	}
+ 
++	if (mddev->column_sectors && !pers->min_add_sectors) {
++		/* ...nor slots of differing sizes */
++		pr_warn("md: %s: %s cannot use recorded column sizes\n",
++			mdname(mddev), pers->head.name);
++		put_pers(pers);
++		return -EINVAL;
++	}
++
+ 	if (pers->sync_request) {
+ 		/* Warn if this is a potentially silly
+ 		 * configuration.
+@@ -7144,6 +7275,9 @@ static void md_clean(struct mddev *mddev)
  	mddev->array_sectors = 0;
  	mddev->external_size = 0;
  	mddev->dev_sectors = 0;

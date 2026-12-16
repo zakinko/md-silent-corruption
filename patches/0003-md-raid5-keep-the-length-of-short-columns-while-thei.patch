@@ -1,4 +1,4 @@
-From f705057e04156c7e3caa39f643e56b62efb9c71e Mon Sep 17 00:00:00 2001
+From 4ad1034beb018de96944d98f494d2e7dfae8e9b5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 08:03:29 +0900
 Subject: [PATCH 3/3] md/raid5: keep the length of short columns while their
@@ -14,16 +14,21 @@ device only in a slot it covers, and report the smallest empty slot
 through min_add_sectors(), so that a short column can be rebuilt onto
 a device of its own size and a smaller one is refused.
 
+An array that cannot record the lengths, because a device number leaves
+no room for them, is not started: without the record a short column
+would be taken from whatever device holds it next.  A table on an array
+of another layout is refused.
+
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/raid5.c | 87 +++++++++++++++++++++++++++++++++++++++-------
- 1 file changed, 75 insertions(+), 12 deletions(-)
+ drivers/md/raid5.c | 98 ++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 81 insertions(+), 17 deletions(-)
 
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 8447347869a3..61c7eca402fc 100644
+index 9108a16bb24b..f627f9dea881 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -8276,9 +8276,11 @@ static int raid5_set_limits(struct mddev *mddev)
+@@ -8305,9 +8305,11 @@ static int raid5_set_limits(struct mddev *mddev)
  
  /*
   * ALGORITHM_PARITY_N_DISK: data devices may be smaller than dev_sectors,
@@ -38,7 +43,7 @@ index 8447347869a3..61c7eca402fc 100644
   */
  static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
  {
-@@ -8293,21 +8295,58 @@ static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
+@@ -8328,21 +8330,60 @@ static int raid5_whole_disk_setup(struct mddev *mddev, struct r5conf *conf)
  			mdname(mddev));
  		return -EINVAL;
  	}
@@ -89,19 +94,33 @@ index 8447347869a3..61c7eca402fc 100644
 +		 */
 +		ret = md_set_column_sectors(mddev, col, data_disks);
 +		kfree(col);
-+		/* without the record the array still runs, as it did
-+		 * before there was one
++		/*
++		 * Without the record a short column would be taken from
++		 * whatever device holds it next, and a larger one, whose
++		 * tail no rebuild writes, would show that tail as data.
 +		 */
 +		if (ret == -ENOSPC)
 +			pr_warn("md/raid:%s: device numbers too high to record column sizes\n",
 +				mdname(mddev));
-+		else if (ret)
++		if (ret)
 +			return ret;
 +	}
  	return 0;
  }
  
-@@ -8804,6 +8843,29 @@ abort:
+@@ -8601,6 +8642,11 @@ static int raid5_run(struct mddev *mddev)
+ 		if (ret)
+ 			goto abort;
+ 		ret = -EIO;
++	} else if (mddev->column_sectors) {
++		pr_warn("md/raid:%s: column sizes recorded for layout %d\n",
++			mdname(mddev), conf->algorithm);
++		ret = -EINVAL;
++		goto abort;
+ 	}
+ 
+ 	if (mddev->degraded > dirty_parity_disks &&
+@@ -8839,6 +8885,29 @@ abort:
  	return err;
  }
  
@@ -131,7 +150,7 @@ index 8447347869a3..61c7eca402fc 100644
  static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  {
  	struct r5conf *conf = mddev->private;
-@@ -8852,7 +8914,7 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+@@ -8887,7 +8956,7 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  
  	for (disk = first; disk <= last; disk++) {
  		p = conf->disks + disk;
@@ -140,7 +159,7 @@ index 8447347869a3..61c7eca402fc 100644
  			clear_bit(In_sync, &rdev->flags);
  			rdev->raid_disk = disk;
  
-@@ -8864,9 +8926,6 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+@@ -8899,9 +8968,6 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
  
  			if (rdev->saved_raid_disk != disk)
  				conf->fullsync = 1;
@@ -150,17 +169,24 @@ index 8447347869a3..61c7eca402fc 100644
  			WRITE_ONCE(p->rdev, rdev);
  
  			goto out;
-@@ -8877,7 +8936,8 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+@@ -8910,15 +8976,10 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+ 	for (disk = first; disk <= last; disk++) {
+ 		p = conf->disks + disk;
  		tmp = p->rdev;
+-		/* a short column's length is known only from its device:
+-		 * a larger replacement would leave the tail as it found it
+-		 * and be taken at full size when the array next starts
+-		 */
  		if (test_bit(WantReplacement, &tmp->flags) &&
  		    mddev->reshape_position == MaxSector &&
--		    p->replacement == NULL) {
-+		    p->replacement == NULL &&
+ 		    p->replacement == NULL &&
+-		    !(raid5_whole_disk(conf) &&
+-		      p->col_sectors < mddev->dev_sectors)) {
 +		    raid5_slot_fits(conf, disk, rdev)) {
  			clear_bit(In_sync, &rdev->flags);
  			set_bit(Replacement, &rdev->flags);
  			rdev->raid_disk = disk;
-@@ -9624,6 +9684,7 @@ static struct md_personality raid6_personality =
+@@ -9651,6 +9712,7 @@ static struct md_personality raid6_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,
@@ -168,7 +194,7 @@ index 8447347869a3..61c7eca402fc 100644
  	.size		= raid5_size,
  	.check_reshape	= raid6_check_reshape,
  	.start_reshape  = raid5_start_reshape,
-@@ -9657,6 +9718,7 @@ static struct md_personality raid5_personality =
+@@ -9684,6 +9746,7 @@ static struct md_personality raid5_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,
@@ -176,7 +202,7 @@ index 8447347869a3..61c7eca402fc 100644
  	.size		= raid5_size,
  	.check_reshape	= raid5_check_reshape,
  	.start_reshape  = raid5_start_reshape,
-@@ -9691,6 +9753,7 @@ static struct md_personality raid4_personality =
+@@ -9718,6 +9781,7 @@ static struct md_personality raid4_personality =
  	.spare_active	= raid5_spare_active,
  	.sync_request	= raid5_sync_request,
  	.resize		= raid5_resize,

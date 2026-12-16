@@ -1,4 +1,4 @@
-From d5b7cffb9000a6eeed98e4f82bb780dca1d0facd Mon Sep 17 00:00:00 2001
+From 9beeb364c2f1dbb4dba8712e96016c99521ed047 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 08:04:36 +0900
 Subject: [PATCH 2/2] mdadm: understand the column sizes in the v1 superblock
@@ -17,10 +17,10 @@ decides which slot it fits.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Manage.c   |   7 +++-
- mdadm.8.in |   7 +++-
+ mdadm.8.in |  11 ++++-
  mdadm.h    |   1 +
- super1.c   | 111 ++++++++++++++++++++++++++++++++++++++++++++++++++---
- 4 files changed, 119 insertions(+), 7 deletions(-)
+ super1.c   | 121 +++++++++++++++++++++++++++++++++++++++++++++++++----
+ 4 files changed, 130 insertions(+), 10 deletions(-)
 
 diff --git a/Manage.c b/Manage.c
 index a299306f..2763e756 100644
@@ -41,10 +41,10 @@ index a299306f..2763e756 100644
  		    tst->sb &&
  		    tst->ss->avail_size(tst, ldsize/512, INVALID_SECTORS) <
 diff --git a/mdadm.8.in b/mdadm.8.in
-index f47012bf..cd4180a1 100644
+index af63c61b..4c9939f6 100644
 --- a/mdadm.8.in
 +++ b/mdadm.8.in
-@@ -638,7 +638,12 @@ contiguous part of the array, and can carry a filesystem of its own that
+@@ -638,9 +638,18 @@ contiguous part of the array, and can carry a filesystem of its own that
  is read from that device alone.  The kernel lists the parts in
  .IR md/columns .
  Data devices may be smaller than the others; the rest of such a part is
@@ -55,9 +55,15 @@ index f47012bf..cd4180a1 100644
 +shows as
 +.BR "Column Sizes" ,
 +and a device added later must cover the part it takes over.
- The array cannot be reshaped or converted to another layout.
+ The array cannot be reshaped or converted to another layout, and needs
+ metadata 1.1 or 1.2.
++An older mdadm that rewrites the superblock of such an array leaves a
++checksum that does not cover the recorded sizes, and the kernel then
++refuses that device until this version rewrites it, for example with
++.BR "\-\-assemble \-\-update=resync" .
  
  When setting the failure mode for level
+ .I faulty,
 diff --git a/mdadm.h b/mdadm.h
 index acf4e7b6..189b2a77 100644
 --- a/mdadm.h
@@ -71,10 +77,10 @@ index acf4e7b6..189b2a77 100644
  extern struct superswitch mbr, gpt;
  
 diff --git a/super1.c b/super1.c
-index 171b8a1b..c3b386fe 100644
+index 171b8a1b..1effc01a 100644
 --- a/super1.c
 +++ b/super1.c
-@@ -69,11 +69,93 @@ static unsigned int calc_bitmap_size(bitmap_super_t *bms, unsigned int boundary)
+@@ -69,11 +69,94 @@ static unsigned int calc_bitmap_size(bitmap_super_t *bms, unsigned int boundary)
  	return bytes;
  }
  
@@ -125,8 +131,9 @@ index 171b8a1b..c3b386fe 100644
 +}
 +
 +/* Growing max_dev moves the column sizes along with the end of dev_roles.
-+ * The roles it adds read as zero, as they did before the table was there,
-+ * and a table that no longer fits is dropped as the kernel drops it.
++ * The roles it adds are unused, as init_super1() and the kernel mark
++ * them, not zero, which is active device 0; a table that no longer fits
++ * is dropped.
 + */
 +static void sb1_set_max_dev(struct mdp_superblock_1 *sb, unsigned int max)
 +{
@@ -140,11 +147,11 @@ index 171b8a1b..c3b386fe 100644
 +	if (!sb1_columns_fit(max, n)) {
 +		sb->feature_map &= ~__cpu_to_le32(MD_FEATURE_COLUMN_SIZES);
 +		memset((char *)sb + 228, 0, sizeof(__u32));
-+		memset(&sb->dev_roles[old_max], 0, 2 * (max - old_max));
++		memset(&sb->dev_roles[old_max], 0xff, 2 * (max - old_max));
 +		return;
 +	}
 +	memmove(sb1_columns(sb), old, n * sizeof(*old));
-+	memset(&sb->dev_roles[old_max], 0, 2 * (max - old_max));
++	memset(&sb->dev_roles[old_max], 0xff, 2 * (max - old_max));
 +}
 +
 +/* Smallest device, in sectors, that some data slot can take. */
@@ -169,7 +176,7 @@ index 171b8a1b..c3b386fe 100644
  	unsigned int *isuper = (unsigned int *)sb;
  
  /* make sure I can count... */
-@@ -422,6 +504,15 @@ static void examine_super1(struct supertype *st, char *homehost)
+@@ -422,6 +505,15 @@ static void examine_super1(struct supertype *st, char *homehost)
  		c = map_num(r6layout, __le32_to_cpu(sb->layout));
  		printf("         Layout : %s\n", c?c:"-unknown-");
  	}
@@ -185,7 +192,7 @@ index 171b8a1b..c3b386fe 100644
  	if (__le32_to_cpu(sb->level) == 10) {
  		int lo = __le32_to_cpu(sb->layout);
  		printf("         Layout :");
-@@ -1206,7 +1297,7 @@ static int update_super1(struct supertype *st, struct mdinfo *info,
+@@ -1206,7 +1298,7 @@ static int update_super1(struct supertype *st, struct mdinfo *info,
  		sb->dev_number = __cpu_to_le32(i);
  
  		if (i == max)
@@ -194,7 +201,7 @@ index 171b8a1b..c3b386fe 100644
  		if (i > max)
  			return -2;
  
-@@ -1242,7 +1333,7 @@ static int update_super1(struct supertype *st, struct mdinfo *info,
+@@ -1242,7 +1334,7 @@ static int update_super1(struct supertype *st, struct mdinfo *info,
  		if (i > max)
  			return -2;
  		if (i == max)
@@ -203,16 +210,32 @@ index 171b8a1b..c3b386fe 100644
  		sb->raid_disks = __cpu_to_le32(info->array.raid_disks);
  		sb->dev_roles[info->disk.number] =
  			__cpu_to_le16(info->disk.raid_disk);
-@@ -1640,7 +1731,7 @@ static int add_to_super1(struct supertype *st, mdu_disk_info_t *dk,
+@@ -1626,6 +1718,13 @@ static int add_to_super1(struct supertype *st, mdu_disk_info_t *dk,
+ 	struct devinfo *di, **dip;
+ 	int dk_state;
  
- 	if (dk->number >= (int)__le32_to_cpu(sb->max_dev) &&
- 	    __le32_to_cpu(sb->max_dev) < MAX_DEVS)
--		sb->max_dev = __cpu_to_le32(dk->number + 1);
++	/* before the role: growing max_dev moves the column sizes from
++	 * where the new role goes, and clears the roles it adds
++	 */
++	if (dk->number >= (int)__le32_to_cpu(sb->max_dev) &&
++	    __le32_to_cpu(sb->max_dev) < MAX_DEVS)
 +		sb1_set_max_dev(sb, dk->number + 1);
++
+ 	dk_state = dk->state & ~(1<<MD_DISK_FAILFAST);
+ 	if ((dk_state & (1<<MD_DISK_ACTIVE)) &&
+ 	    (dk_state & (1<<MD_DISK_SYNC)))/* active, sync */
+@@ -1638,10 +1737,6 @@ static int add_to_super1(struct supertype *st, mdu_disk_info_t *dk,
+ 	else
+ 		*rp = MD_DISK_ROLE_FAULTY;
  
+-	if (dk->number >= (int)__le32_to_cpu(sb->max_dev) &&
+-	    __le32_to_cpu(sb->max_dev) < MAX_DEVS)
+-		sb->max_dev = __cpu_to_le32(dk->number + 1);
+-
  	sb->dev_number = __cpu_to_le32(dk->number);
  	sb->devflags = 0; /* don't copy another disks flags */
-@@ -1718,7 +1809,7 @@ static int store_super1(struct supertype *st, int fd)
+ 	sb->sb_csum = calc_sb_1_csum(sb);
+@@ -1718,7 +1813,7 @@ static int store_super1(struct supertype *st, int fd)
  	if (lseek(fd, sb_offset << 9, 0) < 0LL)
  		return 3;
  
@@ -221,7 +244,7 @@ index 171b8a1b..c3b386fe 100644
  
  	if (awrite(&afd, sb, sbsize) != sbsize)
  		return 4;
-@@ -2243,6 +2334,16 @@ static int load_super1(struct supertype *st, int fd, char *devname)
+@@ -2243,6 +2338,16 @@ static int load_super1(struct supertype *st, int fd, char *devname)
  		free(super);
  		return 2;
  	}
