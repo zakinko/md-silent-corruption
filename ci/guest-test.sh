@@ -170,6 +170,31 @@ takeover_case() {
 	dmesg -c >/dev/null
 }
 
+# A member of an array that has not been started has no personality to
+# honour the pin, and the level may still be changed before it starts.
+inactive_case() {
+	name=read-from-inactive
+	echo "=== $name"
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
+		expect "$name: create array" 1; return; }
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	# one of two members: mdadm leaves the array assembled but not started
+	mdadm --assemble /dev/md0 /dev/vda >/dev/null 2>&1
+	astate=$(cat /sys/block/md0/md/array_state)
+	echo 0 > /sys/block/md0/md/dev-vda/slot 2>/dev/null
+	pin vda 2>/dev/null; rc=$?
+	state=$(cat /sys/block/md0/md/dev-vda/state)
+	echo "  array_state=$astate level=$(cat /sys/block/md0/md/level) slot=$(cat /sys/block/md0/md/dev-vda/slot) pin rc=$rc state=$state"
+	expect "$name: the array is not started" \
+		$([ "$astate" = inactive ]; echo $?)
+	expect "$name: a member of an array not started cannot be pinned" \
+		$([ $rc -ne 0 ] && case $state in (*readfrom*) false ;; esac; echo $?)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb
+	dmesg -c >/dev/null
+}
+
 run_case() {	# name ndisks corrupt(yes|no)
 	name=$1 ndisks=$2 corrupt=$3
 	echo "=== $name"
@@ -261,6 +286,7 @@ run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
 run_case four-way-read-from 4 yes
 takeover_case
+inactive_case
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
