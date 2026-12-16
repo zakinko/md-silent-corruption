@@ -33,11 +33,13 @@ jobs:
         include:
           - name: all-patches
             patches: '*'
-            expect_fail: ''
+            # the patch allocates during the check, so with slab
+            # failures the device cannot be told
+            expect_fail: raid6-one-bad-nomem
           # without the RAID6 patch, nobody is charged on RAID6
           - name: without-raid6-locate
             patches: '000[123]-*'
-            expect_fail: raid6-one-bad
+            expect_fail: raid6-one-bad raid6-one-bad-nomem
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

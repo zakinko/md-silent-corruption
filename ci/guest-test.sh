@@ -82,6 +82,22 @@ log_lines() {	# md [member-name]: per-device mismatch lines logged
 	dmesg | grep -c "md/$pfx:$1: ${2:-[^ ]*}: mismatch at sector"
 }
 
+nomem() {	# on|off: fail every slab allocation of md0's raid6 thread
+	f=/sys/kernel/debug/failslab
+	[ -d $f ] || mount -t debugfs debugfs /sys/kernel/debug
+	for p in /proc/[0-9]*; do
+		[ "$(cat $p/comm 2>/dev/null)" = md0_raid6 ] && pid=${p#/proc/}
+	done
+	if [ "$1" = on ]; then
+		# GFP_NOIO may reclaim, which failslab skips by default
+		echo N > $f/ignore-gfp-wait && echo Y > $f/task-filter &&
+			echo 100 > $f/probability && echo -1 > $f/times &&
+			echo 0 > $f/verbose && echo 1 > /proc/$pid/make-it-fail
+	else
+		echo 0 > /proc/$pid/make-it-fail && echo 0 > $f/probability
+	fi
+}
+
 wipe() {
 	for d in "$@"; do
 		# all of it: a case that leaves bad data (repair without the
@@ -152,7 +168,13 @@ run_case() {	# name ndisks corrupt(yes|no|abc) [level layout]
 		fi
 		;;
 	*)
-		if check_array md0; then
+		case "$name" in *-nomem)
+			expect "$name: slab failures armed on the raid thread" \
+				$(nomem on; echo $?) ;;
+		esac
+		check_array md0; rc=$?
+		case "$name" in *-nomem) nomem off ;; esac
+		if [ $rc -eq 0 ]; then
 			total=$(cat /sys/block/md0/md/mismatch_cnt)
 			echo "array mismatch_cnt=$total"
 			for m in /sys/block/md0/md/dev-*; do
@@ -185,7 +207,7 @@ run_case() {	# name ndisks corrupt(yes|no|abc) [level layout]
 					$([ "$(log_lines md0 $bad)" -eq 1 ] &&
 					 [ "$(log_lines md0)" -eq 2 ]; echo $?)
 				;;
-			raid6-one-bad)
+			raid6-one-bad|raid6-one-bad-nomem)
 				# P and Q rotate, so the bad member holds data in
 				# some stripes and P or Q in others; with zeroed data
 				# every stripe it wrote is wrong, and each one must
@@ -263,6 +285,8 @@ run_case four-way-no-majority-repair 4 abc
 badblock_case two-way-badblock-repair
 run_case raid6-clean r6 no
 run_case raid6-one-bad r6 yes
+# with no memory to be had, the device is still located
+run_case raid6-one-bad-nomem r6 yes
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
