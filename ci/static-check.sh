@@ -10,7 +10,7 @@
 # every patch.
 set -u
 n=${1:?number of patches}
-objs="drivers/md/md.o drivers/md/raid1.o drivers/md/raid10.o drivers/md/raid5.o drivers/md/raid1-10.o"
+objs="drivers/md/md.o drivers/md/raid1.o drivers/md/raid10.o drivers/md/raid5.o"
 out=$PWD/../static
 mkdir -p "$out"
 rc=0
@@ -31,8 +31,13 @@ build() {	# tag make-args...
 	rm -f $objs
 	# shellcheck disable=SC2086
 	make -s -k -j"$(nproc)" "$@" $objs >"$out/$tag.log" 2>&1
+	# a build that stopped early would report no warnings at all
+	for o in $objs; do
+		[ -f "$o" ] || { echo "NOT BUILT: $o ($tag)"; tail -5 "$out/$tag.log"; rc=1; }
+	done
 	grep -E 'warning:|error:' "$out/$tag.log" |
-		grep -E '^drivers/md/|^include/' |
+		sed -E 's|^(\./)+||' |
+		grep -E '^drivers/md/|^include/|^arch/' |
 		sed -E 's/:[0-9]+:[0-9]+:/:/; s/:[0-9]+:/:/' | sort >"$out/$tag.norm"
 }
 
@@ -40,7 +45,9 @@ head=$(git rev-parse HEAD)
 for cc in gcc clang; do
 	if [ $cc = clang ]; then cfg="LLVM=1"; else cfg=""; fi
 	make -s $cfg defconfig
-	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD
+	# W=2 and W=3 warn in common headers; with WERROR the build of
+	# every object stops at the first of them
+	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD -d WERROR
 	# shellcheck disable=SC2086
 	make -s $cfg olddefconfig
 	# shellcheck disable=SC2086
@@ -59,7 +66,8 @@ for cc in gcc clang; do
 				build $cc-$kind-$step $cfg C=2
 			fi
 			cnt=$(wc -l <"$out/$cc-$kind-$step.norm")
-			echo "== $cc $kind step $step ($(git log -1 --format=%s)): $cnt"
+			md=$(grep -c '^drivers/md/' "$out/$cc-$kind-$step.norm")
+			echo "== $cc $kind step $step ($(git log -1 --format=%s)): $cnt, in drivers/md $md"
 			if [ -n "$prev" ]; then
 				new=$(comm -13 "$out/$cc-$kind-$prev.norm" "$out/$cc-$kind-$step.norm")
 				if [ -n "$new" ]; then
@@ -77,13 +85,13 @@ done
 
 if command -v smatch >/dev/null; then
 	make -s defconfig
-	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD
+	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD -d WERROR
 	make -s olddefconfig
 	make -s -j"$(nproc)" prepare >/dev/null
 	for s in 0 $n; do
 		git checkout -q $head~$((n - s))
 		build smatch-$s C=2 CHECK="smatch -p=kernel"
-		echo "== smatch step $s: $(wc -l <"$out/smatch-$s.norm")"
+		echo "== smatch step $s: $(wc -l <"$out/smatch-$s.norm"), in drivers/md $(grep -c '^drivers/md/' "$out/smatch-$s.norm")"
 	done
 	comm -13 "$out/smatch-0.norm" "$out/smatch-$n.norm" | sed 's/^/NEW smatch: /'
 	git checkout -q $head

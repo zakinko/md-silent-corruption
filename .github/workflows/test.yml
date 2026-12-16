@@ -13,6 +13,10 @@ on:
       - 'ci/**'
       - '.github/workflows/test.yml'
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: 'all, or static for the static checks alone'
+        default: all
 
 concurrency:
   group: test-${{ github.ref }}
@@ -20,6 +24,7 @@ concurrency:
 
 jobs:
   qemu:
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs != 'static'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -152,3 +157,9 @@ jobs:
         run: |
           cd linux
           sh ../ci/static-check.sh "$(ls ../patches/*.patch | wc -l)"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: static
+          path: static/
