@@ -33,11 +33,11 @@ jobs:
           # member; the test has to catch that (and readfrom is refused)
           - name: without-repair-fix
             patches: '0001-*'
-            expect_fail: four-way-first-bad-repair four-way-read-from
+            expect_fail: four-way-first-bad-repair four-way-read-from read-from-takeover
           # without the read pinning patch, readfrom is refused
           - name: without-read-from
             patches: '000[123]-*'
-            expect_fail: four-way-read-from
+            expect_fail: four-way-read-from read-from-takeover
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

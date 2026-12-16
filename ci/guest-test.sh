@@ -77,6 +77,10 @@ array_sum() {	# md5 of the 16 MiB written, read through the array, uncached
 	dd if=/dev/md0 bs=64k count=256 iflag=direct 2>/dev/null | md5sum | cut -d" " -f1
 }
 
+array_read() {	# read the 16 MiB through the array, uncached; dd's status
+	dd if=/dev/md0 of=/dev/null bs=64k count=256 iflag=direct 2>/dev/null
+}
+
 pin() {	# member-name|-member-name: write readfrom / -readfrom to its state
 	case $1 in
 	-*) echo -readfrom > /sys/block/md0/md/dev-${1#-}/state ;;
@@ -109,21 +113,61 @@ read_from_case() {
 
 	pin -vdb; rc=$?
 	n=$(cat /sys/block/md0/md/dev-*/state | grep -c readfrom)
-	sum=$(array_sum)
-	echo "  unpinned: rc=$rc pinned=$n md5=$sum"
+	array_read; drc=$?
+	echo "  unpinned: rc=$rc pinned=$n read=$drc"
 	expect "$name: unpinning leaves no member pinned and reads work" \
-		$([ $rc -eq 0 ] && [ "$n" -eq 0 ] && [ -n "$sum" ]; echo $?)
+		$([ $rc -eq 0 ] && [ "$n" -eq 0 ] && [ $drc -eq 0 ]; echo $?)
 
 	# a pinned member that fails is not read; the others serve the read
 	pin vdc; rc=$?
 	mdadm /dev/md0 --fail /dev/vdc >/dev/null 2>&1
-	sum=$(array_sum)
-	echo "  pinned to failed vdc: rc=$rc md5=$sum"
+	array_read; drc=$?
+	echo "  pinned to failed vdc: rc=$rc read=$drc"
 	# md may already have removed vdc from the array, and then there is
 	# nothing to note; show the note if there was one
 	dmesg | grep "cannot serve read" | tail -1
 	expect "$name: pinned member failed, reads fall back" \
-		$([ $rc -eq 0 ] && [ -n "$sum" ]; echo $?)
+		$([ $rc -eq 0 ] && [ $drc -eq 0 ]; echo $?)
+	# once md has taken the failed member out of the array, it is no
+	# longer pinned
+	n=0
+	while [ "$(cat /sys/block/md0/md/dev-vdc/slot)" != none ] && [ $n -lt 10 ]; do
+		n=$((n + 1)); sleep 1
+	done
+	state=$(cat /sys/block/md0/md/dev-vdc/state)
+	echo "  failed vdc: slot=$(cat /sys/block/md0/md/dev-vdc/slot) state=$state"
+	expect "$name: a failed member taken out is not left pinned" \
+		$(case $state in (*readfrom*) echo 1 ;; (*) echo 0 ;; esac)
+
+	# a spare is not part of the array and cannot be pinned
+	mdadm /dev/md0 --remove /dev/vdc >/dev/null 2>&1
+	mdadm --grow /dev/md0 --raid-devices=3 >/dev/null 2>&1
+	wipe /dev/vdc
+	mdadm /dev/md0 --add /dev/vdc >/dev/null 2>&1
+	slot=$(cat /sys/block/md0/md/dev-vdc/slot 2>/dev/null)
+	pin vdc 2>/dev/null; rc=$?
+	echo "  spare vdc: slot=$slot pin rc=$rc state=$(cat /sys/block/md0/md/dev-vdc/state)"
+	expect "$name: a spare cannot be pinned" \
+		$([ "$slot" = none ] && [ $rc -ne 0 ]; echo $?)
+}
+
+# A two-way mirror taken over by raid5 does not keep the pin.
+takeover_case() {
+	name=read-from-takeover
+	echo "=== $name"
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
+		expect "$name: create array" 1; return; }
+	pin vdb; rc=$?
+	echo raid5 > /sys/block/md0/md/level; lrc=$?
+	state=$(cat /sys/block/md0/md/dev-vdb/state)
+	echo "  pin rc=$rc level rc=$lrc level=$(cat /sys/block/md0/md/level) state=$state"
+	expect "$name: raid5 is not left with the pin" \
+		$([ $rc -eq 0 ] && [ $lrc -eq 0 ] &&
+		  case $state in (*readfrom*) false ;; esac; echo $?)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb
+	dmesg -c >/dev/null
 }
 
 run_case() {	# name ndisks corrupt(yes|no)
@@ -216,6 +260,7 @@ run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
 run_case four-way-read-from 4 yes
+takeover_case
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
