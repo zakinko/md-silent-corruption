@@ -47,14 +47,60 @@ reads() {	# disk: read requests completed
 	echo $1
 }
 
+# md/columns: the length of each column, one per line; column i starts
+# at i times component_size.  An earlier form had "start length" lines.
+col_lens() {	# md
+	f=/sys/block/$1/md/columns
+	if [ "$(wc -l < $f)" -gt 1 ]; then
+		cut -d" " -f2 $f
+	else
+		tr ' ' '\n' < $f
+	fi
+}
+
 # dm-linear device per column, named col0, col1, ...
 map_columns() {	# md
-	i=0
-	while read -r start len; do
+	i=0 comp=$(($(cat /sys/block/$1/md/component_size) * 2))
+	for len in $(col_lens $1); do
 		dmsetup create --noudevsync col$i \
-			--table "0 $len linear /dev/$1 $start" || return 1
+			--table "0 $len linear /dev/$1 $((i * comp))" || return 1
 		i=$((i + 1))
-	done < /sys/block/$1/md/columns
+	done
+}
+
+# superblock fields, at byte offsets in the v1.2 superblock 4 KiB in
+sb_get() {	# dev offset: __le32
+	od -An -tu4 -j $((4096 + $2)) -N4 $1 | tr -d ' '
+}
+
+sb_put() {	# dev offset value: __le32
+	printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $(($3 & 255)) \
+		$(($3 >> 8 & 255)) $(($3 >> 16 & 255)) $(($3 >> 24 & 255)))" |
+		dd of=$1 bs=1 seek=$((4096 + $2)) conv=notrunc 2>/dev/null
+}
+
+sb_sum() {	# dev: sign the superblock as calc_sb_1_csum() does
+	fm=$(sb_get $1 8) md=$(sb_get $1 220) nc=$(sb_get $1 228)
+	size=$((256 + 2 * md))
+	[ $((fm & 8192)) -ne 0 ] && size=$(((size + 7) / 8 * 8 + 8 * nc))
+	sb_put $1 216 0
+	t=$(od -An -tu4 -v -j 4096 -N $((size / 4 * 4)) $1 |
+		awk '{ for (i = 1; i <= NF; i++) t += $i } END { printf "%.0f", t }')
+	[ $((size % 4)) -ne 0 ] &&
+		t=$((t + $(od -An -tu2 -j $((4096 + size - 2)) -N2 $1 | tr -d ' ')))
+	sb_put $1 216 $((((t & 4294967295) + (t >> 32)) & 4294967295))
+}
+
+# assemble through sysfs, so that the kernel alone reads the superblocks
+sysfs_start() {	# state dev...: 0 if the array started
+	st=$1; shift
+	echo md0 > /sys/module/md_mod/parameters/new_array 2>/dev/null
+	echo 1.2 > /sys/block/md0/md/metadata_version || return 2
+	for d in "$@"; do
+		cat /sys/block/${d#/dev/}/dev > /sys/block/md0/md/new_dev ||
+			return 3
+	done
+	echo $st > /sys/block/md0/md/array_state
 }
 
 unmap_columns() {
@@ -104,15 +150,13 @@ whole_case() {	# level
 	expect "$name: --detail names the layout" \
 		$(mdadm --detail /dev/md0 | grep -q "Layout : parity-last-disk"; echo $?)
 	comp=$(($(cat /sys/block/md0/md/component_size) * 2))
-	cat /sys/block/md0/md/columns | sed 's/^/  column /'
-	set -- $(sed -n 2p /sys/block/md0/md/columns)
+	col_lens md0 | sed 's/^/  column /'
+	set -- $(col_lens md0)
 	short=$2
 	off=$(cat /sys/block/md0/md/dev-vdb/offset)
 	want=$((($(cat /sys/block/vdb/size) - off) / 128 * 128))
-	expect "$name: column 0 is full size" \
-		$(ok "$(sed -n 1p /sys/block/md0/md/columns)" = "0 $comp")
-	expect "$name: column 1 starts one member in and ends with vdb" \
-		$(ok "$1 $2" = "$comp $want" -a $want -lt $comp)
+	expect "$name: column 0 is full size" $(ok "$1" = "$comp")
+	expect "$name: column 1 ends with vdb" $(ok "$2" = "$want" -a $want -lt $comp)
 
 	map_columns md0 || { expect "$name: map columns" 1; return; }
 	fill 0 && fill 1
@@ -132,9 +176,13 @@ whole_case() {	# level
 		$(ok $((r_vda + r_vdc + r_vdd + r_vde)) -eq 0)
 
 	# past the end of the short column: zeros, and no writing
-	z=$(dd if=/dev/md0 bs=512 skip=$((comp + short)) count=128 2>/dev/null |
-		tr -d '\000' | wc -c)
-	expect "$name: past the short column reads zeros" $(ok "$z" -eq 0)
+	dd if=/dev/md0 of=/run/tail bs=512 skip=$((comp + short)) count=128 \
+		2>/dev/null
+	r=$?
+	n=$(wc -c < /run/tail) z=$(tr -d '\000' < /run/tail | wc -c)
+	echo "  past the short column: dd $r, $n bytes, $z non-zero"
+	expect "$name: past the short column reads zeros" \
+		$(ok $r -eq 0 -a "$n" -eq 65536 -a "$z" -eq 0)
 	dd if=/dev/urandom of=/dev/md0 bs=512 seek=$((comp + short)) count=8 \
 		oflag=direct conv=fsync 2>/dev/null
 	expect "$name: past the short column cannot be written" $(ok $? -ne 0)
@@ -149,8 +197,10 @@ whole_case() {	# level
 
 	# no reshape, layout change or resize
 	for g in --layout=parity-last --chunk=128 --raid-devices=$((n + 1)); do
-		mdadm --grow /dev/md0 $g >/dev/null 2>&1
-		expect "$name: mdadm --grow $g is refused" $(ok $? -ne 0)
+		m=$(mdadm --grow /dev/md0 $g 2>&1)
+		r=$?
+		expect "$name: mdadm --grow $g is refused" $(ok $r -ne 0 -a \
+			-n "$(echo "$m" | grep "Cannot reshape or convert a parity-last-disk array")")
 	done
 	for a in layout=5 chunk_size=131072 component_size=32768; do
 		(echo ${a#*=} > /sys/block/md0/md/${a%%=*}) 2>/dev/null
@@ -276,8 +326,8 @@ short_case() {
 	unmap_columns
 	mdadm --examine /dev/vda | grep "Column Sizes" | sed 's/^ */  /'
 	expect "$name: --examine shows the column sizes" \
-		$(mdadm --examine /dev/vda | grep -q "Column Sizes : $(echo "$cols" |
-			while read -r a b; do printf "%s " $b; done)sectors"; echo $?)
+		$(mdadm --examine /dev/vda | grep -q "Column Sizes : $(col_lens md0 |
+			while read -r b; do printf "%s " $b; done)sectors"; echo $?)
 
 	mdadm /dev/md0 --fail /dev/vdb >/dev/null 2>&1
 	mdadm /dev/md0 --remove /dev/vdb >/dev/null 2>&1
@@ -335,11 +385,207 @@ short_case() {
 	expect "$name: the kernel names the column" \
 		$(dmesg | grep -q "recorded size 1000 of column 1 is out of range"; echo $?)
 	mdadm --stop /dev/md0 >/dev/null 2>&1
+
+	# a chunk-aligned size past the component size is refused too
+	comp=$(($(sb_get /dev/vda 80)))
+	for d in /dev/vda /dev/vdf /dev/vdc; do
+		maxdev=$(sb_get $d 220)
+		at=$(((256 + 2 * maxdev + 7) / 8 * 8 + 8))
+		sb_put $d $at $((comp + 128))
+		sb_put $d $((at + 4)) 0
+		sb_sum $d
+	done
+	dmesg -c >/dev/null
+	mdadm --assemble /dev/md0 /dev/vda /dev/vdf /dev/vdc >/dev/null 2>&1
+	expect "$name: a column size past the component size is refused" \
+		$(dmesg | grep -q "recorded size $((comp + 128)) of column 1 is out of range"; echo $?)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+
+	# more columns than devices: refused when the superblock is read
+	sb_put /dev/vda 228 4
+	sb_sum /dev/vda
+	sysfs_start readonly /dev/vda
+	expect "$name: kernel refuses nr_columns past raid_disks" $(ok $? -eq 3)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
 	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd /dev/vde /dev/vdf /dev/vdg
 	rm -f /run/sum*
 }
 
+# mdadm's copy of the superblock for a device numbered past max_dev: the
+# role is written after max_dev grows, not under it.  A read-only array
+# refuses the add, so the superblock mdadm wrote is the one left.
+manydev_case() {
+	name=add-past-max-dev
+	echo "=== $name"
+	i=0
+	while [ $i -lt 129 ]; do
+		dmsetup create --noudevsync s$i \
+			--table "0 960 linear /dev/vde $((i * 960))" || break
+		i=$((i + 1))
+	done
+	node() { echo /dev/$(dm_node s$1); }
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--layout=parity-last-disk --chunk=64 --metadata=1.2 \
+		--bitmap=none --data-offset=32K $(node 0) $(node 1) $(node 2) ||
+		{ expect "$name: create" 1; }
+	wait_idle md0
+	i=3
+	while [ $i -lt 128 ]; do
+		mdadm /dev/md0 --add $(node $i) >/dev/null 2>&1 || break
+		i=$((i + 1))
+	done
+	expect "$name: 125 spares added" $(ok $i -eq 128)
+	cols=$(mdadm --examine $(node 0) | grep "Column Sizes")
+	mdadm --readonly /dev/md0 >/dev/null 2>&1
+	mdadm /dev/md0 --add $(node 128) >/dev/null 2>&1
+	expect "$name: a read-only array refuses the add" $(ok $? -ne 0)
+	mdadm --examine $(node 128) | grep -E "Device Role|Column Sizes|Device Number|Checksum" |
+		sed 's/^ */  /'
+	expect "$name: device 128 is written as a spare" \
+		$(mdadm --examine $(node 128) | grep -q "Device Role : spare"; echo $?)
+	expect "$name: its column sizes are those of the array" \
+		$(ok "$(mdadm --examine $(node 128) | grep "Column Sizes")" = "$cols")
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	i=0
+	while [ $i -lt 129 ]; do
+		mdadm --zero-superblock $(node $i) 2>/dev/null
+		dmsetup remove --noudevsync s$i
+		i=$((i + 1))
+	done
+	wipe /dev/vde
+}
+
+# a short column replaced by a full-size device: the rebuild does not
+# write the tail, so the column must keep its length after a restart
+wantrepl_case() {
+	name=short-wantrepl
+	echo "=== $name"
+	dd if=/dev/urandom of=/dev/vdd bs=1M 2>/dev/null
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--layout=parity-last-disk --chunk=64 --metadata=1.2 \
+		--bitmap=none /dev/vda /dev/vdb /dev/vdc ||
+		{ expect "$name: create" 1; return; }
+	wait_idle md0
+	comp=$(($(cat /sys/block/md0/md/component_size) * 2))
+	set -- $(col_lens md0)
+	short=$2
+	mdadm /dev/md0 --add /dev/vdd >/dev/null 2>&1
+	mdadm /dev/md0 --replace /dev/vdb --with /dev/vdd >/dev/null 2>&1
+	wait_idle md0
+	echo "  slots: vdb=$(cat /sys/block/md0/md/dev-vdb/slot 2>/dev/null) vdd=$(cat /sys/block/md0/md/dev-vdd/slot 2>/dev/null)"
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	mdadm --assemble /dev/md0 /dev/vda /dev/vdb /dev/vdc /dev/vdd >/dev/null 2>&1
+	z=$(dd if=/dev/md0 bs=512 skip=$((comp + short)) count=128 2>/dev/null |
+		tr -d '\000' | wc -c)
+	expect "$name: past the short column reads zeros after a restart" $(ok "$z" -eq 0)
+	if check_array md0; then
+		expect "$name: check after a restart finds no mismatch" \
+			$(ok "$(cat /sys/block/md0/md/mismatch_cnt)" = 0)
+	else
+		expect "$name: check completes" 1
+	fi
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dd if=/dev/zero of=/dev/vdd bs=1M 2>/dev/null
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+}
+
+# what the kernel and mdadm refuse around the layout
+refuse_case() {
+	name=refuse
+	echo "=== $name"
+	for m in 1.0 0.90; do
+		r=$(mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+			--layout=parity-last-disk --chunk=64 --metadata=$m \
+			--bitmap=none /dev/vda /dev/vdb /dev/vdc 2>&1)
+		expect "$name: mdadm refuses metadata $m" $(ok -n \
+			"$(echo "$r" | grep "parity-last-disk layout needs metadata 1.1 or 1.2")")
+		mdadm --stop /dev/md0 >/dev/null 2>&1
+		wipe /dev/vda /dev/vdb /dev/vdc
+	done
+
+	# two devices: the parity is a copy, but the data device may be
+	# short, and raid1 would read past its end
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=2 \
+		--layout=parity-last-disk --chunk=64 --metadata=1.2 \
+		--bitmap=none --assume-clean /dev/vdb /dev/vdc
+	(echo raid1 > /sys/block/md0/md/level) 2>/dev/null
+	expect "$name: no takeover by raid1" $(ok "$(cat /sys/block/md0/md/level)" = raid5)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vdb /dev/vdc
+
+	# a superblock that records a reshape from layout 40
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--layout=parity-last-disk --chunk=64 --metadata=1.2 \
+		--bitmap=none --assume-clean /dev/vda /dev/vdc /dev/vdd
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	for d in /dev/vda /dev/vdc /dev/vdd; do
+		sb_put $d 8 $(($(sb_get $d 8) | 4))	# RESHAPE_ACTIVE
+		sb_put $d 104 0; sb_put $d 108 0	# reshape_position
+		sb_put $d 100 5; sb_put $d 112 0	# new_level, delta_disks
+		sb_put $d 116 2				# new_layout
+		sb_put $d 120 128			# new_chunk
+		sb_sum $d
+	done
+	dmesg -c >/dev/null
+	sysfs_start readonly /dev/vda /dev/vdc /dev/vdd
+	expect "$name: a recorded reshape from layout 40 is refused" $(ok $? -ne 0)
+	dmesg | grep "md/raid:md0" | sed 's/^/  /' | head -3
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdc /dev/vdd
+
+	# nr_columns set without the feature bit
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--layout=parity-last --chunk=64 --metadata=1.2 \
+		--bitmap=none --assume-clean /dev/vda /dev/vdc /dev/vdd
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	sb_put /dev/vda 228 2
+	sb_sum /dev/vda
+	sysfs_start readonly /dev/vda
+	expect "$name: nr_columns without the feature is refused" $(ok $? -eq 3)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+
+	# a column table on an array of another layout
+	comp=$(sb_get /dev/vdc 80)
+	for d in /dev/vda /dev/vdc /dev/vdd; do
+		at=$(((256 + 2 * $(sb_get $d 220) + 7) / 8 * 8))
+		sb_put $d 8 $(($(sb_get $d 8) | 8192))
+		sb_put $d 228 2
+		sb_put $d $at $comp; sb_put $d $((at + 4)) 0
+		sb_put $d $((at + 8)) $comp; sb_put $d $((at + 12)) 0
+		sb_sum $d
+	done
+	dmesg -c >/dev/null
+	mdadm --assemble /dev/md0 /dev/vda /dev/vdc /dev/vdd >/dev/null 2>&1
+	expect "$name: a column table on layout 2 is refused" \
+		$(ok "$(cat /sys/block/md0/md/array_state 2>/dev/null)" != clean -a \
+			"$(cat /sys/block/md0/md/array_state 2>/dev/null)" != active)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdc /dev/vdd
+
+	# no size
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=3 \
+		--layout=parity-last-disk --chunk=64 --metadata=1.2 \
+		--bitmap=none --assume-clean /dev/vda /dev/vdc /dev/vdd
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	for d in /dev/vda /dev/vdc /dev/vdd; do
+		at=$(((256 + 2 * $(sb_get $d 220) + 7) / 8 * 8))
+		sb_put $d 80 0; sb_put $d 84 0
+		for c in 0 1; do
+			sb_put $d $((at + 8 * c)) 0; sb_put $d $((at + 8 * c + 4)) 0
+		done
+		sb_sum $d
+	done
+	dmesg -c >/dev/null
+	sysfs_start readonly /dev/vda /dev/vdc /dev/vdd
+	expect "$name: an array of size 0 is refused" $(ok $? -ne 0)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	wipe /dev/vda /dev/vdc /dev/vdd
+}
+
 dmesg -n 4
+refuse_case
+manydev_case
+wantrepl_case
 short_case
 whole_case 5
 whole_case 6

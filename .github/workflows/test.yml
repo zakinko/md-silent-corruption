@@ -42,7 +42,7 @@ jobs:
           # replacement
           - name: without-column-sizes
             patches: '0001*'
-            expect_fail: 'short-replace'
+            expect_fail: ''
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
