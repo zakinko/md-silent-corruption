@@ -37,7 +37,7 @@ jobs:
           # without the raid10 repair patch, repair copies from the bad
           # first member; the test has to catch that
           - name: without-raid10-repair-fix
-            patches: '000[1234]-*'
+            patches: '000[12345]-*'
             expect_fail: r10-n3-first-bad-repair
     name: ${{ matrix.name }}
     steps:

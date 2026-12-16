@@ -1,0 +1,104 @@
+From 4d0d4ed45a2510e088e1697bf092e8066aac7fd8 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 16 Dec 2026 20:01:24 +0900
+Subject: [PATCH 4/6] md/raid1-10: share the comparison of resync pages
+
+raid10 is about to compare the copies it reads during check the way
+raid1 does, page by page over the resync pages of two bios.  Move
+raid1's helper to raid1-10.c, next to the other resync page helpers,
+so that both use the same one, and name it after them.
+
+No functional change.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid1-10.c | 20 ++++++++++++++++++++
+ drivers/md/raid1.c    | 27 ++++-----------------------
+ 2 files changed, 24 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/md/raid1-10.c b/drivers/md/raid1-10.c
+index 341a9785e3f2..831ec080e91b 100644
+--- a/drivers/md/raid1-10.c
++++ b/drivers/md/raid1-10.c
+@@ -109,6 +109,26 @@ static void md_bio_reset_resync_pages(struct bio *bio, struct resync_pages *rp,
+ }
+ 
+ 
++/* Whether two resync bios read the same data into their first @vcnt pages. */
++static inline bool resync_bios_equal(struct bio *a, struct bio *b, int vcnt)
++{
++	struct page **apages = get_resync_pages(a)->pages;
++	struct page **bpages = get_resync_pages(b)->pages;
++	struct bio_vec *bi;
++	struct bvec_iter_all iter_all;
++	int j = 0;
++
++	bio_for_each_segment_all(bi, a, iter_all) {
++		if (j >= vcnt)
++			break;
++		if (memcmp(page_address(apages[j]), page_address(bpages[j]),
++			   bi->bv_len))
++			return false;
++		j++;
++	}
++	return true;
++}
++
+ static inline void raid1_submit_write(struct bio *bio)
+ {
+ 	struct md_rdev *rdev = (void *)bio->bi_bdev;
+diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
+index 93798bc8cb93..2d272a2b9fb5 100644
+--- a/drivers/md/raid1.c
++++ b/drivers/md/raid1.c
+@@ -2200,25 +2200,6 @@ static int fix_sync_read_error(struct r1bio *r1_bio)
+ 	return 1;
+ }
+ 
+-static bool r1_sync_bios_equal(struct bio *a, struct bio *b, int vcnt)
+-{
+-	struct page **apages = get_resync_pages(a)->pages;
+-	struct page **bpages = get_resync_pages(b)->pages;
+-	struct bio_vec *bi;
+-	struct bvec_iter_all iter_all;
+-	int j = 0;
+-
+-	bio_for_each_segment_all(bi, a, iter_all) {
+-		if (j >= vcnt)
+-			break;
+-		if (memcmp(page_address(apages[j]), page_address(bpages[j]),
+-			   bi->bv_len))
+-			return false;
+-		j++;
+-	}
+-	return true;
+-}
+-
+ static bool r1_sync_bio_readable(struct r1bio *r1_bio, int i)
+ {
+ 	struct bio *b = r1_bio->bios[i];
+@@ -2234,8 +2215,8 @@ static int r1_sync_agree(struct r1bio *r1_bio, int i, int vcnt)
+ 
+ 	for (k = 0; k < conf->raid_disks * 2; k++)
+ 		if (r1_sync_bio_readable(r1_bio, k) &&
+-		    (k == i || r1_sync_bios_equal(r1_bio->bios[i],
+-						  r1_bio->bios[k], vcnt)))
++		    (k == i || resync_bios_equal(r1_bio->bios[i],
++						 r1_bio->bios[k], vcnt)))
+ 			agree++;
+ 	return agree;
+ }
+@@ -2349,8 +2330,8 @@ static void process_checks(struct r1bio *r1_bio)
+ 			continue;
+ 		if (first < 0) {
+ 			first = i;
+-		} else if (!r1_sync_bios_equal(r1_bio->bios[first],
+-					       r1_bio->bios[i], vcnt)) {
++		} else if (!resync_bios_equal(r1_bio->bios[first],
++					      r1_bio->bios[i], vcnt)) {
+ 			source = account_check_mismatches(r1_bio, vcnt);
+ 			break;
+ 		}
+-- 
+2.54.0 (Apple Git-157)
+

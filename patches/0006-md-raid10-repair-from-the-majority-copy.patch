@@ -1,7 +1,7 @@
-From ba5fd5d068543560cd0960c6b84ceca50909da55 Mon Sep 17 00:00:00 2001
+From 684506983cae41adcfb2bdcb922c6a90960f5d02 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:06:13 +0900
-Subject: [PATCH 5/5] md/raid10: repair from the majority copy
+Subject: [PATCH 6/6] md/raid10: repair from the majority copy
 
 Repair takes the first readable copy as the source, copies it over
 every copy that differs, and does not write the source itself.  When
@@ -23,10 +23,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 23 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index be7080a76e8c..46a993ee574a 100644
+index ce870c67ac80..cd01cdccd862 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
-@@ -2350,17 +2350,21 @@ static int r10_sync_agree(struct r10bio *r10_bio, int i, int vcnt)
+@@ -2328,17 +2328,21 @@ static int r10_sync_agree(struct r10bio *r10_bio, int i, int vcnt)
   *
   * Only the first charge to a device in each check or repair is logged;
   * the rest show in its mismatch_cnt.
@@ -50,7 +50,7 @@ index be7080a76e8c..46a993ee574a 100644
  		agree = r10_sync_agree(r10_bio, i, vcnt);
  		if (agree > best) {
  			best = agree;
-@@ -2377,8 +2381,11 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
+@@ -2355,8 +2359,11 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
  
  		if (!r10_sync_bio_readable(r10_bio, i))
  			continue;
@@ -63,7 +63,7 @@ index be7080a76e8c..46a993ee574a 100644
  		rdev = conf->mirrors[r10_bio->devs[i].devnum].rdev;
  		if (atomic64_add_return(r10_bio->sectors, &rdev->mismatches) ==
  		    r10_bio->sectors)
-@@ -2388,6 +2395,7 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
+@@ -2366,6 +2373,7 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
  				majority ? "" : ", cannot tell which copy is correct",
  				rdev->bdev);
  	}
@@ -71,7 +71,7 @@ index be7080a76e8c..46a993ee574a 100644
  }
  
  /*
-@@ -2409,7 +2417,7 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
+@@ -2387,7 +2395,7 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
  static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
  {
  	struct r10conf *conf = mddev->private;
@@ -80,10 +80,10 @@ index be7080a76e8c..46a993ee574a 100644
  	struct bio *tbio, *fbio;
  	int vcnt;
  	struct page **tpages, **fpages;
-@@ -2433,11 +2441,21 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
- 			if (!r10_sync_bios_equal(r10_bio->devs[first].bio,
- 						 r10_bio->devs[i].bio, vcnt,
- 						 r10_bio->sectors)) {
+@@ -2410,11 +2418,21 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
+ 				continue;
+ 			if (!resync_bios_equal(r10_bio->devs[first].bio,
+ 					       r10_bio->devs[i].bio, vcnt)) {
 -				account_check_mismatches(r10_bio, vcnt);
 +				source = account_check_mismatches(r10_bio, vcnt);
  				break;

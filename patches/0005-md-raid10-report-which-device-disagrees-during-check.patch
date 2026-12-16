@@ -1,7 +1,7 @@
-From b4d12a0a62cee3f5bbc6644d9b385b862c37eb63 Mon Sep 17 00:00:00 2001
+From 26d5403f9068b0045db93eaf62bc4f19f63954cd Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:06:03 +0900
-Subject: [PATCH 4/5] md/raid10: report which device disagrees during check
+Subject: [PATCH 5/6] md/raid10: report which device disagrees during check
 
 A check of a RAID10 array compares every readable copy of a block with
 the first one and adds to the array-wide mismatch_cnt when they
@@ -18,9 +18,9 @@ in a check or repair is logged with the device and its sector.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst |   7 +-
- drivers/md/raid10.c              | 113 ++++++++++++++++++++++++++++++-
- 2 files changed, 115 insertions(+), 5 deletions(-)
+ Documentation/admin-guide/md.rst |  7 +--
+ drivers/md/raid10.c              | 90 +++++++++++++++++++++++++++++++-
+ 2 files changed, 92 insertions(+), 5 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index c218b1ac2994..45ee2d7390b0 100644
@@ -41,34 +41,13 @@ index c218b1ac2994..45ee2d7390b0 100644
  	to tell which copy is correct.  So with three or more copies, of
  	which all but one agree, a device which keeps returning wrong
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 8a3bfd0421d3..be7080a76e8c 100644
+index 8a3bfd0421d3..ce870c67ac80 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
-@@ -2294,6 +2294,102 @@ static void end_sync_write(struct bio *bio)
+@@ -2294,6 +2294,80 @@ static void end_sync_write(struct bio *bio)
  	end_sync_request(r10_bio);
  }
  
-+static bool r10_sync_bios_equal(struct bio *a, struct bio *b, int vcnt,
-+				int sectors)
-+{
-+	struct page **apages = get_resync_pages(a)->pages;
-+	struct page **bpages = get_resync_pages(b)->pages;
-+	int j;
-+
-+	/* All vec entries are PAGE_SIZE */
-+	for (j = 0; j < vcnt; j++) {
-+		int len = PAGE_SIZE;
-+
-+		if (sectors < (len / 512))
-+			len = sectors * 512;
-+		if (memcmp(page_address(apages[j]), page_address(bpages[j]),
-+			   len))
-+			return false;
-+		sectors -= len / 512;
-+	}
-+	return true;
-+}
-+
 +static bool r10_sync_bio_readable(struct r10bio *r10_bio, int i)
 +{
 +	struct bio *b = r10_bio->devs[i].bio;
@@ -84,9 +63,8 @@ index 8a3bfd0421d3..be7080a76e8c 100644
 +
 +	for (k = 0; k < conf->copies; k++)
 +		if (r10_sync_bio_readable(r10_bio, k) &&
-+		    (k == i || r10_sync_bios_equal(r10_bio->devs[i].bio,
-+						   r10_bio->devs[k].bio, vcnt,
-+						   r10_bio->sectors)))
++		    (k == i || resync_bios_equal(r10_bio->devs[i].bio,
++						 r10_bio->devs[k].bio, vcnt)))
 +			agree++;
 +	return agree;
 +}
@@ -147,7 +125,7 @@ index 8a3bfd0421d3..be7080a76e8c 100644
  /*
   * Note: sync and recover and handled very differently for raid10
   * This code is for resync.
-@@ -2329,11 +2425,24 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
+@@ -2329,11 +2403,23 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
  		goto done;
  
  	first = i;
@@ -157,9 +135,8 @@ index 8a3bfd0421d3..be7080a76e8c 100644
 +		for (i = first + 1; i < conf->copies; i++) {
 +			if (!r10_sync_bio_readable(r10_bio, i))
 +				continue;
-+			if (!r10_sync_bios_equal(r10_bio->devs[first].bio,
-+						 r10_bio->devs[i].bio, vcnt,
-+						 r10_bio->sectors)) {
++			if (!resync_bios_equal(r10_bio->devs[first].bio,
++					       r10_bio->devs[i].bio, vcnt)) {
 +				account_check_mismatches(r10_bio, vcnt);
 +				break;
 +			}
