@@ -1,4 +1,4 @@
-From e5c3e51d06bf19847ff8ac80c77b1067132c9f01 Mon Sep 17 00:00:00 2001
+From 24ec906593457b02307d4d4b4b5d3d8485d7fd7c Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:20:21 +0900
 Subject: [PATCH 3/3] md/raid5: add left-symmetric layouts with skewed parity
@@ -21,7 +21,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  2 files changed, 56 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 29d4f57e4b54..81355f0e43f0 100644
+index 29d4f57e4b54..35520e6bb393 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
 @@ -3063,6 +3063,16 @@ sector_t raid5_compute_sector(struct r5conf *conf, sector_t r_sector,
@@ -33,7 +33,7 @@ index 29d4f57e4b54..81355f0e43f0 100644
 +			 * keep parity on device 0
 +			 */
 +			pd_idx = data_disks - (int)sector_div(stripe2,
-+					raid_disks + algorithm_skew(algorithm));
++				(u32)(raid_disks + algorithm_skew(algorithm)));
 +			if (pd_idx < 0)
 +				pd_idx = 0;
 +			*dd_idx = (pd_idx + 1 + *dd_idx) % raid_disks;
