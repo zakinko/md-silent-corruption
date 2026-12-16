@@ -1,7 +1,7 @@
-From 7912546bcb0ed62b9ab8c179277ffafcb417b106 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 14 Dec 2026 17:19:45 +0900
-Subject: [PATCH] md/raid5: show whether discard reaches the members
+Subject: [PATCH 5/7] md/raid5: show whether discard reaches the members
 
 Since 90573092673c ("md/raid5: validate discard support at request
 time") a raid5 array advertises an unlimited discard size whether or
@@ -20,28 +20,28 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  2 files changed, 26 insertions(+)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index d0abc6355cfd..4e31cfd2d61a 100644
+index a388b456ae24..945ca0ea2ac2 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -822,6 +822,13 @@ These currently include:
+@@ -824,6 +824,13 @@ These currently include:
    ppl_write_hint
        NVMe stream ID to be set for each PPL write request.
  
 +  discard_supported (currently raid5 only)
 +      1 if discard requests are passed to the members, 0 if they are
-+      completed without reaching them.  The array advertises discard either way; it is passed
-+      on only when the raid456 parameter devices_handle_discard_safely
-+      was set when the array was started and every member can discard
-+      a whole stripe.
++      completed without reaching them.  The array advertises discard
++      either way; it is passed on only when the raid456 parameter
++      devices_handle_discard_safely was set when the array was started
++      and every member can discard a whole stripe.
 +
    seq_read_size (currently raid1 only)
        Bytes read sequentially from one mirror before the next read of
        the run goes to an idle mirror instead, a multiple of 512.  Only
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index d52adf81065a..5e31de2a3039 100644
+index 29d4f57e4b54..6a236124808b 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -7436,6 +7436,24 @@ raid5_group_thread_cnt = __ATTR(group_thread_cnt, S_IRUGO | S_IWUSR,
+@@ -7540,6 +7540,24 @@ raid5_group_thread_cnt = __ATTR(group_thread_cnt, S_IRUGO | S_IWUSR,
  				raid5_show_group_thread_cnt,
  				raid5_store_group_thread_cnt);
  
@@ -66,7 +66,7 @@ index d52adf81065a..5e31de2a3039 100644
  static struct attribute *raid5_attrs[] =  {
  	&raid5_stripecache_size.attr,
  	&raid5_stripecache_active.attr,
-@@ -7446,6 +7464,7 @@ static struct attribute *raid5_attrs[] =  {
+@@ -7550,6 +7568,7 @@ static struct attribute *raid5_attrs[] =  {
  	&raid5_stripe_size.attr,
  	&r5c_journal_mode.attr,
  	&ppl_write_hint.attr,

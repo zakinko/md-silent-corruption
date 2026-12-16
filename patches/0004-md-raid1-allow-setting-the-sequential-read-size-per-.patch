@@ -1,7 +1,8 @@
-From 854962acd642e192db229cca5669b8e74ebc9521 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:09:44 +0900
-Subject: [PATCH] md/raid1: allow setting the sequential read size per array
+Subject: [PATCH 4/7] md/raid1: allow setting the sequential read size per
+ array
 
 read_balance() keeps a sequential read on one mirror until the run
 reaches the member's io_opt, and only then lets an idle mirror take
@@ -24,10 +25,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  3 files changed, 83 insertions(+), 3 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..d0abc6355cfd 100644
+index c218b1ac2994..a388b456ae24 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -821,3 +821,10 @@ These currently include:
+@@ -823,3 +823,10 @@ These currently include:
  
    ppl_write_hint
        NVMe stream ID to be set for each PPL write request.
@@ -39,7 +40,7 @@ index 5387433ec729..d0abc6355cfd 100644
 +      member's optimal I/O size (queue/optimal_io_size), and keeps
 +      reading from the same mirror if that is 0 too.
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 7b8b58f6b0c5..c774386b16a8 100644
+index 2be443621be1..fd80d7853f62 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -738,18 +738,21 @@ static bool is_sequential(struct r1conf *conf, int disk, struct r1bio *r1_bio)
@@ -67,8 +68,8 @@ index 7b8b58f6b0c5..c774386b16a8 100644
  	seq_start = READ_ONCE(mirror->seq_start);
  	next_seq_sect = READ_ONCE(mirror->next_seq_sect);
  	return opt_iosize > 0 && seq_start != MaxSector &&
-@@ -3270,6 +3273,63 @@ static int raid1_set_limits(struct mddev *mddev)
- 	return queue_limits_set(mddev->gendisk->queue, &lim);
+@@ -3300,6 +3303,63 @@ static int raid1_max_disks(void)
+ 		(2 * max(sizeof(struct resync_pages), sizeof(struct raid1_info)));
  }
  
 +static ssize_t
@@ -131,7 +132,7 @@ index 7b8b58f6b0c5..c774386b16a8 100644
  static int raid1_run(struct mddev *mddev)
  {
  	struct r1conf *conf;
-@@ -3344,6 +3404,13 @@ static int raid1_run(struct mddev *mddev)
+@@ -3377,6 +3437,13 @@ static int raid1_run(struct mddev *mddev)
  	mddev->private = conf;
  	set_bit(MD_FAILFAST_SUPPORTED, &mddev->flags);
  
@@ -145,7 +146,7 @@ index 7b8b58f6b0c5..c774386b16a8 100644
  	md_set_array_sectors(mddev, raid1_size(mddev, 0, 0));
  
  	ret = md_integrity_register(mddev);
-@@ -3365,6 +3432,7 @@ static void raid1_free(struct mddev *mddev, void *priv)
+@@ -3398,6 +3465,7 @@ static void raid1_free(struct mddev *mddev, void *priv)
  	kfree(conf->barrier);
  	bioset_exit(&conf->bio_split);
  	kfree(conf);
@@ -154,10 +155,10 @@ index 7b8b58f6b0c5..c774386b16a8 100644
  
  static int raid1_resize(struct mddev *mddev, sector_t sectors)
 diff --git a/drivers/md/raid1.h b/drivers/md/raid1.h
-index c98d43a7ae99..cb5afe736e14 100644
+index 1342c44dd5b2..22107c264881 100644
 --- a/drivers/md/raid1.h
 +++ b/drivers/md/raid1.h
-@@ -56,6 +56,11 @@ struct r1conf {
+@@ -59,6 +59,11 @@ struct r1conf {
  						 */
  	int			raid_disks;
  	int			nonrot_disks;

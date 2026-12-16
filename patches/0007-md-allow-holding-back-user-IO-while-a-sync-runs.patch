@@ -1,7 +1,7 @@
-From dab0a642f6c203f14cb50d6693cfb91d87054b78 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 14 Dec 2026 23:36:21 +0900
-Subject: [PATCH 6/6] md: allow holding back user IO while a sync runs
+Subject: [PATCH 7/7] md: allow holding back user IO while a sync runs
 
 md_do_sync() treats sync_speed_min as a floor it guarantees, and above
 it only ever slows itself for user IO.  On an array that is never idle
@@ -25,10 +25,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  3 files changed, 116 insertions(+), 6 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 4e31cfd2d61a..00cc1a7022dc 100644
+index 945ca0ea2ac2..d28187bbb1ee 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -757,6 +757,15 @@ also have
+@@ -759,6 +759,15 @@ also have
       followed by ``(local)`` or ``(system)`` depending on whether it is
       a locally set or system-wide value.
  
@@ -45,7 +45,7 @@ index 4e31cfd2d61a..00cc1a7022dc 100644
       This shows the number of sectors that have been completed of
       whatever the current sync_action is, followed by the number of
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index a6b5c32c4554..75bfdd7a4b7a 100644
+index 5a4095d04fbb..3bc5d809defd 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
 @@ -440,6 +440,52 @@ check_suspended:
@@ -109,7 +109,7 @@ index a6b5c32c4554..75bfdd7a4b7a 100644
  	md_handle_request(mddev, bio);
  }
  
-@@ -5506,6 +5553,55 @@ sync_io_depth_store(struct mddev *mddev, const char *buf, size_t len)
+@@ -5653,6 +5700,55 @@ sync_io_depth_store(struct mddev *mddev, const char *buf, size_t len)
  static struct md_sysfs_entry md_sync_io_depth =
  __ATTR_RW(sync_io_depth);
  
@@ -165,7 +165,7 @@ index a6b5c32c4554..75bfdd7a4b7a 100644
  static ssize_t
  degraded_show(struct mddev *mddev, char *page)
  {
-@@ -5546,14 +5642,9 @@ __ATTR(sync_force_parallel, S_IRUGO|S_IWUSR,
+@@ -5693,14 +5789,9 @@ __ATTR(sync_force_parallel, S_IRUGO|S_IWUSR,
  static ssize_t
  sync_speed_show(struct mddev *mddev, char *page)
  {
@@ -181,7 +181,7 @@ index a6b5c32c4554..75bfdd7a4b7a 100644
  }
  
  static struct md_sysfs_entry md_sync_speed = __ATTR_RO(sync_speed);
-@@ -6123,6 +6214,8 @@ static struct attribute *md_redundancy_attrs[] = {
+@@ -6270,6 +6361,8 @@ static struct attribute *md_redundancy_attrs[] = {
  	&md_sync_min.attr,
  	&md_sync_max.attr,
  	&md_sync_io_depth.attr,
@@ -190,7 +190,7 @@ index a6b5c32c4554..75bfdd7a4b7a 100644
  	&md_sync_speed.attr,
  	&md_sync_force_parallel.attr,
  	&md_sync_completed.attr,
-@@ -7053,6 +7146,7 @@ static void md_clean(struct mddev *mddev)
+@@ -7199,6 +7292,7 @@ static void md_clean(struct mddev *mddev)
  	atomic64_set(&mddev->resync_mismatches, 0);
  	mddev->suspend_lo = mddev->suspend_hi = 0;
  	mddev->sync_speed_min = mddev->sync_speed_max = 0;
