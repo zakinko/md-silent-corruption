@@ -1,7 +1,7 @@
-From f56f70a899a40603d267d68a9ca9c1618ce449d3 Mon Sep 17 00:00:00 2001
+From 385c6b7ffb96806e4b60d8f5a93d1914e2e0306f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:48:28 +0900
-Subject: [PATCH 3/6] md/raid1: factor out the end of one device's part of a
+Subject: [PATCH 4/7] md/raid1: factor out the end of one device's part of a
  write
 
 raid1_end_write_request() handles the completion of the write to one
@@ -19,7 +19,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 47 insertions(+), 39 deletions(-)
 
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 7b8b58f6b0c5..0478e6407691 100644
+index 2be443621be1..4f7f83bb5467 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -466,16 +466,59 @@ static void r1_bio_write_done(struct r1bio *r1_bio)

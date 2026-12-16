@@ -1,7 +1,7 @@
-From 98abcd0e384a53220d4cca3197d57f5a80eb83f4 Mon Sep 17 00:00:00 2001
+From 42c5fe9182a6b57dde16b81fcb6905eb5a7a858b Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Sun, 13 Dec 2026 15:48:38 +0900
-Subject: [PATCH 4/6] md/raid1: optionally read back sampled writes and compare
+Date: Thu, 17 Dec 2026 04:48:51 +0900
+Subject: [PATCH 5/7] md/raid1: optionally read back sampled writes and compare
 
 A drive can store wrong data without reporting an error.  check finds
 the damage later, and with three or more copies can say which device
@@ -21,41 +21,43 @@ The read and the comparison are done in md core, by md_verify_queue()
 from a workqueue, so that other levels can use them; the personality is
 called back when they are done.  The device's part of the request is not
 finished until then: raid1_write_leg_done(), split out in the previous
-patch, runs after the comparison.  That keeps the data valid without
-copying it.  Without write-behind the master bio is not completed while
-any device is still in progress; with write-behind the comparison is
-made against the write-behind copy, which is freed only when the whole
-r1bio is.  The r1bio also keeps its barrier, bitmap bits, device
-reference and serialization range until then, so resync cannot run over
-the range and a following write to the same range cannot reach the
-device first.  A write-behind device is counted in behind_remaining
-until its read-back is done, so the master bio is still returned as soon
-as the other devices are finished.
+patch, runs after the comparison.  The r1bio keeps its barrier, bitmap
+bits, device reference and serialization range until then, so resync
+cannot run over the range and a following write to the same range
+cannot reach the device first.  A write-behind device is counted in
+behind_remaining until its read-back is done, so the master bio is
+still returned as soon as the other devices are finished.
 
-The data must not change while it is in flight, or the comparison
-reports a difference that the device did not cause, so the array
-requires stable pages while write_verify is set.  Whatever cannot be
-allocated without sleeping in the completion, or with GFP_NOIO in the
-workqueue, is not verified; a read error is left to the read path.
-The read can be answered from the drive's own cache, so corruption on
-the way from the cache to the media is not seen.
+The devices are given a private copy of the data, made when the write
+is sampled, and the read-back is compared with that copy, or with the
+write-behind copy where there is one.  Comparing with the submitter's
+pages would charge a device with a mismatch whenever the pages change in
+flight, which O_DIRECT allows and which stable pages cannot prevent for
+a file system mounted before write_verify was set, since the file system
+reads that flag only at mount.  The clones are still made from the
+master bio, so integrity, encryption context, cgroup and priority are
+kept, and only their bio_vecs point at the copy.  A write larger than
+BIO_MAX_VECS pages, or one whose copy or read buffers cannot be
+allocated with GFP_NOIO and __GFP_NORETRY, is not verified; a read error
+is left to the read path.  The read can be answered from the drive's own
+cache, so corruption on the way from the cache to the media is not seen.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst |  21 ++++
- drivers/md/md.c                  | 187 +++++++++++++++++++++++++++++++
- drivers/md/md.h                  |  29 +++++
- drivers/md/raid1.c               |  61 +++++++++-
- drivers/md/raid1.h               |   2 +
- 5 files changed, 298 insertions(+), 2 deletions(-)
+ Documentation/admin-guide/md.rst |  24 ++++
+ drivers/md/md.c                  | 227 +++++++++++++++++++++++++++++++
+ drivers/md/md.h                  |  53 ++++++++
+ drivers/md/raid1.c               |  78 ++++++++++-
+ drivers/md/raid1.h               |   8 ++
+ 5 files changed, 388 insertions(+), 2 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..a29d3d43bac8 100644
+index c218b1ac2994..c2274e3ab051 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -597,6 +597,10 @@ Each directory contains:
- 	``check``, ``repair`` or ``resync`` and is not stored in the
- 	metadata.
+@@ -599,6 +599,10 @@ Each directory contains:
+ 	wrong.  The value is reset at the start of each ``check``,
+ 	``repair`` or ``resync`` and is not stored in the metadata.
  
 +	With ``md/write_verify`` set, sectors that read back from this
 +	device differently from what was just written to it are added
@@ -64,7 +66,7 @@ index 5387433ec729..a29d3d43bac8 100644
        slot
          This gives the role that the device has in the array.  It will
  	either be ``none`` if the device is not active in the array
-@@ -735,6 +739,23 @@ also have
+@@ -737,6 +741,26 @@ also have
        than sectors, this may be larger than the number of actual errors
        by a factor of the number of sectors in a page.
  
@@ -81,18 +83,21 @@ index 5387433ec729..a29d3d43bac8 100644
 +      the drive's own cache does not show corruption that happens on
 +      the way to the media.
 +
-+      ``0``, the default, disables it.  While enabled, the array
-+      requires stable pages, and a sampled write is not completed until
-+      it has been read back, except from write-behind devices.
++      ``0``, the default, disables it.  A sampled write is written from
++      a copy of its data, so that pages changed by the submitter while
++      in flight are not taken for corruption, and is not completed until
++      it has been read back, except from write-behind devices.  A write
++      that cannot be copied, because it is larger than ``BIO_MAX_VECS``
++      pages or memory is short, is not verified.
 +
     bitmap_set_bits
        If the array has a write-intent bitmap, then writing to this
        attribute can set bits in the bitmap, indicating that a resync
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index a6b5c32c4554..aad2a654ecaa 100644
+index 5a4095d04fbb..e4f9b147fef7 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -6008,6 +6008,183 @@ static struct md_sysfs_entry md_serialize_policy =
+@@ -6155,6 +6155,223 @@ static struct md_sysfs_entry md_serialize_policy =
  __ATTR(serialize_policy, S_IRUGO | S_IWUSR, serialize_policy_show,
         serialize_policy_store);
  
@@ -150,12 +155,13 @@ index a6b5c32c4554..aad2a654ecaa 100644
 +	struct page **pages;
 +	struct bio *bio;
 +
-+	pages = kcalloc(nr, sizeof(*pages), GFP_NOIO | __GFP_NOWARN);
-+	bio = bio_kmalloc(nr, GFP_NOIO | __GFP_NOWARN);
++	pages = kcalloc(nr, sizeof(*pages), GFP_NOIO | __GFP_NORETRY |
++			__GFP_NOWARN);
++	bio = bio_kmalloc(nr, GFP_NOIO | __GFP_NORETRY | __GFP_NOWARN);
 +	if (!pages || !bio)
 +		goto out;
 +	for (i = 0; i < nr; i++) {
-+		pages[i] = alloc_page(GFP_NOIO | __GFP_NOWARN);
++		pages[i] = alloc_page(GFP_NOIO | __GFP_NORETRY | __GFP_NOWARN);
 +		if (!pages[i])
 +			goto out;
 +	}
@@ -212,6 +218,66 @@ index a6b5c32c4554..aad2a654ecaa 100644
 +}
 +EXPORT_SYMBOL_GPL(md_verify_queue);
 +
++/*
++ * Copy the data of @bio for a sampled write.  Return NULL if it is larger
++ * than BIO_MAX_VECS pages or memory is short; the write is then not
++ * verified.
++ */
++struct md_verify_copy *md_verify_copy_alloc(struct bio *bio)
++{
++	unsigned int size = bio->bi_iter.bi_size;
++	unsigned int nr = DIV_ROUND_UP(size, PAGE_SIZE);
++	gfp_t gfp = GFP_NOIO | __GFP_NORETRY | __GFP_NOWARN;
++	struct md_verify_copy *c;
++	struct bvec_iter iter;
++	struct bio_vec bv;
++	unsigned int done = 0;
++
++	if (nr > BIO_MAX_VECS)
++		return NULL;
++	c = kmalloc(struct_size(c, bvecs, nr), gfp);
++	if (!c)
++		return NULL;
++	c->size = size;
++	for (c->nr = 0; c->nr < nr; c->nr++) {
++		struct page *page = alloc_page(gfp);
++
++		if (!page) {
++			md_verify_copy_free(c);
++			return NULL;
++		}
++		bvec_set_page(&c->bvecs[c->nr], page,
++			      min_t(unsigned int, size - (c->nr << PAGE_SHIFT),
++				    PAGE_SIZE), 0);
++	}
++
++	bio_for_each_segment(bv, bio, iter) {
++		while (bv.bv_len) {
++			unsigned int off = offset_in_page(done);
++			unsigned int len = min(bv.bv_len,
++					       (unsigned int)PAGE_SIZE - off);
++
++			memcpy_from_page(page_address(c->bvecs[done >> PAGE_SHIFT].bv_page) + off,
++					 bv.bv_page, bv.bv_offset, len);
++			bv.bv_offset += len;
++			bv.bv_len -= len;
++			done += len;
++		}
++	}
++	return c;
++}
++EXPORT_SYMBOL_GPL(md_verify_copy_alloc);
++
++void md_verify_copy_free(struct md_verify_copy *c)
++{
++	unsigned int i;
++
++	for (i = 0; i < c->nr; i++)
++		__free_page(c->bvecs[i].bv_page);
++	kfree(c);
++}
++EXPORT_SYMBOL_GPL(md_verify_copy_free);
++
 +static bool write_verify_supported(struct mddev *mddev)
 +{
 +	return mddev->pers && mddev->pers->head.id == ID_RAID1;
@@ -226,16 +292,11 @@ index a6b5c32c4554..aad2a654ecaa 100644
 +
 +/*
 + * Read back 1 in every write_verify writes from each member that took
-+ * them and compare with what was written; 0 disables it.  The data must
-+ * not change while it is being written and verified, so the array asks
-+ * for stable pages while verification is enabled.
++ * them and compare with what was written; 0 disables it.
 + */
 +static ssize_t
 +write_verify_store(struct mddev *mddev, const char *buf, size_t len)
 +{
-+	struct request_queue *q;
-+	struct queue_limits lim;
-+	struct md_rdev *rdev;
 +	unsigned int n;
 +	int err;
 +
@@ -243,30 +304,14 @@ index a6b5c32c4554..aad2a654ecaa 100644
 +	if (err)
 +		return err;
 +
-+	err = mddev_suspend_and_lock(mddev);
++	err = mddev_lock(mddev);
 +	if (err)
 +		return err;
-+	if (!write_verify_supported(mddev)) {
-+		pr_err("md: write_verify is not supported for this level\n");
-+		err = -EINVAL;
-+		goto unlock;
-+	}
-+
-+	q = mddev->gendisk->queue;
-+	lim = queue_limits_start_update(q);
-+	if (n) {
-+		lim.features |= BLK_FEAT_STABLE_WRITES;
-+	} else {
-+		lim.features &= ~BLK_FEAT_STABLE_WRITES;
-+		rdev_for_each(rdev, mddev)
-+			if (rdev->bdev && bdev_stable_writes(rdev->bdev))
-+				lim.features |= BLK_FEAT_STABLE_WRITES;
-+	}
-+	err = queue_limits_commit_update(q, &lim);
-+	if (!err)
++	if (write_verify_supported(mddev))
 +		WRITE_ONCE(mddev->write_verify, n);
-+unlock:
-+	mddev_unlock_and_resume(mddev);
++	else
++		err = -EINVAL;
++	mddev_unlock(mddev);
 +	return err ?: len;
 +}
 +
@@ -276,7 +321,7 @@ index a6b5c32c4554..aad2a654ecaa 100644
  static int mddev_set_logical_block_size(struct mddev *mddev,
  				unsigned int lbs)
  {
-@@ -6111,6 +6288,7 @@ static struct attribute *md_default_attrs[] = {
+@@ -6258,6 +6475,7 @@ static struct attribute *md_default_attrs[] = {
  	&md_consistency_policy.attr,
  	&md_fail_last_dev.attr,
  	&md_serialize_policy.attr,
@@ -284,7 +329,7 @@ index a6b5c32c4554..aad2a654ecaa 100644
  	&md_logical_block_size.attr,
  	NULL,
  };
-@@ -7052,6 +7230,7 @@ static void md_clean(struct mddev *mddev)
+@@ -7198,6 +7416,7 @@ static void md_clean(struct mddev *mddev)
  	mddev->curr_resync = MD_RESYNC_NONE;
  	atomic64_set(&mddev->resync_mismatches, 0);
  	mddev->suspend_lo = mddev->suspend_hi = 0;
@@ -292,7 +337,7 @@ index a6b5c32c4554..aad2a654ecaa 100644
  	mddev->sync_speed_min = mddev->sync_speed_max = 0;
  	mddev->recovery = 0;
  	mddev->in_sync = 0;
-@@ -10808,6 +10987,11 @@ static int __init md_init(void)
+@@ -10984,6 +11203,11 @@ static int __init md_init(void)
  	if (!md_misc_wq)
  		goto err_misc_wq;
  
@@ -304,7 +349,7 @@ index a6b5c32c4554..aad2a654ecaa 100644
  	ret = __register_blkdev(MD_MAJOR, "md", md_probe);
  	if (ret < 0)
  		goto err_md;
-@@ -10826,6 +11010,8 @@ static int __init md_init(void)
+@@ -11002,6 +11226,8 @@ static int __init md_init(void)
  err_mdp:
  	unregister_blkdev(MD_MAJOR, "md");
  err_md:
@@ -313,7 +358,7 @@ index a6b5c32c4554..aad2a654ecaa 100644
  	destroy_workqueue(md_misc_wq);
  err_misc_wq:
  	md_llbitmap_exit();
-@@ -11135,6 +11321,7 @@ static __exit void md_exit(void)
+@@ -11310,6 +11536,7 @@ static __exit void md_exit(void)
  	}
  	spin_unlock(&all_mddevs_lock);
  
@@ -322,7 +367,7 @@ index a6b5c32c4554..aad2a654ecaa 100644
  	md_bitmap_exit();
  }
 diff --git a/drivers/md/md.h b/drivers/md/md.h
-index 324ed441d856..b3ea3715b375 100644
+index 324ed441d856..dde4acd0916a 100644
 --- a/drivers/md/md.h
 +++ b/drivers/md/md.h
 @@ -500,6 +500,10 @@ struct mddev {
@@ -336,7 +381,7 @@ index 324ed441d856..b3ea3715b375 100644
  	/* allow user-space to request suspension of IO to regions of the array */
  	sector_t			suspend_lo;
  	sector_t			suspend_hi;
-@@ -1081,6 +1085,31 @@ static inline bool raid_is_456(struct mddev *mddev)
+@@ -1081,6 +1085,55 @@ static inline bool raid_is_456(struct mddev *mddev)
  	       mddev->level == ID_RAID6;
  }
  
@@ -351,11 +396,35 @@ index 324ed441d856..b3ea3715b375 100644
 +	const struct bio_vec	*bvecs;
 +	struct bvec_iter	iter;
 +	sector_t		dev_sector;	/* including data_offset */
-+	sector_t		sector;		/* in the array, for the log */
++	sector_t		sector;		/* without data_offset, for the log */
 +	void			(*done)(struct md_verify *v);
 +};
 +
 +void md_verify_queue(struct md_verify *v);
++
++/*
++ * A private copy of the data of a sampled write.  The submitter's pages
++ * can change while they are being written, for instance under O_DIRECT or
++ * where the file system did not ask for stable pages, so the devices are
++ * given this copy and the read-back is compared with it.
++ */
++struct md_verify_copy {
++	unsigned int		size;
++	unsigned int		nr;
++	struct bio_vec		bvecs[];
++};
++
++struct md_verify_copy *md_verify_copy_alloc(struct bio *bio);
++void md_verify_copy_free(struct md_verify_copy *c);
++
++/* Make @clone, a clone of the master bio, write the data from @c instead. */
++static inline void md_verify_copy_set(struct bio *clone,
++				      struct md_verify_copy *c)
++{
++	clone->bi_io_vec = c->bvecs;
++	clone->bi_iter.bi_idx = 0;
++	clone->bi_iter.bi_bvec_done = 0;
++}
 +
 +/* Whether this write should be read back and compared, see write_verify. */
 +static inline bool md_write_verify_sample(struct mddev *mddev)
@@ -369,10 +438,21 @@ index 324ed441d856..b3ea3715b375 100644
  		sector_t sector)
  {
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 0478e6407691..4e7b3a7bf536 100644
+index 4f7f83bb5467..f55b5f1ddd27 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
-@@ -467,7 +467,8 @@ static void r1_bio_write_done(struct r1bio *r1_bio)
+@@ -444,6 +444,10 @@ static void close_write(struct r1bio *r1_bio)
+ 		bio_put(r1_bio->behind_master_bio);
+ 		r1_bio->behind_master_bio = NULL;
+ 	}
++	if (r1_bio->verify_copy) {
++		md_verify_copy_free(r1_bio->verify_copy);
++		r1_bio->verify_copy = NULL;
++	}
+ 
+ 	if (test_bit(R1BIO_BehindIO, &r1_bio->state))
+ 		mddev->bitmap_ops->end_behind_write(mddev);
+@@ -467,7 +471,8 @@ static void r1_bio_write_done(struct r1bio *r1_bio)
  }
  
  /*
@@ -382,7 +462,7 @@ index 0478e6407691..4e7b3a7bf536 100644
   */
  static void raid1_write_leg_done(struct r1bio *r1_bio, struct md_rdev *rdev,
  				 bool dec_pending)
-@@ -512,6 +513,50 @@ static void raid1_write_leg_done(struct r1bio *r1_bio, struct md_rdev *rdev,
+@@ -512,6 +517,55 @@ static void raid1_write_leg_done(struct r1bio *r1_bio, struct md_rdev *rdev,
  	r1_bio_write_done(r1_bio);
  }
  
@@ -402,17 +482,15 @@ index 0478e6407691..4e7b3a7bf536 100644
 +
 +/*
 + * Read back what a device was just given and compare it with the data,
-+ * before the device's part of the write is finished.  The data is still
-+ * held then: the write-behind copy, if there is one, is not freed and
-+ * otherwise the master bio is not completed until every device is done
-+ * with the r1bio.  Holding the r1bio also keeps the barrier and the
++ * before the device's part of the write is finished.  The data is the
++ * write-behind copy or the copy made for verification, both of which are
++ * freed only with the r1bio.  Holding the r1bio also keeps the barrier and the
 + * bitmap bits for the range, so resync cannot run under the read, and
 + * the serialization range, so a following write cannot get there first.
 + */
 +static bool raid1_start_verify(struct r1bio *r1_bio, struct md_rdev *rdev,
 +			       bool dec_pending)
 +{
-+	struct bio *src = r1_bio->behind_master_bio ?: r1_bio->master_bio;
 +	struct raid1_verify *rv;
 +
 +	rv = kmalloc_obj(*rv, GFP_ATOMIC | __GFP_NOWARN);
@@ -421,8 +499,15 @@ index 0478e6407691..4e7b3a7bf536 100644
 +	rv->r1_bio = r1_bio;
 +	rv->dec_pending = dec_pending;
 +	rv->v.rdev = rdev;
-+	rv->v.bvecs = src->bi_io_vec;
-+	rv->v.iter = src->bi_iter;
++	if (r1_bio->behind_master_bio) {
++		rv->v.bvecs = r1_bio->behind_master_bio->bi_io_vec;
++		rv->v.iter = r1_bio->behind_master_bio->bi_iter;
++	} else {
++		rv->v.bvecs = r1_bio->verify_copy->bvecs;
++		rv->v.iter = (struct bvec_iter) {
++			.bi_size = r1_bio->verify_copy->size,
++		};
++	}
 +	rv->v.dev_sector = r1_bio->sector + rdev->data_offset;
 +	rv->v.sector = r1_bio->sector;
 +	rv->v.done = raid1_verify_done;
@@ -433,7 +518,7 @@ index 0478e6407691..4e7b3a7bf536 100644
  static void raid1_end_write_request(struct bio *bio)
  {
  	struct r1bio *r1_bio = bio->bi_private;
-@@ -519,6 +564,7 @@ static void raid1_end_write_request(struct bio *bio)
+@@ -519,6 +573,7 @@ static void raid1_end_write_request(struct bio *bio)
  	struct bio *to_put = NULL;
  	int mirror = find_bio_disk(r1_bio, bio);
  	struct md_rdev *rdev = conf->mirrors[mirror].rdev;
@@ -441,7 +526,7 @@ index 0478e6407691..4e7b3a7bf536 100644
  	bool ignore_error = !raid1_should_handle_error(bio) ||
  		(bio->bi_status && bio_op(bio) == REQ_OP_DISCARD);
  
-@@ -579,7 +625,14 @@ static void raid1_end_write_request(struct bio *bio)
+@@ -579,7 +634,14 @@ static void raid1_end_write_request(struct bio *bio)
  		}
  	}
  
@@ -457,7 +542,7 @@ index 0478e6407691..4e7b3a7bf536 100644
  	if (to_put)
  		bio_put(to_put);
  }
-@@ -1587,6 +1640,8 @@ static bool raid1_write_request(struct mddev *mddev, struct bio *bio,
+@@ -1587,6 +1649,8 @@ static bool raid1_write_request(struct mddev *mddev, struct bio *bio,
  	r1_bio->master_bio = bio;
  	atomic_set(&r1_bio->remaining, 1);
  	atomic_set(&r1_bio->behind_remaining, 0);
@@ -466,20 +551,55 @@ index 0478e6407691..4e7b3a7bf536 100644
  
  	first_clone = 1;
  
-@@ -3272,6 +3327,8 @@ static int raid1_set_limits(struct mddev *mddev)
- 	lim.logical_block_size = mddev->logical_block_size;
- 	lim.features |= BLK_FEAT_ATOMIC_WRITES;
- 	lim.features |= BLK_FEAT_PCI_P2PDMA;
-+	if (READ_ONCE(mddev->write_verify))
-+		lim.features |= BLK_FEAT_STABLE_WRITES;
- 	err = mddev_stack_rdev_limits(mddev, &lim, MDDEV_STACK_INTEGRITY);
- 	if (err)
- 		return err;
+@@ -1599,6 +1663,12 @@ static bool raid1_write_request(struct mddev *mddev, struct bio *bio,
+ 		if (first_clone) {
+ 			if (write_behind)
+ 				raid1_start_write_behind(mddev, r1_bio, bio);
++			if (test_bit(R1BIO_Verify, &r1_bio->state) &&
++			    !r1_bio->behind_master_bio) {
++				r1_bio->verify_copy = md_verify_copy_alloc(bio);
++				if (!r1_bio->verify_copy)
++					clear_bit(R1BIO_Verify, &r1_bio->state);
++			}
+ 			first_clone = 0;
+ 		}
+ 
+@@ -1613,6 +1683,8 @@ static bool raid1_write_request(struct mddev *mddev, struct bio *bio,
+ 		} else {
+ 			mbio = bio_alloc_clone(rdev->bdev, bio, GFP_NOIO,
+ 					       &mddev->bio_set);
++			if (r1_bio->verify_copy)
++				md_verify_copy_set(mbio, r1_bio->verify_copy);
+ 
+ 			if (test_bit(MD_SERIALIZE_POLICY, &mddev->flags))
+ 				wait_for_serialization(rdev, r1_bio);
+@@ -2617,6 +2689,8 @@ static void narrow_write_error(struct r1bio *r1_bio, int i)
+ 		} else {
+ 			wbio = bio_alloc_clone(rdev->bdev, r1_bio->master_bio,
+ 					       GFP_NOIO, &mddev->bio_set);
++			if (r1_bio->verify_copy)
++				md_verify_copy_set(wbio, r1_bio->verify_copy);
+ 		}
+ 
+ 		wbio->bi_opf = REQ_OP_WRITE;
 diff --git a/drivers/md/raid1.h b/drivers/md/raid1.h
-index c98d43a7ae99..585d3a491f24 100644
+index 1342c44dd5b2..03f91536cc86 100644
 --- a/drivers/md/raid1.h
 +++ b/drivers/md/raid1.h
-@@ -184,6 +184,8 @@ enum r1bio_state {
+@@ -154,6 +154,12 @@ struct r1bio {
+ 	 */
+ 	struct bio		*behind_master_bio;
+ 
++	/*
++	 * When R1BIO_Verify is set without R1BIO_BehindIO, the copy of the
++	 * data that is written and then compared with what is read back.
++	 */
++	struct md_verify_copy	*verify_copy;
++
+ 	/*
+ 	 * if the IO is in WRITE direction, then multiple bios are used.
+ 	 * We choose the number when they are allocated.
+@@ -187,6 +193,8 @@ enum r1bio_state {
  	R1BIO_MadeGood,
  	R1BIO_WriteError,
  	R1BIO_FailFast,

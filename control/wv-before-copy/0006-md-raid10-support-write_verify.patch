@@ -1,7 +1,7 @@
-From 7e0a80fbd9dd15b46bc977d0fdd14ec33ad02a2c Mon Sep 17 00:00:00 2001
+From 859d751011c226cbdb823d7119bac06a5776936c Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 14 Dec 2026 17:21:43 +0900
-Subject: [PATCH 5/6] md/raid10: support write_verify
+Subject: [PATCH 6/7] md/raid10: support write_verify
 
 Let write_verify sample RAID10 writes as it does RAID1 writes.  After a
 device, or its replacement, completes its copy of a sampled write, the
@@ -23,10 +23,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  4 files changed, 63 insertions(+), 2 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index a29d3d43bac8..22e0cb94c754 100644
+index 08bbdb9947d7..7f04cbe978d1 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -740,7 +740,7 @@ also have
+@@ -742,7 +742,7 @@ also have
        by a factor of the number of sectors in a page.
  
     write_verify
@@ -36,10 +36,10 @@ index a29d3d43bac8..22e0cb94c754 100644
        compared with the data that was written.  Sectors that differ
        are added to that device's ``mismatch_cnt`` and logged, rate
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index aad2a654ecaa..e4a274cd8bbd 100644
+index 6413a6ffc91d..255360828fa1 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -6126,7 +6126,8 @@ EXPORT_SYMBOL_GPL(md_verify_queue);
+@@ -6273,7 +6273,8 @@ EXPORT_SYMBOL_GPL(md_verify_queue);
  
  static bool write_verify_supported(struct mddev *mddev)
  {
@@ -50,7 +50,7 @@ index aad2a654ecaa..e4a274cd8bbd 100644
  
  static ssize_t write_verify_show(struct mddev *mddev, char *page)
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 066c43154497..47974a30bfce 100644
+index 8a3bfd0421d3..3d01accaf00f 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
 @@ -465,6 +465,54 @@ static void one_write_done(struct r10bio *r10_bio)
@@ -128,7 +128,7 @@ index 066c43154497..47974a30bfce 100644
  	if (to_put)
  		bio_put(to_put);
  }
-@@ -1450,6 +1504,8 @@ static bool raid10_write_request(struct mddev *mddev, struct bio *bio,
+@@ -1452,6 +1506,8 @@ static bool raid10_write_request(struct mddev *mddev, struct bio *bio,
  	md_account_bio(mddev, &bio);
  	r10_bio->master_bio = bio;
  	atomic_set(&r10_bio->remaining, 1);

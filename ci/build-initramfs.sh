@@ -24,6 +24,7 @@ for b in "$(command -v mdadm)" "$(command -v dmsetup)"; do
 done
 
 cp "$here/guest-test.sh" "$root/guest-test.sh"
+gcc -static -O2 -pthread -o "$root/bin/flipw" "$here/flipw.c"
 cat > "$root/init" <<'EOF'
 #!/bin/sh
 export PATH=/sbin:/bin

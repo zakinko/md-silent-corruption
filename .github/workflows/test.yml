@@ -13,6 +13,10 @@ on:
       - 'ci/**'
       - '.github/workflows/test.yml'
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: 'all, or static for the static checks alone'
+        default: all
 
 concurrency:
   group: test-${{ github.ref }}
@@ -20,6 +24,7 @@ concurrency:
 
 jobs:
   qemu:
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs != 'static'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -29,31 +34,25 @@ jobs:
           - name: all-patches
             patches: '*'
             expect_fail: ''
-          # without the repair patch, repair copies from the bad first
-          # member; the test has to catch that
-          - name: without-repair-fix
-            patches: '0001-*'
-            expect_fail: >-
-              four-way-first-bad-repair wv-two-way-clean wv-two-way-one-bad
-              wv-sampled-two-way-one-bad wv-write-behind-one-bad
-              wv-raid10-n2-one-bad wv-raid10-n3-one-bad wv-raid5-clean
-              wv-raid5-one-bad wv-raid5-skip-copy-one-bad wv-raid6-one-bad
-          # with write_verify for raid1 only, raid10 and raid456 do not
-          # charge the bad member
-          - name: raid1-write-verify-only
-            patches: '000[1-4]-*'
-            expect_fail: >-
-              wv-raid10-n2-one-bad wv-raid10-n3-one-bad wv-raid5-clean
-              wv-raid5-one-bad wv-raid5-skip-copy-one-bad wv-raid6-one-bad
-          # without write_verify, a bad member of a two-way mirror is not
-          # charged as it is written
+          # the series as it was, comparing with the submitter's pages:
+          # pages changed in flight under O_DIRECT are charged to good
+          # members of RAID1 and RAID10; the test has to catch that
+          - name: before-copy
+            dir: control/wv-before-copy
+            patches: '*'
+            expect_fail: wv-two-way-changing-pages wv-raid10-n2-changing-pages
+          # without write_verify, a bad member is not charged as it is
+          # written
           - name: without-write-verify
-            patches: '000[12]-*'
+            patches: '000[1-4]-*'
             expect_fail: >-
               wv-two-way-clean wv-two-way-one-bad
               wv-sampled-two-way-one-bad wv-write-behind-one-bad
-              wv-raid10-n2-one-bad wv-raid10-n3-one-bad wv-raid5-clean
-              wv-raid5-one-bad wv-raid5-skip-copy-one-bad wv-raid6-one-bad
+              wv-two-way-changing-pages
+              wv-raid10-n2-one-bad wv-raid10-n3-one-bad
+              wv-raid10-n2-changing-pages wv-raid5-clean
+              wv-raid5-one-bad wv-raid5-skip-copy-one-bad
+              wv-raid5-changing-pages wv-raid6-one-bad
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -69,16 +68,26 @@ jobs:
       - name: Fetch upstream at the pinned base
         run: |
           base=$(cat ci/BASE)
+          # ci/BASE_REPO, if present, names another tree and the branch
+          # that holds the base, for trees that do not serve a bare commit
+          repo=https://github.com/torvalds/linux.git ref=$base
+          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
           git init -q linux
           cd linux
-          git remote add origin https://github.com/torvalds/linux.git
-          git fetch -q --depth 1 origin "$base"
-          git checkout -q FETCH_HEAD
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$ref"
+          # the branch moves on; deepen until the pinned base is there
+          n=0
+          until git cat-file -e "$base^{commit}" 2>/dev/null; do
+            n=$((n + 1)); [ $n -gt 10 ] && { echo "base $base not found"; exit 1; }
+            git fetch -q --deepen 100 origin "$ref"
+          done
+          git checkout -q "$base"
 
       - name: Apply patches
         run: |
           cd linux
-          set -- ../patches/${{ matrix.patches }}.patch
+          set -- ../${{ matrix.dir || 'patches' }}/${{ matrix.patches }}.patch
           git -c user.name=ci -c user.email=ci@localhost am -q "$@"
           git log --oneline -n $#
 
@@ -111,3 +120,61 @@ jobs:
         with:
           name: guest-log-${{ matrix.name }}
           path: guest.log
+
+  static:
+    # W=123 with gcc and clang, sparse, smatch and checkpatch over each
+    # step of the series; only on request, as it builds the md objects
+    # many times over
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev \
+            clang lld llvm sparse codespell \
+            libsqlite3-dev sqlite3 libdbd-sqlite3-perl libtry-tiny-perl
+
+      - name: Build smatch
+        continue-on-error: true
+        run: |
+          git clone -q --depth 1 https://repo.or.cz/smatch.git "$RUNNER_TEMP/smatch"
+          make -s -C "$RUNNER_TEMP/smatch" -j"$(nproc)"
+          echo "$RUNNER_TEMP/smatch" >> "$GITHUB_PATH"
+
+      - name: Fetch upstream at the pinned base
+        run: |
+          base=$(cat ci/BASE)
+          repo=https://github.com/torvalds/linux.git ref=$base
+          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
+          git init -q linux
+          cd linux
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$ref"
+          # the branch moves on; deepen until the pinned base is there
+          n=0
+          until git cat-file -e "$base^{commit}" 2>/dev/null; do
+            n=$((n + 1)); [ $n -gt 10 ] && { echo "base $base not found"; exit 1; }
+            git fetch -q --deepen 100 origin "$ref"
+          done
+          git checkout -q "$base"
+
+      - name: Apply patches
+        run: |
+          cd linux
+          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
+
+      - name: Static checks
+        run: |
+          cd linux
+          sh ../ci/static-check.sh "$(ls ../patches/*.patch | wc -l)"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: static
+          path: static/

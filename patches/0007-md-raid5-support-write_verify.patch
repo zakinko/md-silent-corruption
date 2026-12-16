@@ -1,7 +1,7 @@
-From 18f8ad3eacabd8043484194cd5aebeb54bfe6bd7 Mon Sep 17 00:00:00 2001
+From 74d368560b4010c982d160df34883139b4fa9f8f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Mon, 14 Dec 2026 17:22:37 +0900
-Subject: [PATCH 6/6] md/raid5: support write_verify
+Date: Thu, 17 Dec 2026 04:49:59 +0900
+Subject: [PATCH 7/7] md/raid5: support write_verify
 
 Parity says that a stripe is inconsistent, never which device made it
 so.  Let write_verify sample RAID4/5/6 writes, so that a device that
@@ -17,24 +17,25 @@ skip_copy, where the page belongs to the bio being written, the bio is
 not returned.  The tail of raid5_end_write_request() moves into
 raid5_write_dev_done() so that it can run after the comparison.
 
-Nothing changes for stable pages: the stripe cache holds a copy of the
-data, and skip_copy already asks for stable pages.  PPL writes its log
-before the members are written and does not interfere.  The write-back
-journal writes members from its own state machine and is not sampled.
-In a degraded array, only the devices that are written are verified.
+Unlike RAID1 and RAID10, no copy is made: the stripe cache already holds
+one, and skip_copy already asks for stable pages.  PPL writes its log
+before the members are written and does not interfere.  The journal, in
+either mode, writes members from its own state machine, so an array with
+a journal is not sampled.  In a degraded array, only the devices that
+are written are verified.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst | 29 ++++++----
- drivers/md/md.c                  | 12 ++++-
+ Documentation/admin-guide/md.rst | 34 +++++++-----
+ drivers/md/md.c                  |  3 +-
  drivers/md/raid5.c               | 91 ++++++++++++++++++++++++++++----
- 3 files changed, 109 insertions(+), 23 deletions(-)
+ 3 files changed, 102 insertions(+), 26 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 22e0cb94c754..1ede64ed2f57 100644
+index d67bc62a1dc2..015ec11e5696 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -740,21 +740,28 @@ also have
+@@ -742,24 +742,30 @@ also have
        by a factor of the number of sectors in a page.
  
     write_verify
@@ -60,25 +61,30 @@ index 22e0cb94c754..1ede64ed2f57 100644
        the drive's own cache does not show corruption that happens on
        the way to the media.
  
--      ``0``, the default, disables it.  While enabled, the array
--      requires stable pages, and a sampled write is not completed until
--      it has been read back, except from write-behind devices.
-+      ``0``, the default, disables it.  While enabled, a RAID1 or
-+      RAID10 array requires stable pages, and a sampled write is not
-+      completed until it has been read back, except from write-behind
-+      devices.  RAID4/5/6 keeps the device locked in the stripe until
-+      its page has been read back; it needs no stable pages of its own,
-+      as the stripe cache holds a copy of the data unless ``skip_copy``
-+      is set, which requires stable pages already.  Writes made by the
-+      journal are not verified.
+-      ``0``, the default, disables it.  A sampled write is written from
+-      a copy of its data, so that pages changed by the submitter while
+-      in flight are not taken for corruption, and is not completed until
+-      it has been read back, except from write-behind devices.  A write
+-      that cannot be copied, because it is larger than ``BIO_MAX_VECS``
+-      pages or memory is short, is not verified.
++      ``0``, the default, disables it.  On RAID1 and RAID10 a sampled
++      write is written from a copy of its data, so that pages changed
++      by the submitter while in flight are not taken for corruption,
++      and is not completed until it has been read back, except from
++      write-behind devices.  A write that cannot be copied, because it
++      is larger than ``BIO_MAX_VECS`` pages or memory is short, is not
++      verified.  RAID4/5/6 already writes from its stripe cache, or
++      from stable pages with ``skip_copy``, and keeps the device locked
++      in the stripe until its page has been read back.  A RAID4/5/6
++      array with a journal is not verified.
  
     bitmap_set_bits
        If the array has a write-intent bitmap, then writing to this
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index e4a274cd8bbd..1df5b4eee7ac 100644
+index d4213e9f7001..e4f2db8b7777 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -6127,7 +6127,8 @@ EXPORT_SYMBOL_GPL(md_verify_queue);
+@@ -6335,7 +6335,8 @@ EXPORT_SYMBOL_GPL(md_verify_copy_free);
  static bool write_verify_supported(struct mddev *mddev)
  {
  	return mddev->pers && (mddev->pers->head.id == ID_RAID1 ||
@@ -88,27 +94,11 @@ index e4a274cd8bbd..1df5b4eee7ac 100644
  }
  
  static ssize_t write_verify_show(struct mddev *mddev, char *page)
-@@ -6165,6 +6166,15 @@ write_verify_store(struct mddev *mddev, const char *buf, size_t len)
- 		goto unlock;
- 	}
- 
-+	/*
-+	 * raid456 writes from its stripe cache, which holds a copy of the data
-+	 * unless skip_copy is set, and skip_copy already asks for stable pages.
-+	 */
-+	if (raid_is_456(mddev)) {
-+		WRITE_ONCE(mddev->write_verify, n);
-+		goto unlock;
-+	}
-+
- 	q = mddev->gendisk->queue;
- 	lim = queue_limits_start_update(q);
- 	if (n) {
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index d52adf81065a..eb556bc0b287 100644
+index 29d4f57e4b54..35068dbbecc8 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -2878,6 +2878,80 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2889,6 +2889,80 @@ static void raid5_end_read_request(struct bio * bi)
  	raid5_release_stripe(sh);
  }
  
@@ -189,7 +179,7 @@ index d52adf81065a..eb556bc0b287 100644
  static void raid5_end_write_request(struct bio *bi)
  {
  	struct stripe_head *sh = bi->bi_private;
-@@ -2933,19 +3007,14 @@ static void raid5_end_write_request(struct bio *bi)
+@@ -2944,19 +3018,14 @@ static void raid5_end_write_request(struct bio *bi)
  				set_bit(R5_ReWrite, &sh->dev[i].flags);
  		}
  	}
