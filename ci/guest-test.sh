@@ -342,33 +342,42 @@ events_sync_result() {
 	dmesg -c >/dev/null
 }
 
-# An array made through new_array outlives a stop (hold_active), so the
-# next array on the same device inherits the old struct mddev; a result
-# left from before the stop would then be reported for an array that has
-# run nothing.
+# An array made through new_array as md_NAME outlives a stop: its
+# hold_active is UNTIL_STOP, which md_clean() keeps under
+# legacy_async_del_gendisk, so the next array on md_ev is built in the
+# same struct mddev.  mdadm will not name such a device, so the array is
+# put together through sysfs, without metadata.
+ev_build() {
+	md=/sys/block/md_ev/md
+	echo none > $md/metadata_version
+	echo raid1 > $md/level
+	echo 2 > $md/raid_disks
+	for d in vda vdb; do cat /sys/block/$d/dev > $md/new_dev; done
+	echo 0 > $md/dev-vda/slot
+	echo 1 > $md/dev-vdb/slot
+	echo 16384 > $md/component_size
+	echo none > $md/resync_start
+	echo active > $md/array_state
+	[ "$(cat $md/array_state)" != clear ]
+}
+
 events_sync_result_reset() {
 	echo "=== events: last_sync_result after the array is stopped"
-	echo md_ev > /sys/module/md_mod/parameters/new_array 2>/dev/null
-	mkdir -p /dev/md
-	[ -b /dev/md_ev ] || mknod /dev/md_ev b \
-		$(tr : ' ' < /sys/block/md_ev/dev) 2>/dev/null
-	ln -sf ../md_ev /dev/md/md_ev
-	mdadm --create /dev/md/md_ev --run --quiet --level=1 --raid-devices=2 \
-		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
-		expect "events: create new_array array" 1; return; }
-	echo "  array: $(cat /sys/block/md_ev/md/array_state 2>&1)"
+	echo md_ev > /sys/module/md_mod/parameters/new_array
+	ev_build || { expect "events: build md_ev" 1; return; }
+	echo "  built: $(cat $md/array_state) $(cat $md/dev-*/state | tr '\n' ' ')"
 	check_array md_ev check
-	echo "  after check: $(result md_ev)"
-	mdadm --stop /dev/md/md_ev >/dev/null 2>&1
+	r=$(result md_ev); echo "  after check: $r"
+	expect "events-control: check on md_ev reports completed" \
+		$([ "$r" = completed ]; echo $?)
+	echo clear > $md/array_state
 	expect "events-control: md_ev outlives the stop" \
 		$([ -d /sys/block/md_ev/md ]; echo $?)
-	mdadm --create /dev/md/md_ev --run --quiet --level=1 --raid-devices=2 \
-		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
-		expect "events: re-create new_array array" 1; return; }
-	r=$(result md_ev); echo "  re-created: $r"
-	expect "events: a re-created array reports none" \
+	ev_build || { expect "events: rebuild md_ev" 1; return; }
+	r=$(result md_ev); echo "  rebuilt: $r"
+	expect "events: a rebuilt array reports none" \
 		$([ "$r" = none ]; echo $?)
-	mdadm --stop /dev/md/md_ev >/dev/null 2>&1
+	echo clear > $md/array_state
 	wipe /dev/vda /dev/vdb
 	dmesg -c >/dev/null
 }
