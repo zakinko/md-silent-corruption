@@ -1,7 +1,7 @@
-From 6611cf0c37ee8697da63810cc253dd21966cc277 Mon Sep 17 00:00:00 2001
+From 42a02560cf923694807d844e917a6dc243350e6a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:06:03 +0900
-Subject: [PATCH 3/4] md/raid10: report which device disagrees during check
+Subject: [PATCH 4/5] md/raid10: report which device disagrees during check
 
 A check of a RAID10 array compares every readable copy of a block with
 the first one and adds to the array-wide mismatch_cnt when they
@@ -11,36 +11,40 @@ to point at the bad member is already in memory.
 
 Do as raid1 does: when a copy differs from the first during a
 requested check or repair, compare the readable copies with each
-other, charge the devices outside a strict majority group to
-dev-*/mismatch_cnt, or every readable device when there is no majority,
-and log each charge, rate limited, with the device and its sector.
+other, and charge the devices outside a group of identical copies that
+is larger than any other to dev-*/mismatch_cnt, or every readable
+device when there is no such group.  The first charge to each device
+in a check or repair is logged with the device and its sector.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst |   4 +-
- drivers/md/raid10.c              | 109 ++++++++++++++++++++++++++++++-
- 2 files changed, 109 insertions(+), 4 deletions(-)
+ Documentation/admin-guide/md.rst |   7 +-
+ drivers/md/raid10.c              | 113 ++++++++++++++++++++++++++++++-
+ 2 files changed, 115 insertions(+), 5 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..af31308de388 100644
+index c218b1ac2994..45ee2d7390b0 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -587,8 +587,8 @@ Each directory contains:
+@@ -587,9 +587,10 @@ Each directory contains:
  
        mismatch_cnt
  	The number of sectors, during the last ``check`` or ``repair``
 -	of a RAID1 array, in which this device disagreed with the other
 -	copies.  When one set of identical copies outnumbers every other,
+-	only the devices outside it are counted; with two copies, or a
 +	of a RAID1 or RAID10 array, in which this device disagreed with
-+	the other copies.  When one set of identical copies outnumbers every other,
- 	only the devices outside it are counted; with two copies, or a
++	the other copies.  When one set of identical copies outnumbers
++	every other, only the devices outside it are counted; with two
++	copies, or a
  	tie, every device that took part is counted, as there is no way
- 	to tell which copy is correct.  A device which keeps returning
+ 	to tell which copy is correct.  So with three or more copies, of
+ 	which all but one agree, a device which keeps returning wrong
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 066c43154497..005e9ece3e20 100644
+index 68f42cad32a5..5097b1de1f16 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
-@@ -2292,6 +2292,98 @@ static void end_sync_write(struct bio *bio)
+@@ -2292,6 +2292,102 @@ static void end_sync_write(struct bio *bio)
  	end_sync_request(r10_bio);
  }
  
@@ -97,6 +101,9 @@ index 066c43154497..005e9ece3e20 100644
 + * there is no way to tell which is right, so every readable device is
 + * charged.  Copies that failed to read are left to the read error
 + * accounting.
++ *
++ * Only the first charge to a device in each check or repair is logged;
++ * the rest show in its mismatch_cnt.
 + */
 +static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
 +{
@@ -127,19 +134,20 @@ index 066c43154497..005e9ece3e20 100644
 +		if (majority && r10_sync_agree(r10_bio, i, vcnt) == best)
 +			continue;
 +		rdev = conf->mirrors[r10_bio->devs[i].devnum].rdev;
-+		atomic64_add(r10_bio->sectors, &rdev->mismatches);
-+		pr_warn_ratelimited("md/raid10:%s: %pg: mismatch at sector %llu (%d sectors)%s\n",
-+				    mdname(mddev), rdev->bdev,
-+				    (unsigned long long)r10_bio->devs[i].addr,
-+				    r10_bio->sectors,
-+				    majority ? "" : ", cannot tell which copy is correct");
++		if (atomic64_add_return(r10_bio->sectors, &rdev->mismatches) ==
++		    r10_bio->sectors)
++			pr_warn("md/raid10:%s: %pg: mismatch at sector %llu%s, further mismatches are counted in dev-%pg/mismatch_cnt\n",
++				mdname(mddev), rdev->bdev,
++				(unsigned long long)r10_bio->devs[i].addr,
++				majority ? "" : ", cannot tell which copy is correct",
++				rdev->bdev);
 +	}
 +}
 +
  /*
   * Note: sync and recover and handled very differently for raid10
   * This code is for resync.
-@@ -2327,12 +2419,25 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
+@@ -2327,12 +2423,25 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
  		goto done;
  
  	first = i;
