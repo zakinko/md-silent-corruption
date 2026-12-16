@@ -157,37 +157,69 @@ run_case() {	# name ndisks corrupt(yes|no)
 # raid5/raid6: a member whose reads fail at a few places and whose
 # rewrite of those places succeeds, as a drive that remaps sectors does.
 # dm-dust fails reads of the listed 4 KiB blocks and forgets a block once
-# it is written.  Each block costs one correction during check; once the
-# corrections pass the array's max_read_errors the member is failed.
-run_rerr_case() {	# name level nbad max
-	name=$1 level=$2 nbad=$3 max=$4
+# it is written.  Each block costs one correction; once the corrections
+# pass the array's max_read_errors the member is failed.
+#
+# how: check  - the errors are met by a check;
+#      read   - by reading the array, with 64 KiB chunks and the bad
+#               blocks in rows where the member holds data;
+#      ro     - the same reads with the array read-only: nothing is
+#               rewritten, so nothing is counted.
+run_rerr_case() {	# name level nbad max how
+	name=$1 level=$2 nbad=$3 max=$4 how=${5:-check}
 	echo "=== $name"
 	case $level in
 	5) dev=/dev/vdc members="/dev/vda /dev/vdb" n=3 ;;
 	6) dev=/dev/vdd members="/dev/vda /dev/vdb /dev/vdc" n=4 ;;
 	esac
+	chunk=
+	[ $how = check ] || chunk=--chunk=64
 	dmsetup create --noudevsync dust --table "0 $SECTORS dust $dev 0 4096"
 	d=$(dm_node dust)
 	mdadm --create /dev/md0 --run --quiet --level=$level --raid-devices=$n \
-		--metadata=1.2 --bitmap=none --assume-clean $members /dev/$d || {
+		$chunk --metadata=1.2 --bitmap=none --assume-clean $members /dev/$d || {
 		expect "$name: create array" 1; dmsetup remove --noudevsync dust; return; }
 	expect "$name: max_read_errors defaults to 20" \
 		$([ "$(cat /sys/block/md0/md/max_read_errors)" = 20 ]; echo $?)
 	echo $max > /sys/block/md0/md/max_read_errors
-	# one bad block every 64 KiB, each in a stripe of its own
 	off=$(( $(cat /sys/block/md0/md/dev-$d/offset) / 8 ))
 	k=0
 	while [ $k -lt $nbad ]; do
-		dmsetup message --noudevsync dust 0 addbadblock $((off + k * 16)) >/dev/null
+		if [ $how = check ]; then
+			# one bad block every 64 KiB, each in a stripe of its own
+			b=$((off + k * 16))
+		else
+			# 64 KiB rows 1, 2, 4, 5, 7, ...: the third member
+			# holds parity in rows 0, 3, 6, ...
+			b=$((off + (k + k / 2 + 1) * 16))
+		fi
+		dmsetup message --noudevsync dust 0 addbadblock $b >/dev/null
 		k=$((k + 1))
 	done
 	dmsetup message --noudevsync dust 0 enable
 	sleep 6
-	check_array md0 || true
+	case $how in
+	check)
+		check_array md0 || true ;;
+	ro)
+		mdadm --readonly /dev/md0
+		expect "$name: array is read-only" \
+			$([ "$(cat /sys/block/md0/md/array_state)" = readonly ]; echo $?) ;;
+	esac
+	if [ $how != check ]; then
+		timeout 120 dd if=/dev/md0 of=/dev/null bs=64k count=$((3 * nbad)) \
+			iflag=direct 2>/dev/null
+		echo "read rc=$?"
+	fi
 	state=$(cat /sys/block/md0/md/dev-$d/state)
 	corrected=$(cat /sys/block/md0/md/dev-$d/errors)
-	echo "$d state=$state errors=$corrected"
-	if [ $nbad -gt $max ]; then
+	echo "$d state=$state errors=$corrected array_state=$(cat /sys/block/md0/md/array_state)"
+	if [ $how = ro ]; then
+		expect "$name: member is not failed" \
+			$(echo "$state" | grep -qv faulty; echo $?)
+		expect "$name: nothing was rewritten" \
+			$([ "$corrected" -eq 0 ]; echo $?)
+	elif [ $nbad -gt $max ]; then
 		expect "$name: member is failed" \
 			$(echo "$state" | grep -q faulty; echo $?)
 		expect "$name: log names the threshold" \
@@ -212,12 +244,16 @@ run_case four-way-clean 4 no
 run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
+
 # below the threshold first: corrected, not failed
 run_rerr_case raid5-below-threshold 5 4 4
 run_rerr_case raid5-over-threshold 5 8 4
 run_rerr_case raid6-below-threshold 6 4 4
 run_rerr_case raid6-over-threshold 6 8 4
-
+# met by reading the array instead of by a check
+run_rerr_case raid5-read-below-threshold 5 4 4 read
+run_rerr_case raid5-read-over-threshold 5 8 4 read
+run_rerr_case raid5-readonly-over-threshold 5 8 4 ro
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
 else

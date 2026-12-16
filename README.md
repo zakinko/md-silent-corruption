@@ -28,4 +28,6 @@ odd one out, although three of them agreed.
   since there is no majority.
 - raid5 and raid6, one member (dm-dust) failing reads at a few places
   that a rewrite clears: with max_read_errors at 4, four such places are
-  corrected and the member stays; eight fail it.
+  corrected and the member stays; eight fail it.  The same met by plain
+  reads instead of a check, and on a read-only array, where nothing is
+  rewritten and nothing is counted.
