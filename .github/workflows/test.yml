@@ -13,6 +13,10 @@ on:
       - 'ci/**'
       - '.github/workflows/test.yml'
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: 'all, or static for the static checks alone'
+        default: all
 
 concurrency:
   group: test-${{ github.ref }}
@@ -20,6 +24,7 @@ concurrency:
 
 jobs:
   qemu:
+    if: github.event_name != 'workflow_dispatch' || inputs.jobs != 'static'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -37,7 +42,7 @@ jobs:
           # without the event patches, nothing that userspace could wait
           # on fires; every events: check has to fail
           - name: without-events
-            patches: '000[12]-*'
+            patches: '000[123]-*'
             expect_fail: events
             expect_no_pass: events
     name: ${{ matrix.name }}
@@ -55,11 +60,21 @@ jobs:
       - name: Fetch upstream at the pinned base
         run: |
           base=$(cat ci/BASE)
+          # ci/BASE_REPO, if present, names another tree and the branch
+          # that holds the base, for trees that do not serve a bare commit
+          repo=https://github.com/torvalds/linux.git ref=$base
+          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
           git init -q linux
           cd linux
-          git remote add origin https://github.com/torvalds/linux.git
-          git fetch -q --depth 1 origin "$base"
-          git checkout -q FETCH_HEAD
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$ref"
+          # the branch moves on; deepen until the pinned base is there
+          n=0
+          until git cat-file -e "$base^{commit}" 2>/dev/null; do
+            n=$((n + 1)); [ $n -gt 10 ] && { echo "base $base not found"; exit 1; }
+            git fetch -q --deepen 100 origin "$ref"
+          done
+          git checkout -q "$base"
 
       - name: Apply patches
         run: |
@@ -98,3 +113,61 @@ jobs:
         with:
           name: guest-log-${{ matrix.name }}
           path: guest.log
+
+  static:
+    # W=123 with gcc and clang, sparse, smatch and checkpatch over each
+    # step of the series; only on request, as it builds the md objects
+    # many times over
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev \
+            clang lld llvm sparse codespell \
+            libsqlite3-dev sqlite3 libdbd-sqlite3-perl libtry-tiny-perl
+
+      - name: Build smatch
+        continue-on-error: true
+        run: |
+          git clone -q --depth 1 https://repo.or.cz/smatch.git "$RUNNER_TEMP/smatch"
+          make -s -C "$RUNNER_TEMP/smatch" -j"$(nproc)"
+          echo "$RUNNER_TEMP/smatch" >> "$GITHUB_PATH"
+
+      - name: Fetch upstream at the pinned base
+        run: |
+          base=$(cat ci/BASE)
+          repo=https://github.com/torvalds/linux.git ref=$base
+          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
+          git init -q linux
+          cd linux
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$ref"
+          # the branch moves on; deepen until the pinned base is there
+          n=0
+          until git cat-file -e "$base^{commit}" 2>/dev/null; do
+            n=$((n + 1)); [ $n -gt 10 ] && { echo "base $base not found"; exit 1; }
+            git fetch -q --deepen 100 origin "$ref"
+          done
+          git checkout -q "$base"
+
+      - name: Apply patches
+        run: |
+          cd linux
+          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
+
+      - name: Static checks
+        run: |
+          cd linux
+          sh ../ci/static-check.sh "$(ls ../patches/*.patch | wc -l)"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: static
+          path: static/

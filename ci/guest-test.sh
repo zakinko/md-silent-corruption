@@ -342,9 +342,36 @@ events_sync_result() {
 	dmesg -c >/dev/null
 }
 
+# An array made through new_array outlives a stop (hold_active), so the
+# next array on the same device inherits the old struct mddev; a result
+# left from before the stop would then be reported for an array that has
+# run nothing.
+events_sync_result_reset() {
+	echo "=== events: last_sync_result after the array is stopped"
+	echo md_ev > /sys/module/md_mod/parameters/new_array 2>/dev/null
+	[ -b /dev/md_ev ] || mknod /dev/md_ev b \
+		$(tr : ' ' < /sys/block/md_ev/dev) 2>/dev/null
+	mdadm --create /dev/md_ev --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
+		expect "events: create new_array array" 1; return; }
+	check_array md_ev check
+	echo "  after check: $(result md_ev)"
+	mdadm --stop /dev/md_ev >/dev/null 2>&1
+	mdadm --create /dev/md_ev --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
+		expect "events: re-create new_array array" 1; return; }
+	r=$(result md_ev); echo "  re-created: $r"
+	expect "events: a re-created array reports none" \
+		$([ "$r" = none ]; echo $?)
+	mdadm --stop /dev/md_ev >/dev/null 2>&1
+	wipe /dev/vda /dev/vdb
+	dmesg -c >/dev/null
+}
+
 events_read_error
 events_bad_block
 events_sync_result
+events_sync_result_reset
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"

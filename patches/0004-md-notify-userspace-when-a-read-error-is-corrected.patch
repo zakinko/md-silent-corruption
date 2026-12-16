@@ -1,7 +1,7 @@
-From 3ba0b930abc23ab8c325f63d6777988d5989b702 Mon Sep 17 00:00:00 2001
+From 88117d274046dedd34db61643ca958b93b473c6d Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:08:25 +0900
-Subject: [PATCH 3/5] md: notify userspace when a read error is corrected
+Subject: [PATCH 4/6] md: notify userspace when a read error is corrected
 
 When raid1, raid10 or raid5 corrects a read error by rewriting the
 sector from redundancy, the only trace is a kernel log line and the
@@ -25,7 +25,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  6 files changed, 34 insertions(+), 4 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..d335bb360fe6 100644
+index c218b1ac2994..75428d4cc34d 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
 @@ -585,6 +585,11 @@ Each directory contains:
@@ -41,18 +41,18 @@ index 5387433ec729..d335bb360fe6 100644
  	The number of sectors, during the last ``check`` or ``repair``
  	of a RAID1 array, in which this device disagreed with the other
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index a6b5c32c4554..d616e9839658 100644
+index 5a4095d04fbb..ef97aa8aa91e 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -2645,6 +2645,7 @@ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
+@@ -2708,6 +2708,7 @@ static int bind_rdev_to_array(struct md_rdev *rdev, struct mddev *mddev)
  		sysfs_get_dirent_safe(rdev->kobj.sd, "unacknowledged_bad_blocks");
  	rdev->sysfs_badblocks =
  		sysfs_get_dirent_safe(rdev->kobj.sd, "bad_blocks");
 +	rdev->sysfs_errors = sysfs_get_dirent_safe(rdev->kobj.sd, "errors");
  
  	list_add_rcu(&rdev->same_set, &mddev->disks);
- 	bd_link_disk_holder(rdev->bdev, mddev->gendisk);
-@@ -2689,9 +2690,11 @@ static void md_kick_rdev_from_array(struct md_rdev *rdev)
+ 	return 0;
+@@ -2747,9 +2748,11 @@ static void md_unbind_rdev(struct md_rdev *rdev)
  	sysfs_put(rdev->sysfs_state);
  	sysfs_put(rdev->sysfs_unack_badblocks);
  	sysfs_put(rdev->sysfs_badblocks);
@@ -62,8 +62,8 @@ index a6b5c32c4554..d616e9839658 100644
  	rdev->sysfs_badblocks = NULL;
 +	rdev->sysfs_errors = NULL;
  	rdev->badblocks.count = 0;
+ }
  
- 	synchronize_rcu();
 diff --git a/drivers/md/md.h b/drivers/md/md.h
 index 324ed441d856..3c2c95c7824c 100644
 --- a/drivers/md/md.h
@@ -98,7 +98,7 @@ index 324ed441d856..3c2c95c7824c 100644
 +
  #endif /* _MD_MD_H */
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 7b8b58f6b0c5..eef9a7c9e732 100644
+index 2be443621be1..7f1285186bd1 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -2189,7 +2189,8 @@ static int fix_sync_read_error(struct r1bio *r1_bio)
@@ -111,7 +111,7 @@ index 7b8b58f6b0c5..eef9a7c9e732 100644
  		}
  		sectors -= s;
  		sect += s;
-@@ -2536,7 +2537,8 @@ static void fix_read_error(struct r1conf *conf, struct r1bio *r1_bio)
+@@ -2554,7 +2555,8 @@ static void fix_read_error(struct r1conf *conf, struct r1bio *r1_bio)
  				atomic_inc(&rdev->nr_pending);
  				if (r1_sync_page_io(rdev, sect, s,
  						conf->tmppage, REQ_OP_READ)) {
@@ -122,10 +122,10 @@ index 7b8b58f6b0c5..eef9a7c9e732 100644
  						mdname(mddev), s,
  						(unsigned long long)(sect +
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 066c43154497..d7c72be9af0c 100644
+index 8a3bfd0421d3..b7c7bbdf3e87 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
-@@ -2717,7 +2717,9 @@ static void fix_read_error(struct r10conf *conf, struct mddev *mddev, struct r10
+@@ -2718,7 +2718,9 @@ static void fix_read_error(struct r10conf *conf, struct mddev *mddev, struct r10
  					       sect +
  					       choose_data_offset(r10_bio, rdev)),
  				       rdev->bdev);
@@ -137,10 +137,10 @@ index 066c43154497..d7c72be9af0c 100644
  
  			rdev_dec_pending(rdev, mddev);
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index d52adf81065a..df17f65d4382 100644
+index 29d4f57e4b54..dd64e7dc1438 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -2797,7 +2797,8 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2806,7 +2806,8 @@ static void raid5_end_read_request(struct bio * bi)
  				mdname(conf->mddev), RAID5_STRIPE_SECTORS(conf),
  				(unsigned long long)s,
  				rdev->bdev);
