@@ -1,7 +1,7 @@
-From 575a024a0fb53b9e06478b80e4da03953b0471db Mon Sep 17 00:00:00 2001
+From 0be2e6872019e2b85a325b154824c577a5482fbe Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:50:43 +0900
-Subject: [PATCH] md/raid5: keep a member beyond redundancy for reads only
+Subject: [PATCH 3/3] md/raid5: keep a member beyond redundancy for reads only
 
 When a RAID5 array has already lost one member and a second one is
 failed, raid5_error() marks it Faulty and sets MD_BROKEN. From then on
@@ -39,7 +39,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  3 files changed, 92 insertions(+), 3 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..9eed12c73631 100644
+index 5387433ec7299..9eed12c73631b 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
 @@ -821,3 +821,14 @@ These currently include:
@@ -58,7 +58,7 @@ index 5387433ec729..9eed12c73631 100644
 +      error.  The state is not recorded in the metadata; stopping and
 +      assembling the array again clears it.  Default is 0.
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 37f660764bcd..48bfee0c70d3 100644
+index 29d4f57e4b545..da8c566ad986d 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
 @@ -2875,11 +2875,28 @@ static void raid5_end_read_request(struct bio * bi)
@@ -124,7 +124,7 @@ index 37f660764bcd..48bfee0c70d3 100644
  	set_bit(Faulty, &rdev->flags);
  	clear_bit(In_sync, &rdev->flags);
  	mddev->degraded = raid5_calc_degraded(conf);
-@@ -7363,6 +7400,45 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
+@@ -7454,6 +7491,45 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
  					raid5_show_skip_copy,
  					raid5_store_skip_copy);
  
@@ -170,7 +170,7 @@ index 37f660764bcd..48bfee0c70d3 100644
  static ssize_t
  stripe_cache_active_show(struct mddev *mddev, char *page)
  {
-@@ -7455,6 +7531,7 @@ static struct attribute *raid5_attrs[] =  {
+@@ -7546,6 +7622,7 @@ static struct attribute *raid5_attrs[] =  {
  	&raid5_preread_bypass_threshold.attr,
  	&raid5_group_thread_cnt.attr,
  	&raid5_skip_copy.attr,
@@ -179,10 +179,10 @@ index 37f660764bcd..48bfee0c70d3 100644
  	&raid5_stripe_size.attr,
  	&r5c_journal_mode.attr,
 diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
-index 1a61b474fc22..3523964c04a6 100644
+index e64be9ef82404..6a01b424ad6b8 100644
 --- a/drivers/md/raid5.h
 +++ b/drivers/md/raid5.h
-@@ -623,6 +623,7 @@ struct r5conf {
+@@ -633,6 +633,7 @@ struct r5conf {
  	int			bypass_count; /* bypassed prereads */
  	int			bypass_threshold; /* preread nice */
  	int			skip_copy; /* Don't copy data from bio to stripe cache */

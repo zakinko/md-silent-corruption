@@ -183,7 +183,11 @@ r5_read_all() {	# result-file
 		if dd if=/dev/md0 of=$W/blk bs=64k skip=$i count=1 iflag=direct 2>/dev/null; then
 			a=$(md5sum < $W/blk)
 			b=$(dd if=$W/pat bs=64k skip=$i count=1 2>/dev/null | md5sum)
-			[ "$a" = "$b" ] && echo "$i ok" || echo "$i bad"
+			# after a write, the new pattern is right as well
+			c=x
+			[ -f $W/pat2 ] &&
+				c=$(dd if=$W/pat2 bs=64k skip=$i count=1 2>/dev/null | md5sum)
+			[ "$a" = "$b" ] || [ "$a" = "$c" ] && echo "$i ok" || echo "$i bad"
 		else
 			echo "$i eio"
 		fi
@@ -307,6 +311,91 @@ run_raid5_case() {	# name metadata rescue(yes|no)
 	dmesg -c >/dev/null
 }
 
+# The same array, but the dm device fails writes instead of reads on
+# the same 256 KiB, and the error range is then written over.  With
+# no bad block log nothing records the failed write, so the member's
+# old chunk and the new parity disagree there, and rebuilding the
+# missing member's chunk from them gives data that was never written.
+# The member must be failed, as without rescue, and not kept for reads.
+r5w_table() {	# data-offset
+	e=$(($1 + 2048)) l=512
+	printf '0 %d linear /dev/vdd 0\n%d %d flakey /dev/vdd %d 0 1 1 error_writes\n%d %d linear /dev/vdd %d\n' \
+		$e $e $l $e $((e + l)) $((SECTORS - e - l)) $((e + l))
+}
+
+run_raid5_write_case() {	# name metadata rescue(yes|no)
+	name=$1 meta=$2 rescue=$3
+	echo "=== $name"
+	if [ $wedged = 1 ]; then
+		expect "$name: skipped, an earlier case left a read hanging" 1
+		return
+	fi
+	dmsetup create --noudevsync r5d --table "$(r5_table 0 no)"
+	d=$(dm_node r5d)
+	members="/dev/vda /dev/vdb /dev/vdc /dev/$d"
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=4 \
+		--chunk=64 --metadata=$meta --bitmap=none --assume-clean $members || {
+		expect "$name: create array" 1; dmsetup remove --noudevsync r5d; return; }
+	dd if=$W/pat of=/dev/md0 bs=64k oflag=direct 2>/dev/null
+	sync
+	off=$(cat /sys/block/md0/md/dev-$d/offset)
+	if [ $rescue = yes ]; then
+		echo 1 > /sys/block/md0/md/rescue 2>/dev/null
+		expect "$name: rescue can be enabled" \
+			$([ "$(cat /sys/block/md0/md/rescue 2>/dev/null)" = 1 ]; echo $?)
+	fi
+	mdadm /dev/md0 --fail /dev/vda >/dev/null 2>&1
+	r5w_table $off | dmsetup reload --noudevsync r5d &&
+		dmsetup resume --noudevsync r5d
+	# one block at a time: dd stops at the first failed write
+	i=$R5_BAD_FIRST
+	while [ $i -le $R5_BAD_LAST ]; do
+		dd if=$W/pat2 of=/dev/md0 bs=64k skip=$i seek=$i count=1 \
+			oflag=direct 2>/dev/null
+		i=$((i + 1))
+	done
+	# push the written stripes out of the stripe cache, so that the
+	# reads below are rebuilt from the members
+	echo 17 > /sys/block/md0/md/stripe_cache_size
+	r5_read_all $W/res
+	echo 256 > /sys/block/md0/md/stripe_cache_size
+
+	r5_read_all $W/res &
+	pid=$!
+	n=0
+	while kill -0 $pid 2>/dev/null && [ $n -lt 120 ]; do
+		sleep 1; n=$((n + 1))
+	done
+	if kill -0 $pid 2>/dev/null; then
+		expect "$name: reads complete ($(grep -c . $W/res) of $R5_BLOCKS blocks in 120 s)" 1
+		wedged=1
+		dmesg | grep -E "md/raid|md0" | tail -5
+		return
+	fi
+	expect "$name: reads complete" 0
+	wrong=$(grep -c " bad$" $W/res)
+	state=$(cat /sys/block/md0/md/dev-$d/state)
+	echo "array_state=$(cat /sys/block/md0/md/array_state) member state=$state wrong data=$wrong"
+	expect "$name: no block returns wrong data" $([ $wrong -eq 0 ]; echo $?)
+	case $meta in
+	0.90)
+		expect "$name: member is failed" \
+			$(echo "$state" | grep -q faulty; echo $?)
+		;;
+	*)
+		# the failed write went into the bad block log instead
+		expect "$name: member is kept" \
+			$(echo "$state" | grep -q faulty; [ $? = 1 ]; echo $?)
+		;;
+	esac
+	echo "--- md/raid log"
+	dmesg | grep -E "md/raid:md0" | grep -v "read error" | tail -4
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync r5d
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	dmesg -c >/dev/null
+}
+
 dmesg -c >/dev/null
 # negative control first: a clean array must report nothing
 run_case four-way-clean 4 no
@@ -325,6 +414,11 @@ run_raid5_case raid5-bbl-rescue 1.2 yes
 # the array loses what it could still have read
 run_raid5_case raid5-nobbl 0.90 no
 run_raid5_case raid5-nobbl-rescue 0.90 yes
+dd if=/dev/urandom of=$W/pat2 bs=64k count=$R5_BLOCKS 2>/dev/null
+# negative control: without rescue a failed write fails the member
+run_raid5_write_case raid5-nobbl-write 0.90 no
+run_raid5_write_case raid5-nobbl-rescue-write 0.90 yes
+run_raid5_write_case raid5-bbl-rescue-write 1.2 yes
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"

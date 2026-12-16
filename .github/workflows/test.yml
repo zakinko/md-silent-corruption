@@ -38,7 +38,7 @@ jobs:
           # stays writable; the rescue cases have to catch that
           - name: without-rescue
             patches: '000[12]-*'
-            expect_fail: raid5-bbl-rescue raid5-nobbl-rescue
+            expect_fail: raid5-bbl-rescue raid5-nobbl-rescue raid5-nobbl-rescue-write raid5-bbl-rescue-write
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
