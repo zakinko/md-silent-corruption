@@ -23,7 +23,7 @@ on:
         default: test
 
 concurrency:
-  group: test-${{ github.ref }}
+  group: test-${{ github.ref }}-${{ inputs.mode }}
   cancel-in-progress: true
 
 jobs:
