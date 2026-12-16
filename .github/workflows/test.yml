@@ -259,10 +259,12 @@ jobs:
             echo "   new:"
             comm -13 ../$k-before.txt ../$k-after.txt | sed 's/^/     /'
           done
-          # the patched build with the strict flags and -Werror, for the
-          # files the patches touch
+          # -Wpedantic cannot be made an error: mdadm.h's own pr_err()
+          # and friends are GNU named variadic macros, so every file
+          # fails before and after.  Build with mdadm's own flags, which
+          # carry -Werror, -Wall and -Wextra, and count -Wpedantic above.
           make -s clean
-          make -s CC=${{ matrix.cc }} CWFLAGS="$W -Werror" mdmonitor.o policy.o sysfs.o
+          make -s CC=${{ matrix.cc }} -j"$(nproc)" mdadm mdmon
           ! comm -13 ../w-before.txt ../w-after.txt | grep -q . &&
           ! comm -13 ../b-before.txt ../b-after.txt | grep -q .
 
