@@ -1,4 +1,4 @@
-From 8f787b2550da99567a236ffc42993875602cb800 Mon Sep 17 00:00:00 2001
+From 9882ce25ae3e48064f44992d8d1cd9d82c98875f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:08:18 +0900
 Subject: [PATCH] md/raid6: report which device is wrong during check
@@ -12,10 +12,11 @@ P, and an error in Q only Q.
 When the check of a stripe with every block readable finds P or Q
 wrong during a requested check or repair, recompute the syndrome from
 the data and classify every differing byte this way.  If they all point
-to the same block, charge its device's mismatch_cnt and log it, rate
-limited; otherwise log that the device cannot be told, and charge
-nobody.  Charging every member instead would raise all the per-device
-counts alike and point at none of them.
+to the same block, charge its device's mismatch_cnt, logging the first
+charge to each device in a check or repair as raid1 does; otherwise
+log, rate limited, that the device cannot be told, and charge nobody.
+Charging every member instead would raise all the per-device counts
+alike and point at none of them.
 
 This is done in handle_parity_checks6() on check_state_check_result.
 At that point every block is in memory and uptodate, the zero-sum
@@ -26,31 +27,33 @@ block was missing and nothing is located.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst |   5 +-
- drivers/md/raid5.c               | 138 +++++++++++++++++++++++++++++++
- 2 files changed, 142 insertions(+), 1 deletion(-)
+ Documentation/admin-guide/md.rst |   7 +-
+ drivers/md/raid5.c               | 142 +++++++++++++++++++++++++++++++
+ 2 files changed, 147 insertions(+), 2 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..afc7b2fcae87 100644
+index c218b1ac2994..01c00d884c1e 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -591,7 +591,10 @@ Each directory contains:
- 	copies.  When one set of identical copies outnumbers every other,
- 	only the devices outside it are counted; with two copies, or a
- 	tie, every device that took part is counted, as there is no way
--	to tell which copy is correct.  A device which keeps returning
-+	to tell which copy is correct.  For RAID6, a stripe whose P or
-+	Q is wrong is counted against the one device whose block
-+	explains the error, and against none when no single block
-+	does.  A device which keeps returning
- 	wrong data without reporting an error shows up here while the
- 	others stay at zero.  The value is reset at the start of each
- 	``check``, ``repair`` or ``resync`` and is not stored in the
+@@ -596,8 +596,11 @@ Each directory contains:
+ 	data without reporting an error shows up here while the others
+ 	stay at zero.  As copies are compared in blocks of several
+ 	sectors, this may be larger than the number of sectors actually
+-	wrong.  The value is reset at the start of each ``check``,
+-	``repair`` or ``resync`` and is not stored in the metadata.
++	wrong.  For RAID6, a stripe whose P or Q is wrong is counted
++	against the one device whose block explains the error, and
++	against none when no single block does.  The value is reset at
++	the start of each ``check``, ``repair`` or ``resync`` and is not
++	stored in the metadata.
+ 
+       slot
+         This gives the role that the device has in the array.  It will
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index d52adf81065a..7a109172fd56 100644
+index 37f660764bcd..20b60e88b28a 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -4475,6 +4475,136 @@ static void handle_parity_checks5(struct r5conf *conf, struct stripe_head *sh,
+@@ -4486,6 +4486,140 @@ static void handle_parity_checks5(struct r5conf *conf, struct stripe_head *sh,
  	}
  }
  
@@ -147,6 +150,9 @@ index d52adf81065a..7a109172fd56 100644
 + * stripe cannot be explained by a single bad block, charge nobody: the
 + * array-wide count still has it, and spreading it over every member
 + * would make the per-device counts say nothing.
++ *
++ * As for raid1, only the first charge to a device in each check or
++ * repair is logged; the rest show in its mismatch_cnt.
 + */
 +static void raid6_account_mismatch(struct r5conf *conf, struct stripe_head *sh)
 +{
@@ -174,20 +180,21 @@ index d52adf81065a..7a109172fd56 100644
 +	}
 +
 +	rdev = READ_ONCE(conf->disks[i].rdev);
-+	if (rdev) {
-+		atomic64_add(RAID5_STRIPE_SECTORS(conf), &rdev->mismatches);
-+		pr_warn_ratelimited("md/raid:%s: %pg: mismatch at sector %llu (%s)\n",
-+				    mdname(mddev), rdev->bdev,
-+				    (unsigned long long)sh->sector,
-+				    i == sh->pd_idx ? "P" :
-+				    i == sh->qd_idx ? "Q" : "data");
-+	}
++	if (rdev &&
++	    atomic64_add_return(RAID5_STRIPE_SECTORS(conf), &rdev->mismatches) ==
++	    RAID5_STRIPE_SECTORS(conf))
++		pr_warn("md/raid:%s: %pg: mismatch at sector %llu (%s), further mismatches are counted in dev-%pg/mismatch_cnt\n",
++			mdname(mddev), rdev->bdev,
++			(unsigned long long)sh->sector,
++			i == sh->pd_idx ? "P" :
++			i == sh->qd_idx ? "Q" : "data",
++			rdev->bdev);
 +}
 +
  static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
  				  struct stripe_head_state *s,
  				  int disks)
-@@ -4609,6 +4739,14 @@ static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
+@@ -4620,6 +4754,14 @@ static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
  			}
  		} else {
  			atomic64_add(RAID5_STRIPE_SECTORS(conf), &conf->mddev->resync_mismatches);
