@@ -637,8 +637,12 @@ mon_rewrite_fails() {
 		{ expect "$name: create array" 1; mon_done; return; }
 	fill_array
 	expect "$name: the member has bad blocks" $(has_bb md0 $a; echo $?)
+	echo "bad_blocks: $(head -3 /sys/block/md0/md/dev-$a/bad_blocks | tr '\n' ' ') state=$(dev_state $a) offset=$(cat /sys/block/md0/md/dev-$a/offset)"
 	mon_start "POLICY badblocks=replace"
-	sleep 6
+	for i in 1 2 3 4 5 6 7 8; do
+		echo "t=$i action=$(cat /sys/block/md0/md/sync_action) completed=$(cat /sys/block/md0/md/sync_completed) min=$(cat /sys/block/md0/md/sync_min) $a=$(dev_state $a)"
+		sleep 1
+	done
 	mon_stop
 	expect "$name: BadBlocksRepaired is not raised" \
 		$(has_event BadBlocksRepaired $a; [ $? != 0 ]; echo $?)
@@ -646,18 +650,16 @@ mon_rewrite_fails() {
 	mon_done
 }
 
-# two members that failed writes over the same stripe, no spare: the
-# blocks cannot be written back, so writes stop; the kernel's own
-# switch is off, so this is Monitor's doing
+# two members with bad blocks over the same stripe, no spare: the
+# blocks cannot be rebuilt to be written back, so writes stop; the
+# kernel's own switch is off, so this is Monitor's doing
 mon_stop_writes() {	# name policy
 	name=$1
 	echo "=== $name"
-	err_create e1 /dev/vda
-	err_create e2 /dev/vdb
-	a=$(dm_node e1) b=$(dm_node e2)
-	mon_create 4 0 /dev/$a /dev/$b /dev/vdc /dev/vdd ||
+	mon_create 4 0 /dev/vda /dev/vdb /dev/vdc /dev/vdd ||
 		{ expect "$name: create array" 1; mon_done; return; }
-	fill_array
+	set_bb vda $ERR_START
+	set_bb vdb $ERR_START
 	mon_start "$2"
 	sleep 6
 	mon_stop
@@ -841,17 +843,16 @@ mon_mail() {
 }
 
 # writes stopped for want of a spare, after write-back could not clear
-# two members that failed writes; a spare added afterwards takes one,
+# two members bad over the same stripe; a spare added afterwards takes one,
 # and the other is not failed meanwhile
 mon_spare_later() {
 	name=mon-bb-spare-later
 	echo "=== $name"
-	err_create e1 /dev/vda
-	err_create e2 /dev/vdb
-	a=$(dm_node e1) b=$(dm_node e2)
-	mon_create 3 0 /dev/$a /dev/$b /dev/vdc ||
+	a=vda b=vdb
+	mon_create 3 0 /dev/vda /dev/vdb /dev/vdc ||
 		{ expect "$name: create array" 1; mon_done; return; }
-	fill_array
+	set_bb vda $ERR_START
+	set_bb vdb $ERR_START
 	mon_start "POLICY badblocks=replace"
 	sleep 6
 	expect "$name: writes were stopped first" \
@@ -892,15 +893,13 @@ mon_frozen() {
 mon_stop_busy() {
 	name=mon-bb-stop-busy
 	echo "=== $name"
-	err_create e1 /dev/vda
-	err_create e2 /dev/vdb
-	a=$(dm_node e1) b=$(dm_node e2)
-	mon_create 3 0 /dev/$a /dev/$b /dev/vdc ||
+	mon_create 3 0 /dev/vda /dev/vdb /dev/vdc ||
 		{ expect "$name: create array" 1; mon_done; return; }
 	if [ -e /sys/block/md0/md/stripe_lost ]; then
 		echo "SKIP: $name: the kernel has stripe_lost"; mon_done; return
 	fi
-	fill_array
+	set_bb vda $ERR_START
+	set_bb vdb $ERR_START
 	exec 3</dev/md0
 	mon_start "POLICY badblocks=replace"
 	sleep 6

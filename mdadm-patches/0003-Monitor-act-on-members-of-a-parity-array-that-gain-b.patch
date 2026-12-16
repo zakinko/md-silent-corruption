@@ -1,4 +1,4 @@
-From ec8351cc6ca01e3c6f86ad87434ba5ea0fa3123a Mon Sep 17 00:00:00 2001
+From f0b75a613175066dd2b16cc97cfc630675dabc2e Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Mon, 14 Dec 2026 18:10:13 +0900
 Subject: [PATCH 3/3] Monitor: act on members of a parity array that gain bad
@@ -52,10 +52,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.8.in                   |  61 ++++++
  mdadm.conf.5.in              |  62 ++++++
  mdadm.h                      |   1 +
- mdmonitor.c                  | 357 +++++++++++++++++++++++++++++++++++
+ mdmonitor.c                  | 363 +++++++++++++++++++++++++++++++++++
  policy.c                     |   7 +-
  tests/05r5-monitor-badblocks |  83 ++++++++
- 6 files changed, 569 insertions(+), 2 deletions(-)
+ 6 files changed, 575 insertions(+), 2 deletions(-)
  create mode 100644 tests/05r5-monitor-badblocks
 
 diff --git a/mdadm.8.in b/mdadm.8.in
@@ -230,7 +230,7 @@ index b6551b0e..72b26c3f 100644
  /* iterate over the sublist starting at list, having the same
   * 'name' as 'list', and matching the given metadata (Where
 diff --git a/mdmonitor.c b/mdmonitor.c
-index acb142a8..57c8889d 100644
+index acb142a8..eac828a4 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -58,6 +58,14 @@ struct state {
@@ -287,7 +287,7 @@ index acb142a8..57c8889d 100644
  	EVENT_SPARES_MISSING,
  	EVENT_TEST_MESSAGE
  	};
-@@ -813,6 +839,331 @@ static void fail_mismatched(struct mdinfo *sra, const char *dev,
+@@ -813,6 +839,337 @@ static void fail_mismatched(struct mdinfo *sra, const char *dev,
  		       dev, disc);
  }
  
@@ -354,8 +354,12 @@ index acb142a8..57c8889d 100644
 +
 +/*
 + * badblocks_range() - The span of the bad blocks recorded on a member.
++ * @d: member, read with GET_OFFSET
 + * @lo: set to the first sector, relative to the member's data
 + * @hi: set to the sector after the last
++ *
++ * bad_blocks lists sectors of the whole device; sync_min and
++ * sync_completed count from the start of the data.
 + *
 + * Return: true if any range was read.
 + */
@@ -385,6 +389,7 @@ index acb142a8..57c8889d 100644
 +		if (p == ep)
 +			break;
 +		ep = p;
++		s = s > d->data_offset ? s - d->data_offset : 0;
 +		if (!any || s < *lo)
 +			*lo = s;
 +		if (!any || s + len > *hi)
@@ -468,7 +473,8 @@ index acb142a8..57c8889d 100644
 +
 +	if (level != 4 && level != 5 && level != 6)
 +		return;
-+	sra = sysfs_read(fd, NULL, GET_DEVS | GET_STATE | GET_CHUNK);
++	sra = sysfs_read(fd, NULL, GET_DEVS | GET_STATE | GET_OFFSET |
++			 GET_CHUNK);
 +	if (!sra)
 +		return;
 +	sysfs_get_ll(sra, NULL, "degraded", &degraded);
@@ -619,7 +625,7 @@ index acb142a8..57c8889d 100644
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
  {
-@@ -895,6 +1246,12 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -895,6 +1252,12 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  			alert(EVENT_NEW_ARRAY, NULL, 0, st->devname, NULL);
  	}
  
