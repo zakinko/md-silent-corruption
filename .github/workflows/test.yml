@@ -32,7 +32,7 @@ jobs:
       matrix:
         include:
           - name: all-patches
-            patches: '*'
+            patches: 'patches/*.patch'
             expect_fail: ''
     name: ${{ matrix.name }}
     steps:
@@ -67,8 +67,11 @@ jobs:
 
       - name: Apply patches
         run: |
+          # matrix.patches: globs from the top of the repository, in
+          # git am order; a leg may swap a patch for a variant in ci/
+          set --
+          for f in ${{ matrix.patches }}; do set -- "$@" "$PWD/$f"; done
           cd linux
-          set -- ../patches/${{ matrix.patches }}.patch
           git -c user.name=ci -c user.email=ci@localhost am -q "$@"
           git log --oneline -n $#
 
