@@ -1,4 +1,4 @@
-From b6132f04a0977fee18b6ca145d286a48caa1653e Mon Sep 17 00:00:00 2001
+From ce54ef81c295af28d68cb6a89d72e6ea08c0dc26 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 23:45:32 +0900
 Subject: [PATCH] md/raid1: give repair write targets the data they are to
@@ -23,10 +23,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 9 insertions(+)
 
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 25b80ad52f00..b7a788585e2f 100644
+index 93798bc8cb93..2be443621be1 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
-@@ -2255,6 +2255,15 @@ static void process_checks(struct r1bio *r1_bio)
+@@ -2382,6 +2382,15 @@ static void process_checks(struct r1bio *r1_bio)
  		int page_len[RESYNC_PAGES] = { 0 };
  		struct bvec_iter_all iter_all;
  
