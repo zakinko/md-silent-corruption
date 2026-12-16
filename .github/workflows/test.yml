@@ -35,7 +35,7 @@ jobs:
             patches: '*'
             # the patch allocates during the check, so with slab
             # failures the device cannot be told
-            expect_fail: raid6-one-bad-nomem
+            expect_fail: ''
           # without the RAID6 patch, nobody is charged on RAID6
           - name: without-raid6-locate
             patches: '000[123]-*'

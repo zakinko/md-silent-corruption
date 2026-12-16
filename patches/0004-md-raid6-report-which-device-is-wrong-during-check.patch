@@ -1,6 +1,6 @@
-From 49f2c5a2e55f8c90b3d213b437348e0e65d37218 Mon Sep 17 00:00:00 2001
+From 0e822b336e24113dcbccf060dedb6ab986c9a3b0 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Sun, 13 Dec 2026 16:08:18 +0900
+Date: Thu, 17 Dec 2026 02:52:14 +0900
 Subject: [PATCH] md/raid6: report which device is wrong during check
 
 A check of a RAID6 array verifies P and Q and adds to mismatch_cnt when
@@ -22,20 +22,29 @@ This is done in handle_parity_checks6() on check_state_check_result.
 At that point every block is in memory and up to date, the zero-sum
 check of P and Q has left both intact, and repair has not yet
 recomputed them.  It is done synchronously, as it only runs on a stripe
-already found inconsistent.  When only P or only Q could be checked, a
-block was missing and nothing is located.
+already found inconsistent, into a per-cpu buffer allocated with the
+other scratch buffers when the array starts: an allocation here could
+fail under memory pressure and would then hide the device.  When only P
+or only Q could be checked, a block was missing and nothing is located.
+A block read from a replacement is charged to the replacement.
+
+Repair is unchanged: it recomputes P and Q from the data, so when the
+located block is data, repair makes the parity agree with the wrong
+data instead of rewriting that block.  Rewriting it is left to a
+separate change.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst |   7 +-
- drivers/md/raid5.c               | 143 +++++++++++++++++++++++++++++++
- 2 files changed, 148 insertions(+), 2 deletions(-)
+ Documentation/admin-guide/md.rst |  10 +-
+ drivers/md/raid5.c               | 158 +++++++++++++++++++++++++++++++
+ drivers/md/raid5.h               |   1 +
+ 3 files changed, 167 insertions(+), 2 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index c218b1ac2994..01c00d884c1e 100644
+index c218b1ac2994..65e952ee30b2 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -596,8 +596,11 @@ Each directory contains:
+@@ -596,8 +596,14 @@ Each directory contains:
  	data without reporting an error shows up here while the others
  	stay at zero.  As copies are compared in blocks of several
  	sectors, this may be larger than the number of sectors actually
@@ -43,26 +52,31 @@ index c218b1ac2994..01c00d884c1e 100644
 -	``repair`` or ``resync`` and is not stored in the metadata.
 +	wrong.  For RAID6, a stripe whose P or Q is wrong is counted
 +	against the one device whose block explains the error, and
-+	against none when no single block does.  The value is reset at
++	against none when no single block does.  ``repair`` still
++	recomputes P and Q from the data, so when the device counted
++	holds a data block, repair makes the parity agree with the wrong
++	data rather than rewriting that block.  The value is reset at
 +	the start of each ``check``, ``repair`` or ``resync`` and is not
 +	stored in the metadata.
  
        slot
          This gives the role that the device has in the array.  It will
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 29d4f57e4b54..e570a11cbb64 100644
+index 29d4f57e4b54..2ac209e26dcf 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -4488,6 +4488,141 @@ static void handle_parity_checks5(struct r5conf *conf, struct stripe_head *sh,
+@@ -38,6 +38,7 @@
+ #include <linux/blkdev.h>
+ #include <linux/kthread.h>
+ #include <linux/raid/pq.h>
++#include <linux/raid/pq_tables.h>
+ #include <linux/async_tx.h>
+ #include <linux/module.h>
+ #include <linux/async.h>
+@@ -4488,6 +4489,145 @@ static void handle_parity_checks5(struct r5conf *conf, struct stripe_head *sh,
  	}
  }
  
-+/* Multiply by the generator {02} of the RAID-6 field, as lib/raid does. */
-+static u8 raid6_mul2(u8 x)
-+{
-+	return (u8)((x << 1) ^ ((x & 0x80) ? 0x1d : 0));
-+}
-+
 +/*
 + * Find the syndrome slot of the one block that explains a P/Q mismatch.
 + *
@@ -73,12 +87,16 @@ index 29d4f57e4b54..e570a11cbb64 100644
 + * every differing byte points to the same one.
 + *
 + * Returns the slot (syndrome_disks for P, syndrome_disks + 1 for Q), or
-+ * -1 if the bytes point to more than one block or to none, or if memory
-+ * for the recomputed syndrome could not be had.
++ * -1 if the bytes point to more than one block or to none.
++ *
++ * The recomputed syndrome goes to the per-cpu buffers set aside for this
++ * when the array was started, so that a failed allocation cannot turn
++ * into "cannot tell".
 + */
-+static int raid6_find_bad_slot(struct stripe_head *sh, unsigned int size,
-+			       int syndrome_disks)
++static int raid6_find_bad_slot(struct r5conf *conf, struct stripe_head *sh,
++			       unsigned int size, int syndrome_disks)
 +{
++	struct raid5_percpu *percpu;
 +	int disks = sh->disks;
 +	int d0_idx = raid6_d0(sh);
 +	int count = 0, bad = -1;
@@ -87,10 +105,11 @@ index 29d4f57e4b54..e570a11cbb64 100644
 +	unsigned int b;
 +	int i, slot;
 +
-+	ptrs = kmalloc_objs(*ptrs, (size_t)syndrome_disks + 2, GFP_NOIO);
-+	buf = kmalloc(2 * size, GFP_NOIO);
-+	if (!ptrs || !buf)
-+		goto out;
++	local_lock(&conf->percpu->lock);
++	percpu = this_cpu_ptr(conf->percpu);
++	/* the scribble has room for a pointer to every device and P and Q */
++	ptrs = percpu->scribble;
++	buf = percpu->syndrome;
 +
 +	/* empty slots of the DDF layout count as zero, as in async_tx */
 +	for (i = 0; i < syndrome_disks; i++)
@@ -122,12 +141,9 @@ index 29d4f57e4b54..e570a11cbb64 100644
 +		} else if (!pd) {
 +			slot = syndrome_disks + 1;
 +		} else {
-+			for (slot = 0; slot < syndrome_disks; slot++) {
-+				if (pd == qd)
-+					break;
-+				pd = raid6_mul2(pd);
-+			}
-+			if (slot == syndrome_disks) {
++			/* qd = g^slot * pd */
++			slot = (raid6_gflog[qd] - raid6_gflog[pd] + 255) % 255;
++			if (slot >= syndrome_disks) {
 +				bad = -1;
 +				break;
 +			}
@@ -138,9 +154,7 @@ index 29d4f57e4b54..e570a11cbb64 100644
 +		}
 +		bad = slot;
 +	}
-+out:
-+	kfree(buf);
-+	kfree(ptrs);
++	local_unlock(&conf->percpu->lock);
 +	return bad;
 +}
 +
@@ -164,7 +178,8 @@ index 29d4f57e4b54..e570a11cbb64 100644
 +	int count = 0, bad, i;
 +	struct md_rdev *rdev;
 +
-+	bad = raid6_find_bad_slot(sh, RAID5_STRIPE_SIZE(conf), syndrome_disks);
++	bad = raid6_find_bad_slot(conf, sh, RAID5_STRIPE_SIZE(conf),
++				  syndrome_disks);
 +	/* an empty slot of the DDF layout matches no device */
 +	i = d0_idx;
 +	while (bad >= 0 &&
@@ -180,7 +195,16 @@ index 29d4f57e4b54..e570a11cbb64 100644
 +		return;
 +	}
 +
-+	rdev = READ_ONCE(conf->disks[i].rdev);
++	/*
++	 * The block was read from the replacement when analyse_stripe()
++	 * chose it, as raid5_end_read_request() does; recovery onto the
++	 * replacement does not run alongside a check, so the choice has
++	 * not moved since the read.
++	 */
++	if (test_bit(R5_ReadRepl, &sh->dev[i].flags))
++		rdev = READ_ONCE(conf->disks[i].replacement);
++	else
++		rdev = READ_ONCE(conf->disks[i].rdev);
 +	if (rdev &&
 +	    atomic64_add_return(RAID5_STRIPE_SECTORS(conf), &rdev->mismatches) ==
 +	    RAID5_STRIPE_SECTORS(conf))
@@ -195,7 +219,7 @@ index 29d4f57e4b54..e570a11cbb64 100644
  static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
  				  struct stripe_head_state *s,
  				  int disks)
-@@ -4622,6 +4757,14 @@ static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
+@@ -4622,6 +4762,14 @@ static void handle_parity_checks6(struct r5conf *conf, struct stripe_head *sh,
  			}
  		} else {
  			atomic64_add(RAID5_STRIPE_SECTORS(conf), &conf->mddev->resync_mismatches);
@@ -210,6 +234,42 @@ index 29d4f57e4b54..e570a11cbb64 100644
  			if (test_bit(MD_RECOVERY_CHECK, &conf->mddev->recovery)) {
  				/* don't try to repair!! */
  				set_bit(STRIPE_INSYNC, &sh->state);
+@@ -7630,6 +7778,8 @@ static void free_scratch_buffer(struct r5conf *conf, struct raid5_percpu *percpu
+ {
+ 	safe_put_page(percpu->spare_page);
+ 	percpu->spare_page = NULL;
++	kfree(percpu->syndrome);
++	percpu->syndrome = NULL;
+ 	kvfree(percpu->scribble);
+ 	percpu->scribble = NULL;
+ }
+@@ -7641,6 +7791,14 @@ static int alloc_scratch_buffer(struct r5conf *conf, struct raid5_percpu *percpu
+ 		if (!percpu->spare_page)
+ 			return -ENOMEM;
+ 	}
++	/* P and Q recomputed to locate a bad block; a stripe is at most a page */
++	if (conf->level == 6 && !percpu->syndrome) {
++		percpu->syndrome = kmalloc(2 * PAGE_SIZE, GFP_KERNEL);
++		if (!percpu->syndrome) {
++			free_scratch_buffer(conf, percpu);
++			return -ENOMEM;
++		}
++	}
+ 
+ 	if (scribble_alloc(percpu,
+ 			   max(conf->raid_disks,
+diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
+index e64be9ef8240..15dad81445c2 100644
+--- a/drivers/md/raid5.h
++++ b/drivers/md/raid5.h
+@@ -566,6 +566,7 @@ struct r5pending_data {
+ 
+ struct raid5_percpu {
+ 	struct page	*spare_page; /* Used when checking P/Q in raid6 */
++	void		*syndrome;   /* P and Q recomputed by a raid6 check */
+ 	void		*scribble;  /* space for constructing buffer
+ 				     * lists and performing address
+ 				     * conversions
 -- 
 2.54.0 (Apple Git-157)
 
