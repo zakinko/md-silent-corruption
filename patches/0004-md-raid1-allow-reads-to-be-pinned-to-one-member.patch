@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From bf17392ed4c0e6a10b78c3c9665ff88ba9f3824a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:45:45 +0900
-Subject: [PATCH 4/4] md/raid1: allow reads to be pinned to one member
+Subject: [PATCH] md/raid1: allow reads to be pinned to one member
 
 When check reports that one member of a mirror disagrees with the
 others, the next question is what that member actually returns, for
@@ -25,16 +25,20 @@ in the same place and the same way as writemostly and failfast, which
 are also raid1-only.  An array-level attribute naming a device would
 need raid1 to grow its own attribute group and to drop the name again
 when that device is removed or the array is reshaped; a device flag
-goes away with the device.  It is not stored in the superblock: it is
-a diagnostic setting and should not survive a restart.
+goes away with the device.  It is accepted only on an active member,
+and raid1_remove_disk() clears it with WantReplacement, so a spare or a
+failed and removed device does not keep it; raid1_free() clears it on
+every device, so it is not left behind when the array is taken over by
+another level.  It is not stored in the superblock: it is a diagnostic
+setting and should not survive a restart.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst | 17 +++++++++++++
- drivers/md/md.c                  | 19 +++++++++++++++
- drivers/md/md.h                  |  4 ++++
- drivers/md/raid1.c               | 41 ++++++++++++++++++++++++++++++++
- 4 files changed, 81 insertions(+)
+ Documentation/admin-guide/md.rst | 17 ++++++++++++
+ drivers/md/md.c                  | 19 +++++++++++++
+ drivers/md/md.h                  |  4 +++
+ drivers/md/raid1.c               | 47 ++++++++++++++++++++++++++++++++
+ 4 files changed, 87 insertions(+)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index c218b1ac2994..2c300c122d01 100644
@@ -72,7 +76,7 @@ index c218b1ac2994..2c300c122d01 100644
  	This file responds to select/poll. Any change to ``faulty``
  	or ``blocked`` causes an event.
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 5a4095d04fbb..ed602509574c 100644
+index 5a4095d04fbb..8e1a517bff3d 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
 @@ -3172,6 +3172,8 @@ state_show(struct md_rdev *rdev, char *page)
@@ -100,8 +104,8 @@ index 5a4095d04fbb..ed602509574c 100644
 +	} else if (cmd_match(buf, "readfrom")) {
 +		struct md_rdev *rdev2;
 +
-+		if (mddev->level == 1) {
-+			/* at most one device per array */
++		/* an active member of a raid1 array, at most one per array */
++		if (mddev->level == 1 && rdev->raid_disk >= 0) {
 +			rdev_for_each(rdev2, mddev)
 +				if (rdev2 != rdev &&
 +				    test_and_clear_bit(ReadFrom, &rdev2->flags))
@@ -131,7 +135,7 @@ index 324ed441d856..5b6ee60b33f9 100644
  
  static inline int is_badblock(struct md_rdev *rdev, sector_t s, sector_t sectors,
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 2be443621be1..aa4fb32de7bf 100644
+index 2be443621be1..5f796e69b2fd 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -636,6 +636,43 @@ static int choose_first_rdev(struct r1conf *conf, struct r1bio *r1_bio,
@@ -189,6 +193,26 @@ index 2be443621be1..aa4fb32de7bf 100644
  	disk = choose_best_rdev(conf, r1_bio);
  	if (disk >= 0) {
  		*max_sectors = r1_bio->sectors;
+@@ -1984,6 +2025,7 @@ static int raid1_remove_disk(struct mddev *mddev, struct md_rdev *rdev)
+ 		}
+ 
+ 		clear_bit(WantReplacement, &rdev->flags);
++		clear_bit(ReadFrom, &rdev->flags);
+ 		err = md_integrity_register(mddev);
+ 	}
+ abort:
+@@ -3388,6 +3430,11 @@ static int raid1_run(struct mddev *mddev)
+ static void raid1_free(struct mddev *mddev, void *priv)
+ {
+ 	struct r1conf *conf = priv;
++	struct md_rdev *rdev;
++
++	/* ReadFrom is raid1's; do not leave it to another personality */
++	rdev_for_each(rdev, mddev)
++		clear_bit(ReadFrom, &rdev->flags);
+ 
+ 	mempool_destroy(conf->r1bio_pool);
+ 	kfree(conf->mirrors);
 -- 
 2.54.0 (Apple Git-157)
 
