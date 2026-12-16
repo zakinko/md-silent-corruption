@@ -45,6 +45,12 @@ jobs:
             patches: '*'
             mdadm_patches: '000[12]-*'
             expect_fail: 'mon-bb-[^:]*'
+          # the policy as it was before the 2026-12-16 review: the three
+          # cases added for what the review changed have to fail
+          - name: mdadm-badblocks-before-review
+            patches: '*'
+            mdadm_patches: '000[12]-* ../ci/mdadm-old/0003-before-review'
+            expect_fail: mon-bb-stop-writes mon-bb-after-rebuild-no-spare mon-bb-degraded-stop-writes
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -175,7 +181,9 @@ jobs:
           cd linux
           LL=; [ ${{ matrix.cc }} = clang ] && LL=LLVM=1
           make -s $LL defconfig
-          ./scripts/config -e MD -e BLK_DEV_MD -m MD_RAID1 -m MD_RAID456
+          # no -Werror, or W=123 stops at the first warning in a
+          # header and the counts depend on which file got there first
+          ./scripts/config -e MD -e BLK_DEV_MD -m MD_RAID1 -m MD_RAID456 -d WERROR
           make -s $LL olddefconfig
           make -s $LL -j"$(nproc)" prepare
           objs="drivers/md/raid5.o drivers/md/md.o drivers/md/raid1.o"
@@ -184,14 +192,14 @@ jobs:
             # diagnostic lines with line numbers dropped, so that the
             # same warning on a moved line compares equal
             touch drivers/md/raid5.c drivers/md/md.c drivers/md/raid1.c
-            make $LL -j"$(nproc)" W=123 $objs 2>&1 |
+            make $LL -k W=123 $objs 2>&1 |
               grep -E '(warning|error):' | sed -E 's/:[0-9]+:[0-9]+:/:/' |
               sort > ../w-$1.txt || true
             touch drivers/md/raid5.c drivers/md/md.c drivers/md/raid1.c
-            make $LL -j"$(nproc)" C=2 $objs 2>&1 |
+            make $LL -k C=2 $objs 2>&1 |
               grep -E '(warning|error):' | sed -E 's/:[0-9]+:[0-9]+:/:/' |
               sort > ../s-$1.txt || true
-            make $LL -j"$(nproc)" C=2 CHECK="$PWD/../smatch/smatch -p=kernel" \
+            make $LL -k C=2 CHECK="$PWD/../smatch/smatch -p=kernel" \
               $objs 2>&1 | grep -E '(warn|error):' |
               sed -E 's/:[0-9]+ /: /' | sort > ../m-$1.txt || true
           }
@@ -242,12 +250,13 @@ jobs:
           W="-Wall -Wextra -Wpedantic -Wno-unused-parameter"
           run() {	# tag
             make -s clean
-            make -s CC=${{ matrix.cc }} CWFLAGS="$W" -j"$(nproc)" mdadm mdmon 2>&1 |
+            # one job at a time, or clang's caret lines interleave
+            make -s CC=${{ matrix.cc }} CWFLAGS="$W" mdadm mdmon 2>&1 |
               grep -E '(warning|error):' | sed -E 's/:[0-9]+:[0-9]+:/:/' |
               sort > ../w-$1.txt || true
             make -s clean
             scan-build --status-bugs -o ../sb-$1 make -s CC=${{ matrix.cc }} \
-              -j"$(nproc)" mdadm mdmon 2>&1 | grep -E 'warning:' |
+              mdadm mdmon 2>&1 | grep -E 'warning:' |
               sed -E 's/:[0-9]+:[0-9]+:/:/' | sort > ../b-$1.txt || true
           }
           run before
@@ -274,7 +283,10 @@ jobs:
           cd mdadm
           make -s clean
           make -s -j"$(nproc)" mdadm
-          sudo modprobe raid456 || true
-          sudo modprobe loop || true
-          sudo ./test --tests=05r5-monitor-badblocks --save-logs --logdir=$PWD/logs ||
+          # ./test drives the installed mdadm, and the runner's own
+          # snap loop devices make it refuse loop mode; use ram disks
+          sudo make -s install-bin
+          sudo modprobe raid456
+          mkdir logs
+          sudo ./test --dev=ram --tests=05r5-monitor-badblocks --save-logs --logdir=$PWD/logs ||
             { cat logs/* 2>/dev/null | tail -80; exit 1; }
