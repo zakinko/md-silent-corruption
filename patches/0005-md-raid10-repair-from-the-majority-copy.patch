@@ -1,4 +1,4 @@
-From e36e398c810a8c326878af8cf891ca96c562cb52 Mon Sep 17 00:00:00 2001
+From ba5fd5d068543560cd0960c6b84ceca50909da55 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:06:13 +0900
 Subject: [PATCH 5/5] md/raid10: repair from the majority copy
@@ -23,10 +23,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 23 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 5097b1de1f16..15954080306f 100644
+index be7080a76e8c..46a993ee574a 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
-@@ -2348,17 +2348,21 @@ static int r10_sync_agree(struct r10bio *r10_bio, int i, int vcnt)
+@@ -2350,17 +2350,21 @@ static int r10_sync_agree(struct r10bio *r10_bio, int i, int vcnt)
   *
   * Only the first charge to a device in each check or repair is logged;
   * the rest show in its mismatch_cnt.
@@ -50,7 +50,7 @@ index 5097b1de1f16..15954080306f 100644
  		agree = r10_sync_agree(r10_bio, i, vcnt);
  		if (agree > best) {
  			best = agree;
-@@ -2375,8 +2379,11 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
+@@ -2377,8 +2381,11 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
  
  		if (!r10_sync_bio_readable(r10_bio, i))
  			continue;
@@ -63,7 +63,7 @@ index 5097b1de1f16..15954080306f 100644
  		rdev = conf->mirrors[r10_bio->devs[i].devnum].rdev;
  		if (atomic64_add_return(r10_bio->sectors, &rdev->mismatches) ==
  		    r10_bio->sectors)
-@@ -2386,6 +2393,7 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
+@@ -2388,6 +2395,7 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
  				majority ? "" : ", cannot tell which copy is correct",
  				rdev->bdev);
  	}
@@ -71,7 +71,7 @@ index 5097b1de1f16..15954080306f 100644
  }
  
  /*
-@@ -2407,7 +2415,7 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
+@@ -2409,7 +2417,7 @@ static void account_check_mismatches(struct r10bio *r10_bio, int vcnt)
  static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
  {
  	struct r10conf *conf = mddev->private;
@@ -80,7 +80,7 @@ index 5097b1de1f16..15954080306f 100644
  	struct bio *tbio, *fbio;
  	int vcnt;
  	struct page **tpages, **fpages;
-@@ -2431,11 +2439,21 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
+@@ -2433,11 +2441,21 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
  			if (!r10_sync_bios_equal(r10_bio->devs[first].bio,
  						 r10_bio->devs[i].bio, vcnt,
  						 r10_bio->sectors)) {
@@ -102,7 +102,7 @@ index 5097b1de1f16..15954080306f 100644
 +		first = source;
  
  	fbio = r10_bio->devs[first].bio;
- 	fbio->bi_iter.bi_size = r10_bio->sectors << 9;
+ 	bio_reuse(fbio, fbio->bi_opf);
 -- 
 2.54.0 (Apple Git-157)
 

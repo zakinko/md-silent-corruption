@@ -1,4 +1,4 @@
-From 42a02560cf923694807d844e917a6dc243350e6a Mon Sep 17 00:00:00 2001
+From b4d12a0a62cee3f5bbc6644d9b385b862c37eb63 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:06:03 +0900
 Subject: [PATCH 4/5] md/raid10: report which device disagrees during check
@@ -41,10 +41,10 @@ index c218b1ac2994..45ee2d7390b0 100644
  	to tell which copy is correct.  So with three or more copies, of
  	which all but one agree, a device which keeps returning wrong
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 68f42cad32a5..5097b1de1f16 100644
+index 8a3bfd0421d3..be7080a76e8c 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
-@@ -2292,6 +2292,102 @@ static void end_sync_write(struct bio *bio)
+@@ -2294,6 +2294,102 @@ static void end_sync_write(struct bio *bio)
  	end_sync_request(r10_bio);
  }
  
@@ -147,7 +147,7 @@ index 68f42cad32a5..5097b1de1f16 100644
  /*
   * Note: sync and recover and handled very differently for raid10
   * This code is for resync.
-@@ -2327,12 +2423,25 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
+@@ -2329,11 +2425,24 @@ static void sync_request_write(struct mddev *mddev, struct r10bio *r10_bio)
  		goto done;
  
  	first = i;
@@ -167,8 +167,7 @@ index 68f42cad32a5..5097b1de1f16 100644
 +	}
 +
 +	fbio = r10_bio->devs[first].bio;
- 	fbio->bi_iter.bi_size = r10_bio->sectors << 9;
- 	fbio->bi_iter.bi_idx = 0;
+ 	bio_reuse(fbio, fbio->bi_opf);
  	fpages = get_resync_pages(fbio)->pages;
  
 -	vcnt = (r10_bio->sectors + (PAGE_SIZE >> 9) - 1) >> (PAGE_SHIFT - 9);
