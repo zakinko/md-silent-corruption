@@ -1,4 +1,4 @@
-From 41988500a0d970f91b98d934c96603abf9e77efc Mon Sep 17 00:00:00 2001
+From 407bbec140e2ede7cb94d3033e353e470d8ea0fb Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:57 +0900
 Subject: [PATCH 5/7] block: let a read ask for one copy of the data
@@ -150,13 +150,13 @@ index a0ccadaa9c79..5a6cbde6978a 100644
  	bio->bi_ioprio = iocb->ki_ioprio;
  
 diff --git a/include/linux/bio.h b/include/linux/bio.h
-index 7a794ce723b8..93bbbcee93f2 100644
+index 7a794ce723b8..30ee9ffd683e 100644
 --- a/include/linux/bio.h
 +++ b/include/linux/bio.h
-@@ -64,6 +64,15 @@ static inline void bio_clear_flag(struct bio *bio, unsigned int bit)
- /*
-  * Check whether this bio carries any data or not. A NULL bio is allowed.
-  */
+@@ -61,6 +61,15 @@ static inline void bio_clear_flag(struct bio *bio, unsigned int bit)
+ 	bio->bi_flags &= ~(1U << bit);
+ }
+ 
 +/*
 + * The copy of the data a read asks for, 0 for any.  The byte is
 + * bi_write_stream on a write, so look at it through here.
@@ -166,9 +166,9 @@ index 7a794ce723b8..93bbbcee93f2 100644
 +	return bio_op(bio) == REQ_OP_READ ? bio->bi_read_copy : 0;
 +}
 +
- static inline bool bio_has_data(struct bio *bio)
- {
- 	if (bio &&
+ /*
+  * Check whether this bio carries any data or not. A NULL bio is allowed.
+  */
 diff --git a/include/linux/blk_types.h b/include/linux/blk_types.h
 index 0cc09b975d8f..9d6088131484 100644
 --- a/include/linux/blk_types.h

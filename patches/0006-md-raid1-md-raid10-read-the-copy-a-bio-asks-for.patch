@@ -1,4 +1,4 @@
-From c5635f5709d3c41d9a69eb6b250a7d19714cf4e3 Mon Sep 17 00:00:00 2001
+From 47c98643c3390497b290393afb2b3e43b7a279c9 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:58 +0900
 Subject: [PATCH 6/7] md/raid1, md/raid10: read the copy a bio asks for
@@ -16,16 +16,16 @@ so the member is not failed for it.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst | 20 ++++++++++++
+ Documentation/admin-guide/md.rst | 21 +++++++++++++
  drivers/md/raid1.c               | 50 +++++++++++++++++++++++++++++-
  drivers/md/raid10.c              | 53 ++++++++++++++++++++++++++++++--
- 3 files changed, 120 insertions(+), 3 deletions(-)
+ 3 files changed, 121 insertions(+), 3 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index c218b1ac2994..a0b6d5b050e1 100644
+index c218b1ac2994..819ba75f00ea 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -177,6 +177,26 @@ Once started with RUN_ARRAY, uninitialized spares can be added with
+@@ -177,6 +177,27 @@ Once started with RUN_ARRAY, uninitialized spares can be added with
  HOT_ADD_DISK.
  
  
@@ -39,8 +39,9 @@ index c218b1ac2994..a0b6d5b050e1 100644
 +retried from, or repaired with, another copy, and the member is not
 +failed for it.  The choice is not passed through a stacking driver: a
 +device-mapper target on top of the array reports ``max_read_copies``
-+as 0 and refuses such reads.  On raid1 the copy asked for is read even
-+where a resync is in progress, where other reads go to the first mirror.
++as 0 and refuses such reads.  On raid1 and raid10 the copy asked for is
++read even where a resync is in progress and the copies may not yet
++agree; on raid1 other reads go to the first mirror there.
 +
 +=========  ====================  ==============================
 +level      max_read_copies       copy n is
