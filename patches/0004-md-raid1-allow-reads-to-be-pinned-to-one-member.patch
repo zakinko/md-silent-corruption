@@ -1,7 +1,7 @@
-From 21af91a914d4c8bd68c8ee3f363cbd3fb820c05a Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:45:45 +0900
-Subject: [PATCH] md/raid1: allow reads to be pinned to one member
+Subject: [PATCH 4/4] md/raid1: allow reads to be pinned to one member
 
 When check reports that one member of a mirror disagrees with the
 others, the next question is what that member actually returns, for
@@ -31,13 +31,13 @@ a diagnostic setting and should not survive a restart.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Documentation/admin-guide/md.rst | 17 +++++++++++++
- drivers/md/md.c                  | 18 ++++++++++++++
- drivers/md/md.h                  |  4 +++
- drivers/md/raid1.c               | 42 ++++++++++++++++++++++++++++++++
+ drivers/md/md.c                  | 19 +++++++++++++++
+ drivers/md/md.h                  |  4 ++++
+ drivers/md/raid1.c               | 41 ++++++++++++++++++++++++++++++++
  4 files changed, 81 insertions(+)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..dff36e9181b8 100644
+index c218b1ac2994..2c300c122d01 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
 @@ -537,6 +537,11 @@ Each directory contains:
@@ -72,10 +72,10 @@ index 5387433ec729..dff36e9181b8 100644
  	This file responds to select/poll. Any change to ``faulty``
  	or ``blocked`` causes an event.
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index a6b5c32c4554..358693c97965 100644
+index 5a4095d04fbb..ed602509574c 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -3088,6 +3088,8 @@ state_show(struct md_rdev *rdev, char *page)
+@@ -3172,6 +3172,8 @@ state_show(struct md_rdev *rdev, char *page)
  		len += sprintf(page+len, "external_bbl%s", sep);
  	if (test_bit(FailFast, &flags))
  		len += sprintf(page+len, "failfast%s", sep);
@@ -84,7 +84,7 @@ index a6b5c32c4554..358693c97965 100644
  
  	if (len)
  		len -= strlen(sep);
-@@ -3111,6 +3113,8 @@ state_store(struct md_rdev *rdev, const char *buf, size_t len)
+@@ -3195,6 +3197,8 @@ state_store(struct md_rdev *rdev, const char *buf, size_t len)
  	 *  write_error - sets WriteErrorSeen
  	 *  -write_error - clears WriteErrorSeen
  	 *  {,-}failfast - set/clear FailFast
@@ -93,7 +93,7 @@ index a6b5c32c4554..358693c97965 100644
  	 */
  
  	struct mddev *mddev = rdev->mddev;
-@@ -3182,6 +3186,20 @@ state_store(struct md_rdev *rdev, const char *buf, size_t len)
+@@ -3266,6 +3270,21 @@ state_store(struct md_rdev *rdev, const char *buf, size_t len)
  		clear_bit(FailFast, &rdev->flags);
  		need_update_sb = true;
  		err = 0;
@@ -103,8 +103,9 @@ index a6b5c32c4554..358693c97965 100644
 +		if (mddev->level == 1) {
 +			/* at most one device per array */
 +			rdev_for_each(rdev2, mddev)
-+				if (rdev2 != rdev)
-+					clear_bit(ReadFrom, &rdev2->flags);
++				if (rdev2 != rdev &&
++				    test_and_clear_bit(ReadFrom, &rdev2->flags))
++					sysfs_notify_dirent_safe(rdev2->sysfs_state);
 +			set_bit(ReadFrom, &rdev->flags);
 +			err = 0;
 +		}
@@ -130,10 +131,10 @@ index 324ed441d856..5b6ee60b33f9 100644
  
  static inline int is_badblock(struct md_rdev *rdev, sector_t s, sector_t sectors,
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 7b8b58f6b0c5..f4a01d7a6249 100644
+index 2be443621be1..aa4fb32de7bf 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
-@@ -636,6 +636,44 @@ static int choose_first_rdev(struct r1conf *conf, struct r1bio *r1_bio,
+@@ -636,6 +636,43 @@ static int choose_first_rdev(struct r1conf *conf, struct r1bio *r1_bio,
  	return -1;
  }
  
@@ -146,7 +147,6 @@ index 7b8b58f6b0c5..f4a01d7a6249 100644
 +static int choose_readfrom_rdev(struct r1conf *conf, struct r1bio *r1_bio,
 +				int *max_sectors)
 +{
-+	int len = r1_bio->sectors;
 +	int disk;
 +
 +	for (disk = 0 ; disk < conf->raid_disks * 2 ; disk++) {
@@ -158,8 +158,8 @@ index 7b8b58f6b0c5..f4a01d7a6249 100644
 +		if (r1_bio->bios[disk] != IO_BLOCKED &&
 +		    !test_bit(Faulty, &rdev->flags) &&
 +		    test_bit(In_sync, &rdev->flags) &&
-+		    raid1_check_read_range(rdev, r1_bio->sector, &len) ==
-+		    r1_bio->sectors) {
++		    !rdev_has_badblock(rdev, r1_bio->sector,
++				       r1_bio->sectors)) {
 +			*max_sectors = r1_bio->sectors;
 +			update_read_sectors(conf, disk, r1_bio->sector,
 +					    r1_bio->sectors);
@@ -178,7 +178,7 @@ index 7b8b58f6b0c5..f4a01d7a6249 100644
  static bool rdev_in_recovery(struct md_rdev *rdev, struct r1bio *r1_bio)
  {
  	return !test_bit(In_sync, &rdev->flags) &&
-@@ -893,6 +931,10 @@ static int read_balance(struct r1conf *conf, struct r1bio *r1_bio,
+@@ -893,6 +930,10 @@ static int read_balance(struct r1conf *conf, struct r1bio *r1_bio,
  				    r1_bio->sectors))
  		return choose_first_rdev(conf, r1_bio, max_sectors);
  

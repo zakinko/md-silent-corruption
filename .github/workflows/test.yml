@@ -36,7 +36,7 @@ jobs:
             expect_fail: four-way-first-bad-repair four-way-read-from
           # without the read pinning patch, readfrom is refused
           - name: without-read-from
-            patches: '000[12]-*'
+            patches: '000[123]-*'
             expect_fail: four-way-read-from
     name: ${{ matrix.name }}
     steps:
@@ -53,11 +53,14 @@ jobs:
       - name: Fetch upstream at the pinned base
         run: |
           base=$(cat ci/BASE)
+          repo=https://github.com/torvalds/linux.git ref=$base
+          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
           git init -q linux
           cd linux
-          git remote add origin https://github.com/torvalds/linux.git
-          git fetch -q --depth 1 origin "$base"
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$ref"
           git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$base"
 
       - name: Apply patches
         run: |
@@ -95,3 +98,94 @@ jobs:
         with:
           name: guest-log-${{ matrix.name }}
           path: guest.log
+
+  # checkpatch, W=123, sparse and smatch for the patches under review.
+  # Each count is taken before and after them, so warnings already in
+  # the tree are told apart.
+  static-kernel:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    name: kernel-${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev \
+            clang lld llvm sparse codespell libsqlite3-dev
+          git clone -q --depth 1 https://repo.or.cz/smatch.git smatch
+          make -s -C smatch -j"$(nproc)"
+
+      - name: Fetch upstream at the pinned base
+        run: |
+          base=$(cat ci/BASE)
+          repo=https://github.com/torvalds/linux.git ref=$base
+          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
+          git init -q linux
+          cd linux
+          git remote add origin "$repo"
+          git fetch -q --depth 1 origin "$ref"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$base"
+
+      - name: checkpatch
+        if: matrix.cc == 'gcc'
+        run: |
+          cd linux
+          for p in ../patches/0004-*.patch; do
+            ./scripts/checkpatch.pl --strict --codespell "$p" | tail -3
+          done
+
+      - name: Warnings before and after
+        run: |
+          cd linux
+          LL=; [ ${{ matrix.cc }} = clang ] && LL=LLVM=1
+          make -s $LL defconfig
+          # no -Werror, or W=123 stops at the first warning in a
+          # header and the counts depend on which file got there first
+          ./scripts/config -e MD -e BLK_DEV_MD -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -d WERROR
+          make -s $LL olddefconfig
+          make -s $LL -j"$(nproc)" prepare
+          objs="drivers/md/md.o drivers/md/raid1.o"
+          run() {	# tag
+            # touch so every object is rebuilt, and keep only the
+            # diagnostic lines with line numbers dropped, so that the
+            # same warning on a moved line compares equal
+            touch drivers/md/md.c drivers/md/raid1.c
+            make $LL -k W=123 $objs 2>&1 |
+              grep -E '(warning|error):' | sed -E 's/:[0-9]+:[0-9]+:/:/' |
+              sort > ../w-$1.txt || true
+            touch drivers/md/md.c drivers/md/raid1.c
+            make $LL -k C=2 $objs 2>&1 |
+              grep -E '(warning|error):' | sed -E 's/:[0-9]+:[0-9]+:/:/' |
+              sort > ../s-$1.txt || true
+            make $LL -k C=2 CHECK="$PWD/../smatch/smatch -p=kernel" \
+              $objs 2>&1 | grep -E '(warn|error):' |
+              sed -E 's/:[0-9]+ /: /' | sort > ../m-$1.txt || true
+          }
+          git -c user.name=ci -c user.email=ci@localhost am -q \
+            ../patches/000[123]-*.patch
+          run before
+          git -c user.name=ci -c user.email=ci@localhost am -q \
+            ../patches/0004-*.patch
+          git log --oneline -n 4
+          run after
+          for k in w s m; do
+            echo "== $k: before $(wc -l < ../$k-before.txt) after $(wc -l < ../$k-after.txt)"
+            for f in md.c raid1.c; do
+              echo "   $f: $(grep -c "md/$f" ../$k-before.txt) -> $(grep -c "md/$f" ../$k-after.txt)"
+            done
+            echo "   new:"
+            comm -13 ../$k-before.txt ../$k-after.txt | sed 's/^/     /'
+          done
+          # W=123 is shown, not gated: new lines that follow the style
+          # of the code around them are explained in the review record
+          ! comm -13 ../s-before.txt ../s-after.txt | grep -q . &&
+          ! comm -13 ../m-before.txt ../m-after.txt | grep -q .
