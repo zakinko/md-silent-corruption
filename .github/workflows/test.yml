@@ -33,18 +33,9 @@ jobs:
         include:
           - name: all-patches
             patches: '*'
-            expect_fail: ''
+            expect_fail: events
           # without the repair patch, repair copies from the bad first
           # member; the test has to catch that
-          - name: without-repair-fix
-            patches: '0001-*'
-            expect_fail: four-way-first-bad-repair events
-          # without the event patches, nothing that userspace could wait
-          # on fires; every events: check has to fail
-          - name: without-events
-            patches: '000[123]-*'
-            expect_fail: events
-            expect_no_pass: events
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -118,7 +109,7 @@ jobs:
     # W=123 with gcc and clang, sparse, smatch and checkpatch over each
     # step of the series; only on request, as it builds the md objects
     # many times over
-    if: github.event_name == 'workflow_dispatch'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:

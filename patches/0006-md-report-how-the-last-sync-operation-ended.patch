@@ -1,7 +1,7 @@
-From 9e7231e74d117a434bd1ba3fb8aa347ff53460bc Mon Sep 17 00:00:00 2001
+From 9bd7e1bf4e6c963ffa17bbc02134469bc2bfccbb Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:09:13 +0900
-Subject: [PATCH 6/6] md: report how the last sync operation ended
+Subject: [PATCH] md: report how the last sync operation ended
 
 last_sync_action says which sync operation ran last, but not whether
 it finished.  A check that was frozen half way, or a recovery cut short
@@ -24,10 +24,10 @@ Also document last_sync_action, which had no entry.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst | 16 +++++++++++++
- drivers/md/md.c                  | 39 ++++++++++++++++++++++++++++++++
+ Documentation/admin-guide/md.rst | 16 ++++++++++++++
+ drivers/md/md.c                  | 38 ++++++++++++++++++++++++++++++++
  drivers/md/md.h                  | 12 ++++++++++
- 3 files changed, 67 insertions(+)
+ 3 files changed, 66 insertions(+)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index 7aabadeaf351..9c9fa3d4eecd 100644
@@ -57,7 +57,7 @@ index 7aabadeaf351..9c9fa3d4eecd 100644
        This contains a count of the number of devices by which the
        arrays is degraded.  So an optimal array will show ``0``.  A
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 6218593c6f4e..454ae8ed6700 100644
+index 6218593c6f4e..fae5e28c9f05 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
 @@ -5559,6 +5559,24 @@ last_sync_action_show(struct mddev *mddev, char *page)
@@ -93,15 +93,7 @@ index 6218593c6f4e..454ae8ed6700 100644
  	&md_mismatches.attr,
  	&md_sync_min.attr,
  	&md_sync_max.attr,
-@@ -7200,6 +7219,7 @@ static void md_clean(struct mddev *mddev)
- 	mddev->new_chunk_sectors = 0;
- 	mddev->curr_resync = MD_RESYNC_NONE;
- 	atomic64_set(&mddev->resync_mismatches, 0);
-+	mddev->last_sync_result = SYNC_RESULT_NONE;
- 	mddev->suspend_lo = mddev->suspend_hi = 0;
- 	mddev->sync_speed_min = mddev->sync_speed_max = 0;
- 	mddev->recovery = 0;
-@@ -9958,6 +9978,8 @@ void md_do_sync(struct md_thread *thread)
+@@ -9958,6 +9977,8 @@ void md_do_sync(struct md_thread *thread)
  	enum sync_action action;
  	const char *desc;
  	struct blk_plug plug;
@@ -110,7 +102,7 @@ index 6218593c6f4e..454ae8ed6700 100644
  	int ret;
  
  	/* just incase thread restarts... */
-@@ -9995,6 +10017,19 @@ void md_do_sync(struct md_thread *thread)
+@@ -9995,6 +10016,19 @@ void md_do_sync(struct md_thread *thread)
  
  	desc = md_sync_action_name(action);
  	mddev->last_sync_action = action;
@@ -130,7 +122,7 @@ index 6218593c6f4e..454ae8ed6700 100644
  
  	/*
  	 * Before starting a resync we must have set curr_resync to
-@@ -10257,6 +10292,10 @@ update:
+@@ -10257,6 +10291,10 @@ update:
  	 * raid */
  	set_mask_bits(&mddev->sb_flags, 0,
  		      BIT(MD_SB_CHANGE_PENDING) | BIT(MD_SB_CHANGE_DEVS));
