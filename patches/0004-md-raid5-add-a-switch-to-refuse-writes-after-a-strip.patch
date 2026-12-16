@@ -1,4 +1,4 @@
-From 71e8f0286810b9c6e37700f7899c9465ee3ad7cb Mon Sep 17 00:00:00 2001
+From 8137ebec65786abcdc47bceaeeccb45d6d4047a6 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:08:20 +0900
 Subject: [PATCH 4/6] md/raid5: add a switch to refuse writes after a stripe is
@@ -29,10 +29,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  2 files changed, 93 insertions(+)
 
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 37f660764bcd..37796646041c 100644
+index 29d4f57e4b54..fa9d5673d9f7 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -6268,6 +6268,12 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
+@@ -6307,6 +6307,12 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
  	bool split = false;
  	bool on_wq;
  
@@ -45,7 +45,7 @@ index 37f660764bcd..37796646041c 100644
  	if (unlikely(bi->bi_opf & REQ_PREFLUSH)) {
  		int ret = log_handle_flush_request(conf, bi);
  
-@@ -7363,6 +7369,89 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
+@@ -7454,6 +7460,89 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
  					raid5_show_skip_copy,
  					raid5_store_skip_copy);
  
@@ -135,7 +135,7 @@ index 37f660764bcd..37796646041c 100644
  static ssize_t
  stripe_cache_active_show(struct mddev *mddev, char *page)
  {
-@@ -7455,6 +7544,8 @@ static struct attribute *raid5_attrs[] =  {
+@@ -7546,6 +7635,8 @@ static struct attribute *raid5_attrs[] =  {
  	&raid5_preread_bypass_threshold.attr,
  	&raid5_group_thread_cnt.attr,
  	&raid5_skip_copy.attr,
@@ -145,15 +145,15 @@ index 37f660764bcd..37796646041c 100644
  	&raid5_stripe_size.attr,
  	&r5c_journal_mode.attr,
 diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
-index 1a61b474fc22..5cce447ed058 100644
+index e64be9ef8240..18be54761032 100644
 --- a/drivers/md/raid5.h
 +++ b/drivers/md/raid5.h
-@@ -623,6 +623,8 @@ struct r5conf {
+@@ -633,6 +633,8 @@ struct r5conf {
  	int			bypass_count; /* bypassed prereads */
  	int			bypass_threshold; /* preread nice */
  	int			skip_copy; /* Don't copy data from bio to stripe cache */
-+	bool			lost_stripe_readonly; /* set stripe_lost on loss */
-+	bool			stripe_lost; /* writes are being refused */
++	int			lost_stripe_readonly; /* set stripe_lost on loss */
++	int			stripe_lost; /* writes are being refused */
  	struct list_head	*last_hold; /* detect hold_list promotions */
  
  	atomic_t		reshape_stripes; /* stripes with pending writes for reshape */
