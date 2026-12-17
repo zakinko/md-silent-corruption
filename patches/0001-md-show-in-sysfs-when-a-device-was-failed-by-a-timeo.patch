@@ -1,7 +1,7 @@
 From 5331b3f0c535d85548842dbbdf81f07fe4fe7b62 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 01:41:58 +0900
-Subject: [PATCH 1/2] md: show in sysfs when a device was failed by a timeout
+Subject: [PATCH] md: show in sysfs when a device was failed by a timeout
 
 A member that stops answering and one that reports a media error both
 end up "faulty", and nothing records which it was.  The difference
