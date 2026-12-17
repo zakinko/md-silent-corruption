@@ -1,7 +1,7 @@
-From 0fc9db36defc479d9b8475a4fa0ccaee9fbfc42e Mon Sep 17 00:00:00 2001
+From fd5672b668137e40d5119532204bab8352f8a76e Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Fri, 18 Dec 2026 02:28:31 +0900
-Subject: [PATCH 2/3] scsi: complete a command that timed out with
+Subject: [PATCH 2/3] scsi: core: Complete commands that timed out with
  BLK_STS_TIMEOUT
 
 When the error handler gives up on a command that timed out, it

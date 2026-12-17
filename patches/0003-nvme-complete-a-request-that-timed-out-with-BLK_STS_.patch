@@ -1,7 +1,8 @@
-From 5e43b8f17b3087bb0f1f80a7bd2f93fb8085fc9d Mon Sep 17 00:00:00 2001
+From b6f77b1830c9609d5642af7101470c794f7302ad Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Fri, 18 Dec 2026 02:28:31 +0900
-Subject: [PATCH] nvme: complete a request that timed out with BLK_STS_TIMEOUT
+Subject: [PATCH 3/3] nvme: complete a request that timed out with
+ BLK_STS_TIMEOUT
 
 A request that times out is ended in one of two ways.  On PCIe the
 timeout handler first sends Abort, and the controller answers the
