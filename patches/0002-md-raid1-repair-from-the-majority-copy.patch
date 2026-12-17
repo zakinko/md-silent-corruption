@@ -1,4 +1,4 @@
-From d02d1b4c64fd1d1cebe278d0b2e3c7f11126d1fd Mon Sep 17 00:00:00 2001
+From 309192c4d10a26e0f6e6301ba0f2bd217417063a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 22:21:13 +0900
 Subject: [PATCH 2/3] md/raid1: repair from the majority copy

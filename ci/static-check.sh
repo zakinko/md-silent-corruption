@@ -80,7 +80,18 @@ for cc in gcc clang; do
 			if [ -n "$prev" ]; then
 				new=$(comm -13 "$out/$cc-$kind-$prev.norm" "$out/$cc-$kind-$step.norm")
 				if [ -n "$new" ]; then
-					echo "NEW at step $step:"; echo "$new"; rc=1
+					echo "NEW at step $step:"; echo "$new"
+				fi
+				# Line numbers are stripped, so a warning raised
+				# inside a tree macro (container_of, WRITE_ONCE)
+				# repeats the same text at every new use of it.
+				# Fail only on a warning text the step before did
+				# not have at all; the repeats are shown above.
+				sort -u "$out/$cc-$kind-$prev.norm" >"$out/prev.u"
+				sort -u "$out/$cc-$kind-$step.norm" >"$out/step.u"
+				kinds=$(comm -13 "$out/prev.u" "$out/step.u")
+				if [ -n "$kinds" ]; then
+					echo "NEW KIND at step $step:"; echo "$kinds"; rc=1
 				fi
 			fi
 			grep -E 'error:' "$out/$cc-$kind-$step.log" | grep -v '^\s*$' | head -5

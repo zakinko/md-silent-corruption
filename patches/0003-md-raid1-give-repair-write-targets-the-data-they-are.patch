@@ -1,4 +1,4 @@
-From 4ee99342a4cde7384fc9fd7f81d32cc92e1bc84b Mon Sep 17 00:00:00 2001
+From 66a3f5efa65ca65127eafb90c364562dede3fe70 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 23:45:32 +0900
 Subject: [PATCH 3/3] md/raid1: give repair write targets the data they are to
