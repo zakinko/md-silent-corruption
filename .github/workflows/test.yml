@@ -34,13 +34,10 @@ jobs:
           - name: all-patches
             patches: '*'
             expect_fail: ''
-          # each patch left out in turn: the test has to notice
-          - name: without-timeout-mark
-            patches: '0002-*'
-            expect_fail: timeout-mark
-          - name: without-stripe-drop
-            patches: '0001-*'
-            expect_fail: stripe-drop
+          # the control: the base alone has to fail the test
+          - name: without-patch
+            patches: ''
+            expect_fail: check-reread
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -75,6 +72,7 @@ jobs:
       - name: Apply patches
         run: |
           cd linux
+          [ -n "${{ matrix.patches }}" ] || exit 0
           set -- ../patches/${{ matrix.patches }}.patch
           git -c user.name=ci -c user.email=ci@localhost am -q "$@"
           git log --oneline -n $#

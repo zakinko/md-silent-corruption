@@ -1,0 +1,90 @@
+From ecd6de5b32cdb708f8e306045d3c301007508ad0 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Thu, 17 Dec 2026 15:10:06 +0900
+Subject: [PATCH] md/raid5: have check and repair read the members again
+
+A check or repair takes each stripe from the stripe cache.  A stripe
+that was read or written a little earlier is still there with its
+pages marked up to date, and handle_stripe_fill() reads only the
+blocks that are not, so the parity is compared against what md last
+held in memory rather than what the members hold now.  A block that
+went bad on a member after it was cached is not counted in
+mismatch_cnt, and a repair rewrites the parity from the cached data
+without ever noticing it.
+
+When a requested sync starts on a stripe, clear R5_UPTODATE on its
+pages so that every member is read.  Leave the stripe alone while a
+request is queued on it or an operation is in flight: the cache then
+holds what is about to be written and may be in use as an xor source,
+and it is what the members will hold.  Also leave pages that are not
+the stripe's own or are held only in the journal.  A resync or
+recovery is unchanged; it rebuilds from the cache as before.
+
+raid1 and raid10 read every mirror for a requested sync already.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid5.c | 40 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 29d4f57e4b54..2a96a856b6f1 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -5055,6 +5055,43 @@ static bool stripe_has_queued_writes(struct stripe_head *sh)
+  *    schedule a write of some buffers
+  *    return confirmation of parity correctness
+  */
++/*
++ * A check or repair is meant to compare what the members hold.  An idle
++ * stripe still in the cache keeps R5_UPTODATE on pages that were read
++ * or written earlier, and the check would then compare those pages
++ * rather than the members, so a block that went bad on a member since
++ * stays unnoticed.  Forget the pages so that handle_stripe_fill() reads
++ * every member again.
++ *
++ * Only when nothing else uses the pages: while a request is pending or
++ * an operation is in flight, the cache holds what is being written and
++ * may still be a source for xor, so the stripe is left as it is.  A
++ * page not on its own (R5_SkipCopy, the r5c orig_page) or held only in
++ * the journal is not on the members yet.  Called under stripe_lock,
++ * which add_stripe_bio() takes to queue a request.
++ */
++static void stripe_drop_idle_pages(struct stripe_head *sh)
++{
++	int i;
++
++	if (sh->check_state || sh->reconstruct_state ||
++	    test_bit(STRIPE_BIOFILL_RUN, &sh->state) ||
++	    test_bit(STRIPE_COMPUTE_RUN, &sh->state))
++		return;
++	for (i = sh->disks; i--; ) {
++		struct r5dev *dev = &sh->dev[i];
++
++		if (dev->toread || dev->towrite || dev->written ||
++		    dev->page != dev->orig_page ||
++		    test_bit(R5_LOCKED, &dev->flags) ||
++		    test_bit(R5_Wantfill, &dev->flags) ||
++		    test_bit(R5_InJournal, &dev->flags))
++			return;
++	}
++	for (i = sh->disks; i--; )
++		clear_bit(R5_UPTODATE, &sh->dev[i].flags);
++}
++
+ static void handle_stripe(struct stripe_head *sh)
+ {
+ 	struct stripe_head_state s;
+@@ -5098,6 +5135,9 @@ static void handle_stripe(struct stripe_head *sh)
+ 			set_bit(STRIPE_SYNCING, &sh->state);
+ 			clear_bit(STRIPE_INSYNC, &sh->state);
+ 			clear_bit(STRIPE_REPLACED, &sh->state);
++			if (test_bit(MD_RECOVERY_REQUESTED,
++				     &conf->mddev->recovery))
++				stripe_drop_idle_pages(sh);
+ 		}
+ 		spin_unlock(&sh->stripe_lock);
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+
