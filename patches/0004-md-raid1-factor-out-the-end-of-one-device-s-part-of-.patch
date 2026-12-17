@@ -1,4 +1,4 @@
-From 385c6b7ffb96806e4b60d8f5a93d1914e2e0306f Mon Sep 17 00:00:00 2001
+From da51a7a7b23bdfcf0481f33d393e65664ed9c1e3 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:48:28 +0900
 Subject: [PATCH 4/7] md/raid1: factor out the end of one device's part of a

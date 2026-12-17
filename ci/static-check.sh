@@ -47,6 +47,8 @@ build() {	# tag make-args...
 		grep -E '^drivers/md/|^include/|^arch/' |
 		sed -E 's/:[0-9]+:[0-9]+:/:/; s/:[0-9]+:/:/; s/^([^ :]+):[0-9]+ /\1: /' |
 		sed -E 's/__compiletime_assert_[0-9]+/__compiletime_assert_N/' |
+		# smatch cites a second line in the text; a patch above it moves it
+		sed -E 's/\(see line [0-9]+\)/(see line N)/' |
 		sort >"$out/$tag.norm"
 }
 

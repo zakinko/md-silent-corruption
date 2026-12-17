@@ -1,4 +1,4 @@
-From 74d368560b4010c982d160df34883139b4fa9f8f Mon Sep 17 00:00:00 2001
+From 210a2f3f38a27d3b49aca0032a57d283ea749a7f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Thu, 17 Dec 2026 04:49:59 +0900
 Subject: [PATCH 7/7] md/raid5: support write_verify
@@ -81,10 +81,10 @@ index d67bc62a1dc2..015ec11e5696 100644
     bitmap_set_bits
        If the array has a write-intent bitmap, then writing to this
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index d4213e9f7001..e4f2db8b7777 100644
+index 47bb729bc48f..55896e9d7e7b 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -6335,7 +6335,8 @@ EXPORT_SYMBOL_GPL(md_verify_copy_free);
+@@ -6334,7 +6334,8 @@ EXPORT_SYMBOL_GPL(md_verify_copy_free);
  static bool write_verify_supported(struct mddev *mddev)
  {
  	return mddev->pers && (mddev->pers->head.id == ID_RAID1 ||

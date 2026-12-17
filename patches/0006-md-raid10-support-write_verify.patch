@@ -1,4 +1,4 @@
-From 1a1b1fe2e1e2e22a949c837278d403c1871292aa Mon Sep 17 00:00:00 2001
+From b0310c1980b45404e1e0d99b2a73bed3ba4426d8 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Thu, 17 Dec 2026 04:49:40 +0900
 Subject: [PATCH 6/7] md/raid10: support write_verify
@@ -37,10 +37,10 @@ index c2274e3ab051..d67bc62a1dc2 100644
        compared with the data that was written.  Sectors that differ
        are added to that device's ``mismatch_cnt`` and logged, rate
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index e4f9b147fef7..d4213e9f7001 100644
+index e105158edac3..47bb729bc48f 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -6334,7 +6334,8 @@ EXPORT_SYMBOL_GPL(md_verify_copy_free);
+@@ -6333,7 +6333,8 @@ EXPORT_SYMBOL_GPL(md_verify_copy_free);
  
  static bool write_verify_supported(struct mddev *mddev)
  {

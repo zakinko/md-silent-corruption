@@ -1,4 +1,4 @@
-From 42c5fe9182a6b57dde16b81fcb6905eb5a7a858b Mon Sep 17 00:00:00 2001
+From fdf9965fcf19e4768a24892de36a5de4bb0f4a47 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Thu, 17 Dec 2026 04:48:51 +0900
 Subject: [PATCH 5/7] md/raid1: optionally read back sampled writes and compare
@@ -45,11 +45,11 @@ cache, so corruption on the way from the cache to the media is not seen.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Documentation/admin-guide/md.rst |  24 ++++
- drivers/md/md.c                  | 227 +++++++++++++++++++++++++++++++
+ drivers/md/md.c                  | 226 +++++++++++++++++++++++++++++++
  drivers/md/md.h                  |  53 ++++++++
  drivers/md/raid1.c               |  78 ++++++++++-
  drivers/md/raid1.h               |   8 ++
- 5 files changed, 388 insertions(+), 2 deletions(-)
+ 5 files changed, 387 insertions(+), 2 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index c218b1ac2994..c2274e3ab051 100644
@@ -94,10 +94,10 @@ index c218b1ac2994..c2274e3ab051 100644
        If the array has a write-intent bitmap, then writing to this
        attribute can set bits in the bitmap, indicating that a resync
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 5a4095d04fbb..e4f9b147fef7 100644
+index 5a4095d04fbb..e105158edac3 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -6155,6 +6155,223 @@ static struct md_sysfs_entry md_serialize_policy =
+@@ -6155,6 +6155,222 @@ static struct md_sysfs_entry md_serialize_policy =
  __ATTR(serialize_policy, S_IRUGO | S_IWUSR, serialize_policy_show,
         serialize_policy_store);
  
@@ -231,7 +231,7 @@ index 5a4095d04fbb..e4f9b147fef7 100644
 +	struct md_verify_copy *c;
 +	struct bvec_iter iter;
 +	struct bio_vec bv;
-+	unsigned int done = 0;
++	unsigned int done = 0, copied, len;
 +
 +	if (nr > BIO_MAX_VECS)
 +		return NULL;
@@ -251,16 +251,15 @@ index 5a4095d04fbb..e4f9b147fef7 100644
 +				    PAGE_SIZE), 0);
 +	}
 +
++	/* bv is the loop's own cursor and advances by bv.bv_len: leave it be */
 +	bio_for_each_segment(bv, bio, iter) {
-+		while (bv.bv_len) {
++		for (copied = 0; copied < bv.bv_len; copied += len) {
 +			unsigned int off = offset_in_page(done);
-+			unsigned int len = min(bv.bv_len,
-+					       (unsigned int)PAGE_SIZE - off);
 +
++			len = min(bv.bv_len - copied,
++				  (unsigned int)PAGE_SIZE - off);
 +			memcpy_from_page(page_address(c->bvecs[done >> PAGE_SHIFT].bv_page) + off,
-+					 bv.bv_page, bv.bv_offset, len);
-+			bv.bv_offset += len;
-+			bv.bv_len -= len;
++					 bv.bv_page, bv.bv_offset + copied, len);
 +			done += len;
 +		}
 +	}
@@ -321,7 +320,7 @@ index 5a4095d04fbb..e4f9b147fef7 100644
  static int mddev_set_logical_block_size(struct mddev *mddev,
  				unsigned int lbs)
  {
-@@ -6258,6 +6475,7 @@ static struct attribute *md_default_attrs[] = {
+@@ -6258,6 +6474,7 @@ static struct attribute *md_default_attrs[] = {
  	&md_consistency_policy.attr,
  	&md_fail_last_dev.attr,
  	&md_serialize_policy.attr,
@@ -329,7 +328,7 @@ index 5a4095d04fbb..e4f9b147fef7 100644
  	&md_logical_block_size.attr,
  	NULL,
  };
-@@ -7198,6 +7416,7 @@ static void md_clean(struct mddev *mddev)
+@@ -7198,6 +7415,7 @@ static void md_clean(struct mddev *mddev)
  	mddev->curr_resync = MD_RESYNC_NONE;
  	atomic64_set(&mddev->resync_mismatches, 0);
  	mddev->suspend_lo = mddev->suspend_hi = 0;
@@ -337,7 +336,7 @@ index 5a4095d04fbb..e4f9b147fef7 100644
  	mddev->sync_speed_min = mddev->sync_speed_max = 0;
  	mddev->recovery = 0;
  	mddev->in_sync = 0;
-@@ -10984,6 +11203,11 @@ static int __init md_init(void)
+@@ -10984,6 +11202,11 @@ static int __init md_init(void)
  	if (!md_misc_wq)
  		goto err_misc_wq;
  
@@ -349,7 +348,7 @@ index 5a4095d04fbb..e4f9b147fef7 100644
  	ret = __register_blkdev(MD_MAJOR, "md", md_probe);
  	if (ret < 0)
  		goto err_md;
-@@ -11002,6 +11226,8 @@ static int __init md_init(void)
+@@ -11002,6 +11225,8 @@ static int __init md_init(void)
  err_mdp:
  	unregister_blkdev(MD_MAJOR, "md");
  err_md:
@@ -358,7 +357,7 @@ index 5a4095d04fbb..e4f9b147fef7 100644
  	destroy_workqueue(md_misc_wq);
  err_misc_wq:
  	md_llbitmap_exit();
-@@ -11310,6 +11536,7 @@ static __exit void md_exit(void)
+@@ -11310,6 +11535,7 @@ static __exit void md_exit(void)
  	}
  	spin_unlock(&all_mddevs_lock);
  
@@ -367,7 +366,7 @@ index 5a4095d04fbb..e4f9b147fef7 100644
  	md_bitmap_exit();
  }
 diff --git a/drivers/md/md.h b/drivers/md/md.h
-index 324ed441d856..dde4acd0916a 100644
+index 324ed441d856..170c34d8e08b 100644
 --- a/drivers/md/md.h
 +++ b/drivers/md/md.h
 @@ -500,6 +500,10 @@ struct mddev {
