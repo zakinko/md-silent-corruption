@@ -364,6 +364,9 @@ raid10_serialize_case() {	# layout
 		/dev/vda /dev/vdb /dev/vdc /dev/vdd || {
 		expect "$name: create array" 1; return; }
 	sp=/sys/block/md0/md/serialize_policy
+	# a kernel without the patch logs the refusal to the console, which
+	# lands in the middle of the FAIL line and hides its case name
+	dmesg -n 1
 	expect "$name: off by default" $([ "$(cat $sp)" = 0 ]; echo $?)
 	echo 1 > $sp 2>/dev/null
 	expect "$name: can be switched on" $([ "$(cat $sp)" = 1 ]; echo $?)
@@ -388,6 +391,7 @@ raid10_serialize_case() {	# layout
 	fi
 	echo 0 > $sp 2>/dev/null
 	expect "$name: can be switched off" $([ "$(cat $sp)" != 1 ]; echo $?)
+	dmesg -n 7
 	mdadm --stop /dev/md0 >/dev/null 2>&1
 	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
 	dmesg -c >/dev/null
