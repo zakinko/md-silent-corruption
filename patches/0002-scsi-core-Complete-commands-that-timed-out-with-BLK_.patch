@@ -1,4 +1,4 @@
-From fd5672b668137e40d5119532204bab8352f8a76e Mon Sep 17 00:00:00 2001
+From 37314935ee23233269f8a3e4966856974f816425 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Fri, 18 Dec 2026 02:28:31 +0900
 Subject: [PATCH 2/3] scsi: core: Complete commands that timed out with
@@ -8,11 +8,11 @@ When the error handler gives up on a command that timed out, it
 completes it with DID_TIME_OUT, but scsi_result_to_blk_status() sends
 that host byte to the default case, BLK_STS_IOERR.  Above the block
 layer a drive that stopped answering then looks the same as one that
-reported an I/O error, and BLK_STS_TIMEOUT, which exists for this, is
-only ever seen from null_blk.
+reported an I/O error, although BLK_STS_TIMEOUT exists for this and
+nbd, mtip32xx and the s390 dasd and eadm drivers already use it.
 
 Map DID_TIME_OUT to BLK_STS_TIMEOUT.  blk_path_error() treats both as
-possibly path related, so multipath behaves as before; the errno seen
+possibly path related, so multipath behaves as before.  The errno seen
 by the submitter becomes -ETIMEDOUT instead of -EIO.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>

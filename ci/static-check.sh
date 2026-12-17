@@ -10,7 +10,7 @@
 # every patch.
 set -u
 n=${1:?number of patches}
-objs="drivers/md/md.o drivers/md/raid1.o drivers/md/raid10.o drivers/md/raid5.o drivers/scsi/scsi_lib.o drivers/nvme/host/core.o"
+objs="drivers/md/md.o drivers/md/raid1.o drivers/md/raid10.o drivers/md/raid5.o drivers/scsi/scsi_lib.o drivers/nvme/host/core.o drivers/nvme/host/pci.o drivers/nvme/host/tcp.o drivers/nvme/host/rdma.o drivers/nvme/host/fc.o drivers/nvme/host/apple.o"
 out=$PWD/../static
 mkdir -p "$out"
 rc=0
@@ -35,7 +35,7 @@ build() {	# tag make-args...
 	# shellcheck disable=SC2086
 	make -k -j1 "$@" $objs >"$out/$tag.log" 2>&1
 	case "$*" in *C=2*)
-		[ "$(grep -c '^  CHECK ' "$out/$tag.log")" -ge 4 ] ||
+		[ "$(grep -c '^  CHECK ' "$out/$tag.log")" -ge 10 ] ||
 			{ echo "CHECKER DID NOT RUN ($tag)"; rc=1; } ;;
 	esac
 	# a build that stopped early would report no warnings at all
@@ -56,7 +56,7 @@ for cc in gcc clang; do
 	make -s $cfg defconfig
 	# W=2 and W=3 warn in common headers; with WERROR the build of
 	# every object stops at the first of them
-	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD -e BLK_DEV_NVME -d WERROR
+	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD -e BLK_DEV_NVME -e NVME_TCP -e INFINIBAND -e INFINIBAND_ADDR_TRANS -e NVME_RDMA -e NVME_FC -e COMPILE_TEST -e OF -e APPLE_RTKIT -e APPLE_SART -e NVME_APPLE -d WERROR
 	# shellcheck disable=SC2086
 	make -s $cfg olddefconfig
 	# shellcheck disable=SC2086
@@ -94,7 +94,7 @@ done
 
 if command -v smatch >/dev/null; then
 	make -s defconfig
-	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD -e BLK_DEV_NVME -d WERROR
+	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD -e BLK_DEV_NVME -e NVME_TCP -e INFINIBAND -e INFINIBAND_ADDR_TRANS -e NVME_RDMA -e NVME_FC -e COMPILE_TEST -e OF -e APPLE_RTKIT -e APPLE_SART -e NVME_APPLE -d WERROR
 	make -s olddefconfig
 	make -s -j"$(nproc)" prepare >/dev/null
 	for s in 0 $n; do
