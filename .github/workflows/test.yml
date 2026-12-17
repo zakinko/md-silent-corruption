@@ -68,6 +68,13 @@ jobs:
             expect_fail: |
               raid5-read-over-threshold: member is failed
               raid5-read-over-threshold: log names the threshold
+          # the rescue patch before a member with a write error behind it
+          # was kept from md_error() at the limit: the array is lost
+          - name: before-wes-read
+            patches: 'patches/000[123]-*.patch ci/variants/rescue-before-wes-read.patch patches/0005-*.patch'
+            expect_fail: |
+              raid5-wes-read-rescue: member is kept
+              raid5-wes-read-rescue: blocks outside the error ranges read back
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
