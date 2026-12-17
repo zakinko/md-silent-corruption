@@ -188,12 +188,17 @@ inactive_case() {
 	done
 	m=/sys/block/$md/md
 	astate=$(cat $m/array_state 2>/dev/null)
+	# give it what a raid1 member of a started array has, so that only
+	# the array not running is left to refuse the pin
+	echo raid1 > $m/level 2>/dev/null
+	echo 2 > $m/raid_disks 2>/dev/null
 	echo 0 > $m/dev-vda/slot 2>/dev/null
 	echo readfrom > $m/dev-vda/state 2>/dev/null; rc=$?
 	state=$(cat $m/dev-vda/state 2>/dev/null)
 	echo "  md=$md array_state=$astate level=$(cat $m/level 2>/dev/null) slot=$(cat $m/dev-vda/slot 2>/dev/null) pin rc=$rc state=$state"
-	expect "$name: the array is not started" \
-		$([ -n "$md" ] && [ "$astate" = inactive ]; echo $?)
+	expect "$name: the array is not started, a raid1 with vda in slot 0" \
+		$([ -n "$md" ] && [ "$astate" = inactive ] &&
+		  [ "$(cat $m/level)" = raid1 ] && [ "$(cat $m/dev-vda/slot)" = 0 ]; echo $?)
 	expect "$name: a member of an array not started cannot be pinned" \
 		$([ -n "$md" ] && [ $rc -ne 0 ] && case $state in (*readfrom*) false ;; esac; echo $?)
 	[ -n "$md" ] && mdadm --stop /dev/$md >/dev/null 2>&1
