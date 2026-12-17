@@ -1,0 +1,171 @@
+From 5e43b8f17b3087bb0f1f80a7bd2f93fb8085fc9d Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Fri, 18 Dec 2026 02:28:31 +0900
+Subject: [PATCH] nvme: complete a request that timed out with BLK_STS_TIMEOUT
+
+A request that times out is ended in one of two ways.  On PCIe the
+timeout handler first sends Abort, and the controller answers the
+aborted command with Command Abort Requested.  If that does not bring
+it back, or on the fabrics transports and on Apple, the queue or the
+controller is torn down and the request is cancelled with Host Aborted
+Command.  nvme_error_status() maps neither status, so the submitter
+gets BLK_STS_IOERR and cannot tell that the device stopped answering.
+
+Both statuses are also used for requests that did not time out: Abort
+can come from user space, and Host Aborted Command ends every request
+outstanding when a controller is reset or deleted for any reason.  So
+mark the request in each transport's timeout handler, and end a marked
+request that comes back with either status as BLK_STS_TIMEOUT.  The
+mark is cleared when the request is retried, so that it speaks for the
+last attempt only.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/nvme/host/apple.c |  2 ++
+ drivers/nvme/host/core.c  | 25 ++++++++++++++++++++++++-
+ drivers/nvme/host/fc.c    |  2 ++
+ drivers/nvme/host/nvme.h  | 10 ++++++++++
+ drivers/nvme/host/pci.c   |  2 ++
+ drivers/nvme/host/rdma.c  |  1 +
+ drivers/nvme/host/tcp.c   |  1 +
+ 7 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/nvme/host/apple.c b/drivers/nvme/host/apple.c
+index 7e104f43ecc9..c6746c1c4377 100644
+--- a/drivers/nvme/host/apple.c
++++ b/drivers/nvme/host/apple.c
+@@ -941,6 +941,8 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
+ 	unsigned long flags;
+ 	u32 csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
+ 
++	nvme_req_set_timed_out(req);
++
+ 	if (nvme_ctrl_state(&anv->ctrl) != NVME_CTRL_LIVE) {
+ 		/*
+ 		 * From rdma.c:
+diff --git a/drivers/nvme/host/core.c b/drivers/nvme/host/core.c
+index f4aa02869b79..ebfb9e3be376 100644
+--- a/drivers/nvme/host/core.c
++++ b/drivers/nvme/host/core.c
+@@ -336,6 +336,8 @@ static void nvme_retry_req(struct request *req)
+ 		delay = nvme_req(req)->ctrl->crdt[crd - 1] * 100;
+ 
+ 	nvme_req(req)->retries++;
++	/* this attempt timed out, not the one about to be made */
++	nvme_req(req)->flags &= ~NVME_REQ_TIMED_OUT;
+ 	if (ns)
+ 		atomic_long_inc(&ns->retries);
+ 
+@@ -463,9 +465,30 @@ static inline void __nvme_end_req(struct request *req)
+ 		nvme_mpath_end_request(req);
+ }
+ 
++/*
++ * A request that timed out is ended either by the controller, with Command
++ * Abort Requested in answer to the Abort the timeout handler sent, or by the
++ * host, with Host Aborted Command when the queue or the controller is torn
++ * down to recover.  Both statuses are also used for requests that did not time
++ * out, so they mean a timeout only on a request the timeout handler marked.
++ */
++static blk_status_t nvme_end_req_status(struct request *req)
++{
++	struct nvme_request *nr = nvme_req(req);
++
++	if (nr->flags & NVME_REQ_TIMED_OUT) {
++		switch (nr->status & NVME_SCT_SC_MASK) {
++		case NVME_SC_ABORT_REQ:
++		case NVME_SC_HOST_ABORTED_CMD:
++			return BLK_STS_TIMEOUT;
++		}
++	}
++	return nvme_error_status(nr->status);
++}
++
+ void nvme_end_req(struct request *req)
+ {
+-	blk_status_t status = nvme_error_status(nvme_req(req)->status);
++	blk_status_t status = nvme_end_req_status(req);
+ 
+ 	__nvme_end_req(req);
+ 	blk_mq_end_request(req, status);
+diff --git a/drivers/nvme/host/fc.c b/drivers/nvme/host/fc.c
+index 0b9ff50d26ff..b747533d3bb5 100644
+--- a/drivers/nvme/host/fc.c
++++ b/drivers/nvme/host/fc.c
+@@ -2548,6 +2548,8 @@ static enum blk_eh_timer_return nvme_fc_timeout(struct request *rq)
+ 	struct nvme_fc_cmd_iu *cmdiu = &op->cmd_iu;
+ 	struct nvme_command *sqe = &cmdiu->sqe;
+ 
++	nvme_req_set_timed_out(rq);
++
+ 	/*
+ 	 * Attempt to abort the offending command. Command completion
+ 	 * will detect the aborted io and will fail the connection.
+diff --git a/drivers/nvme/host/nvme.h b/drivers/nvme/host/nvme.h
+index 8833a463f1c8..2efac4307b70 100644
+--- a/drivers/nvme/host/nvme.h
++++ b/drivers/nvme/host/nvme.h
+@@ -276,6 +276,7 @@ enum {
+ 	NVME_REQ_USERCMD		= (1 << 1),
+ 	NVME_MPATH_IO_STATS		= (1 << 2),
+ 	NVME_MPATH_CNT_ACTIVE		= (1 << 3),
++	NVME_REQ_TIMED_OUT		= (1 << 4),
+ };
+ 
+ static inline struct nvme_request *nvme_req(struct request *req)
+@@ -283,6 +284,15 @@ static inline struct nvme_request *nvme_req(struct request *req)
+ 	return blk_mq_rq_to_pdu(req);
+ }
+ 
++/*
++ * Called first by each transport's timeout handler, so that the status the
++ * request is eventually ended with can be reported as BLK_STS_TIMEOUT.
++ */
++static inline void nvme_req_set_timed_out(struct request *req)
++{
++	nvme_req(req)->flags |= NVME_REQ_TIMED_OUT;
++}
++
+ static inline u16 nvme_req_qid(struct request *req)
+ {
+ 	if (!req->q->queuedata)
+diff --git a/drivers/nvme/host/pci.c b/drivers/nvme/host/pci.c
+index f8088d5aa724..f941424c8bae 100644
+--- a/drivers/nvme/host/pci.c
++++ b/drivers/nvme/host/pci.c
+@@ -2115,6 +2115,8 @@ static enum blk_eh_timer_return nvme_timeout(struct request *req)
+ 	u32 csts = readl(dev->bar + NVME_REG_CSTS);
+ 	u8 opcode;
+ 
++	nvme_req_set_timed_out(req);
++
+ 	/*
+ 	 * Shutdown the device immediately if we see it is disconnected. This
+ 	 * unblocks PCIe error handling if the nvme driver is waiting in
+diff --git a/drivers/nvme/host/rdma.c b/drivers/nvme/host/rdma.c
+index 32189fdfc0f5..3b0cf562a1e7 100644
+--- a/drivers/nvme/host/rdma.c
++++ b/drivers/nvme/host/rdma.c
+@@ -1992,6 +1992,7 @@ static enum blk_eh_timer_return nvme_rdma_timeout(struct request *rq)
+ 	struct nvme_command *cmd = req->req.cmd;
+ 	int qid = nvme_rdma_queue_idx(queue);
+ 
++	nvme_req_set_timed_out(rq);
+ 	dev_warn(ctrl->ctrl.device,
+ 		 "I/O tag %d (%04x) opcode %#x (%s) QID %d timeout\n",
+ 		 rq->tag, nvme_cid(rq), cmd->common.opcode,
+diff --git a/drivers/nvme/host/tcp.c b/drivers/nvme/host/tcp.c
+index 7ecc6c007f8d..1e74f51eae48 100644
+--- a/drivers/nvme/host/tcp.c
++++ b/drivers/nvme/host/tcp.c
+@@ -2945,6 +2945,7 @@ static enum blk_eh_timer_return nvme_tcp_timeout(struct request *rq)
+ 	struct nvme_command *cmd = &pdu->cmd;
+ 	int qid = nvme_tcp_queue_id(req->queue);
+ 
++	nvme_req_set_timed_out(rq);
+ 	dev_warn(ctrl->device,
+ 		 "I/O tag %d (%04x) type %d opcode %#x (%s) QID %d timeout\n",
+ 		 rq->tag, nvme_cid(rq), pdu->hdr.type, cmd->common.opcode,
+-- 
+2.54.0 (Apple Git-157)
+

@@ -171,20 +171,44 @@ scsi_timeout_case() {
 	real_done "echo 0 > $SD/opts; echo 0 > $SD/every_nth"
 }
 
-nvme_case() {	# how(timeout|ioerr) status
-	FI=/sys/kernel/debug/nvme0n1/fault_inject
-	[ -d $FI ] || { expect "nvme fault_inject present" 1; return; }
-	real_case nvme-$1 nvme0n1 "echo $2 > $FI/status; echo 1 > $FI/dont_retry; echo 0 > $FI/verbose; echo -1 > $FI/times; echo 100 > $FI/probability"
+nvme_ns() {	# serial -> the namespace of the controller with it
+	for c in /sys/class/nvme/nvme*; do
+		[ "$(cat $c/serial 2>/dev/null | tr -d ' ')" = "$1" ] &&
+			{ echo ${c##*/}n1; return; }
+	done
+}
+
+# A status injected on a command that never timed out is not a timeout,
+# whatever it is: the mark comes only from the timeout handler.
+nvme_case() {	# how status
+	ns=$(nvme_ns mdtest)
+	FI=/sys/kernel/debug/$ns/fault_inject
+	[ -d "$FI" ] || { expect "nvme fault_inject present" 1; return; }
+	real_case nvme-$1 $ns "echo $2 > $FI/status; echo 1 > $FI/dont_retry; echo 0 > $FI/verbose; echo -1 > $FI/times; echo 100 > $FI/probability"
 	expect "nvme-$1-failed: the member is faulty" \
 		$(echo "$st" | grep -q faulty; echo $?)
-	if [ $1 = timeout ]; then
-		expect "timeout-mark-nvme: state says timeout" \
-			$(echo "$st" | grep -qw timeout; echo $?)
-	else
-		expect "nvme-$1: state does not say timeout" \
-			$(echo "$st" | grep -qw timeout; [ $? -ne 0 ]; echo $?)
-	fi
+	expect "nvme-$1: state does not say timeout" \
+		$(echo "$st" | grep -qw timeout; [ $? -ne 0 ]; echo $?)
 	real_done "echo 0 > $FI/probability"
+}
+
+# A real timeout on the second NVMe disk, which QEMU throttles to 5 I/Os
+# a second, with a 200 ms request timeout and no retries.  The first
+# timeout sends Abort, which QEMU's NVMe does not act on; the second
+# resets the controller, which cancels the request with Host Aborted
+# Command.
+nvme_reset_case() {
+	ns=$(nvme_ns mdslow)
+	[ -n "$ns" ] || { expect "slow nvme disk present" 1; return; }
+	P=/sys/module/nvme_core/parameters
+	real_case nvme-reset $ns "echo 0 > $P/max_retries; echo 200 > /sys/block/$ns/queue/io_timeout"
+	expect "nvme-reset-failed: the member is faulty" \
+		$(echo "$st" | grep -q faulty; echo $?)
+	expect "nvme-reset-control: the controller was reset after a timeout" \
+		$(dmesg | grep -q "timeout, reset controller"; echo $?)
+	expect "timeout-mark-nvme: state says timeout after a controller reset" \
+		$(echo "$st" | grep -qw timeout; echo $?)
+	real_done "echo 5 > $P/max_retries; echo 30000 > /sys/block/$ns/queue/io_timeout"
 }
 
 mount -t configfs none /sys/kernel/config 2>/dev/null
@@ -197,10 +221,11 @@ if [ -d $CFS ]; then
 	fail_case 1 2 timeout
 	fail_case 10 4 timeout
 	fail_case 5 3 timeout
-	# a Write Fault (0x280) must not read as a timeout; Command Abort
-	# Requested (0x7) must
+	# neither a Write Fault (0x280) nor Command Abort Requested (0x7)
+	# that came without a timeout reads as one
 	nvme_case ioerr 0x280
-	nvme_case timeout 0x7
+	nvme_case abort-status 0x7
+	nvme_reset_case
 	# last: the scsi_debug disk may be left offline
 	scsi_timeout_case
 else
