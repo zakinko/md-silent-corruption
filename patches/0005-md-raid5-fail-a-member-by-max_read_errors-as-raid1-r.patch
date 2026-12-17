@@ -1,8 +1,8 @@
-From d2a80179677165b61ef34dfe0484ade55bb97d27 Mon Sep 17 00:00:00 2001
+From 5599bcb9de778dcc3e47b86c42f7bb3a6a7a88a8 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:35:51 +0900
-Subject: [PATCH 5/5] md/raid5: fail a member by max_read_errors, as
- raid1/raid10 do
+Subject: [PATCH] md/raid5: fail a member by max_read_errors, as raid1/raid10
+ do
 
 raid5 counted every failed read in rdev->read_errors, cleared it on
 any successful read, and failed the member only after more than
@@ -198,12 +198,12 @@ index 341a9785e3f2..e29628e1ff80 100644
  			  mdname(mddev), rdev->bdev, read_errors, max_read_errors);
  		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Failing raid device\n",
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 454203fee0e0..4631b0e2eb4e 100644
+index 9788cbdabe6d..442224ae84a7 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -2761,6 +2761,19 @@ static void shrink_stripes(struct r5conf *conf)
- 	conf->slab_cache = NULL;
- }
+@@ -2763,6 +2763,19 @@ static void shrink_stripes(struct r5conf *conf)
+ 
+ static void raid5_break_for_reads(struct r5conf *conf, struct md_rdev *rdev);
  
 +static bool raid5_exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev)
 +{
@@ -221,7 +221,7 @@ index 454203fee0e0..4631b0e2eb4e 100644
  static void raid5_end_read_request(struct bio * bi)
  {
  	struct stripe_head *sh = bi->bi_private;
-@@ -2818,18 +2831,12 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2820,18 +2833,12 @@ static void raid5_end_read_request(struct bio * bi)
  			 * must be preparing for prexor in rmw
  			 */
  			set_bit(R5_OrigPageUPTDODATE, &sh->dev[i].flags);
@@ -240,7 +240,7 @@ index 454203fee0e0..4631b0e2eb4e 100644
  		if (test_bit(R5_ReadRepl, &sh->dev[i].flags))
  			pr_warn_ratelimited(
  				"md/raid:%s: read error on replacement device (sector %llu on %pg).\n",
-@@ -2852,15 +2859,13 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2854,15 +2861,13 @@ static void raid5_end_read_request(struct bio * bi)
  				mdname(conf->mddev),
  				(unsigned long long)s,
  				rdev->bdev);

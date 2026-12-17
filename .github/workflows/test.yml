@@ -43,7 +43,7 @@ jobs:
           # the rescue patch without its WriteErrorSeen test: a member
           # that lost a write is kept, and what it holds is read back
           - name: without-write-error-seen
-            patches: 'patches/000[12]-*.patch patches/0003-*.patch ci/variants/rescue-without-write-error-seen.patch patches/0005-*.patch'
+            patches: 'patches/000[12]-*.patch patches/0003-*.patch ci/variants/rescue-without-write-error-seen.patch ci/variants/mre-on-older-rescue.patch'
             expect_fail: |
               raid5-nobbl-rescue-write: member is failed
               raid5-sbwrite-rescue: member is failed
@@ -71,7 +71,7 @@ jobs:
           # the rescue patch before a member with a write error behind it
           # was kept from md_error() at the limit: the array is lost
           - name: before-wes-read
-            patches: 'patches/000[123]-*.patch ci/variants/rescue-before-wes-read.patch patches/0005-*.patch'
+            patches: 'patches/000[123]-*.patch ci/variants/rescue-before-wes-read.patch ci/variants/mre-on-older-rescue.patch'
             expect_fail: |
               raid5-wes-read-rescue: member is kept
               raid5-wes-read-rescue: blocks outside the error ranges read back
