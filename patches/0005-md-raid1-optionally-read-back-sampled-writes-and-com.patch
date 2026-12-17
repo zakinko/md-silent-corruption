@@ -423,7 +423,7 @@ index 324ed441d856..dde4acd0916a 100644
 +{
 +	clone->bi_io_vec = c->bvecs;
 +	clone->bi_iter.bi_idx = 0;
-+	clone->bi_iter.bi_bvec_done = 0;
++	clone->bi_iter.bi_offset = 0;
 +}
 +
 +/* Whether this write should be read back and compared, see write_verify. */
