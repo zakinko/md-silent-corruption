@@ -113,7 +113,82 @@ fail_case() {	# level ndisks how(timeout|ioerr)
 	dmesg -c >/dev/null
 }
 
+# The same mark on real drivers.  A scsi_debug disk told to answer
+# nothing: the SCSI error handler gives up on the command with
+# DID_TIME_OUT.  An NVMe disk (QEMU's) whose fault injection completes
+# commands with Command Abort Requested, the status a command aborted by
+# the timeout handler comes back with; a Write Fault is the control.
+sd_disk() {
+	for d in /sys/block/sd*; do
+		grep -q scsi_debug $d/device/model 2>/dev/null && { echo ${d##*/}; return; }
+	done
+}
+
+real_case() {	# name dev arm-command
+	name=$1 dev=$2
+	echo "=== $name"
+	nb_create nt0 || { expect "$name: null_blk nt0" 1; return; }
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/nt0 /dev/$dev &&
+	mdadm --stop /dev/md0 >/dev/null 2>&1 &&
+	mdadm --assemble /dev/md0 --run --quiet --update=no-bbl /dev/nt0 /dev/$dev || {
+		expect "$name: create array" 1; nb_remove nt0; return; }
+	eval "$3"
+	dd if=/dev/urandom of=/dev/md0 bs=1M count=1 oflag=direct 2>/dev/null &
+	ddpid=$!
+	t=0
+	while ! state_of md0 $dev | grep -q faulty; do
+		t=$((t + 1))
+		[ $t -gt 120 ] && break
+		sleep 1
+	done
+	st=$(state_of md0 $dev)
+	echo "  $dev state: $st after ${t}s"
+}
+
+real_done() {	# disarm-command
+	eval "$1"
+	t=0
+	while kill -0 $ddpid 2>/dev/null && [ $t -lt 60 ]; do
+		sleep 1; t=$((t + 1))
+	done
+	kill -0 $ddpid 2>/dev/null && echo "  the write to md0 did not finish"
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	nb_remove nt0
+	dmesg -c >/dev/null
+}
+
+scsi_timeout_case() {
+	sd=$(sd_disk)
+	[ -n "$sd" ] || { expect "scsi_debug disk present" 1; return; }
+	echo 2 > /sys/block/$sd/device/timeout
+	SD=/sys/bus/pseudo/drivers/scsi_debug
+	real_case scsi-timeout $sd "echo 1 > $SD/every_nth; echo 4 > $SD/opts"
+	expect "scsi-timeout-failed: the member is faulty" \
+		$(echo "$st" | grep -q faulty; echo $?)
+	expect "timeout-mark-scsi: state says timeout" \
+		$(echo "$st" | grep -qw timeout; echo $?)
+	real_done "echo 0 > $SD/opts; echo 0 > $SD/every_nth"
+}
+
+nvme_case() {	# how(timeout|ioerr) status
+	FI=/sys/kernel/debug/nvme0n1/fault_inject
+	[ -d $FI ] || { expect "nvme fault_inject present" 1; return; }
+	real_case nvme-$1 nvme0n1 "echo $2 > $FI/status; echo 1 > $FI/dont_retry; echo 0 > $FI/verbose; echo -1 > $FI/times; echo 100 > $FI/probability"
+	expect "nvme-$1-failed: the member is faulty" \
+		$(echo "$st" | grep -q faulty; echo $?)
+	if [ $1 = timeout ]; then
+		expect "timeout-mark-nvme: state says timeout" \
+			$(echo "$st" | grep -qw timeout; echo $?)
+	else
+		expect "nvme-$1: state does not say timeout" \
+			$(echo "$st" | grep -qw timeout; [ $? -ne 0 ]; echo $?)
+	fi
+	real_done "echo 0 > $FI/probability"
+}
+
 mount -t configfs none /sys/kernel/config 2>/dev/null
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
 if [ -d $CFS ]; then
 	# negative controls first: an I/O error must not read as a timeout
 	fail_case 1 2 ioerr
@@ -122,6 +197,12 @@ if [ -d $CFS ]; then
 	fail_case 1 2 timeout
 	fail_case 10 4 timeout
 	fail_case 5 3 timeout
+	# a Write Fault (0x280) must not read as a timeout; Command Abort
+	# Requested (0x7) must
+	nvme_case ioerr 0x280
+	nvme_case timeout 0x7
+	# last: the scsi_debug disk may be left offline
+	scsi_timeout_case
 else
 	expect "null_blk configfs present" 1
 fi

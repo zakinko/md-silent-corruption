@@ -1,0 +1,37 @@
+From b1e006913528bc658ea97fd7c153c17d210d19cb Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Fri, 18 Dec 2026 02:28:31 +0900
+Subject: [PATCH 3/3] nvme: complete a command aborted after a timeout with
+ BLK_STS_TIMEOUT
+
+The host sends Abort only from its timeout handler, and the command it
+aborts comes back with Command Abort Requested.  nvme_error_status()
+has no case for that status and returns BLK_STS_IOERR, so the
+submitter cannot tell the command timed out.
+
+Return BLK_STS_TIMEOUT for it, as SCSI does for DID_TIME_OUT.  A
+command that is still outstanding when the controller is reset is
+cancelled with Host Aborted Command, which is also used for cancels
+that have nothing to do with a timeout, and is left as it is.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/nvme/host/core.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/nvme/host/core.c b/drivers/nvme/host/core.c
+index f4aa02869b79..ac01449b41f9 100644
+--- a/drivers/nvme/host/core.c
++++ b/drivers/nvme/host/core.c
+@@ -315,6 +315,8 @@ static blk_status_t nvme_error_status(u16 status)
+ 		return BLK_STS_RESV_CONFLICT;
+ 	case NVME_SC_HOST_PATH_ERROR:
+ 		return BLK_STS_TRANSPORT;
++	case NVME_SC_ABORT_REQ:
++		return BLK_STS_TIMEOUT;
+ 	case NVME_SC_ZONE_TOO_MANY_ACTIVE:
+ 		return BLK_STS_ZONE_ACTIVE_RESOURCE;
+ 	case NVME_SC_ZONE_TOO_MANY_OPEN:
+-- 
+2.54.0 (Apple Git-157)
+

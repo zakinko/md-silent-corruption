@@ -37,7 +37,14 @@ jobs:
           # the patch left out: the test has to notice
           - name: without-timeout-mark
             patches: ''
-            expect_fail: timeout-mark
+            expect_fail: timeout-mark timeout-mark-scsi timeout-mark-nvme
+          # SCSI and NVMe each left out: their mark has to go missing
+          - name: without-scsi-timeout
+            patches: '000[13]-*'
+            expect_fail: timeout-mark-scsi
+          - name: without-nvme-timeout
+            patches: '000[12]-*'
+            expect_fail: timeout-mark-nvme
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

@@ -1,0 +1,38 @@
+From 0fc9db36defc479d9b8475a4fa0ccaee9fbfc42e Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Fri, 18 Dec 2026 02:28:31 +0900
+Subject: [PATCH 2/3] scsi: complete a command that timed out with
+ BLK_STS_TIMEOUT
+
+When the error handler gives up on a command that timed out, it
+completes it with DID_TIME_OUT, but scsi_result_to_blk_status() sends
+that host byte to the default case, BLK_STS_IOERR.  Above the block
+layer a drive that stopped answering then looks the same as one that
+reported an I/O error, and BLK_STS_TIMEOUT, which exists for this, is
+only ever seen from null_blk.
+
+Map DID_TIME_OUT to BLK_STS_TIMEOUT.  blk_path_error() treats both as
+possibly path related, so multipath behaves as before; the errno seen
+by the submitter becomes -ETIMEDOUT instead of -EIO.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/scsi/scsi_lib.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/scsi/scsi_lib.c b/drivers/scsi/scsi_lib.c
+index ab39514cc0c6..9fdca62fbd2a 100644
+--- a/drivers/scsi/scsi_lib.c
++++ b/drivers/scsi/scsi_lib.c
+@@ -744,6 +744,8 @@ static blk_status_t scsi_result_to_blk_status(int result)
+ 	case DID_TRANSPORT_FAILFAST:
+ 	case DID_TRANSPORT_MARGINAL:
+ 		return BLK_STS_TRANSPORT;
++	case DID_TIME_OUT:
++		return BLK_STS_TIMEOUT;
+ 	default:
+ 		return BLK_STS_IOERR;
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+
