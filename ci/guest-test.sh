@@ -561,7 +561,10 @@ copy_r5_races() {
 	wait_pid $pid 60 || hung=1
 	t1=$(date +%s)
 	dm_set slow /dev/vda good
-	r=$(dmesg | sed -n 's/.*readcopy-n: //p' | tail -1)
+	# init returns an error so the module is not kept, and the read can
+	# be made a second time; that one starts with check running and is
+	# refused.  The first is the one that was in flight.
+	r=$(dmesg | sed -n 's/.*readcopy-n: //p' | head -1)
 	echo "  the read took $((t1 - t0)) s"
 	echo "  copy 2 with check started behind it: $r"
 	expect "$name: copy 2 in flight when check starts finishes" $hung
