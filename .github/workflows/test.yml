@@ -55,6 +55,8 @@ jobs:
             patches: 'patches/000[123]-*.patch ci/variants/rescue-before-review.patch ci/variants/mre-before-review.patch'
             expect_fail: |
               raid5-spare-rescue: the rebuild does not go on
+              raid5-wes-read-rescue: member is kept
+              raid5-wes-read-rescue: blocks outside the error ranges read back
               raid5-readonly-over-threshold: member is not failed
               raid5-check-not-counted: member is not failed
               raid5-check-not-counted: every bad block was corrected

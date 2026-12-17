@@ -733,6 +733,12 @@ run_raid5_wes_read_case() {	# name rescue(yes|no)
 		$([ $outside_bad -eq 0 ]; echo $?)
 	expect "$name: the read error range fails" \
 		$([ $inside_eio -gt 0 ]; echo $?)
+	# array_state says "broken" only once the array is clean again; it
+	# reads "active" until the safe mode delay after the last write
+	n=0
+	while [ "$(cat /sys/block/md0/md/array_state)" = active ] && [ $n -lt 10 ]; do
+		sleep 1; n=$((n + 1))
+	done
 	astate=$(cat /sys/block/md0/md/array_state)
 	dd if=$W/pat of=/dev/md0 bs=64k count=1 oflag=direct 2>/dev/null
 	wrc=$?
