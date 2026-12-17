@@ -1,4 +1,4 @@
-From 185d6f728b871a1b07fb0017c139496c6f915d45 Mon Sep 17 00:00:00 2001
+From d2a80179677165b61ef34dfe0484ade55bb97d27 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:35:51 +0900
 Subject: [PATCH 5/5] md/raid5: fail a member by max_read_errors, as
@@ -16,8 +16,10 @@ the count with the same check_decay_read_errors(), and fail the member
 once it passes max_read_errors.  The decay and the count move to md.h
 so that raid5 shares them with raid1/raid10.  The unit is the stripe
 block, 4 KiB unless stripe_size says otherwise, so one read over a bad
-area can count several times; the errors met by check, repair and
-resync are counted as well as those of normal reads.  As in raid1,
+area can count several times.  Only errors met by normal reads count:
+those met by check, repair, resync or recovery are rewritten and
+reported as before, but not counted, as raid1/raid10 do not count what
+fix_sync_read_error() repairs.  As in raid1,
 nothing is counted while the array is read-only, since nothing is
 rewritten then.  A dead member still fails, since every read it gets
 is counted.  This changes the default for raid5/6: a member is now
@@ -33,17 +35,17 @@ Document max_read_errors in md.rst, which did not mention it.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst | 12 +++++++
+ Documentation/admin-guide/md.rst | 13 +++++++
  drivers/md/md.h                  | 59 ++++++++++++++++++++++++++++++--
  drivers/md/raid1-10.c            | 39 +--------------------
- drivers/md/raid5.c               | 34 ++++++++++--------
- 4 files changed, 89 insertions(+), 55 deletions(-)
+ drivers/md/raid5.c               | 35 +++++++++++--------
+ 4 files changed, 91 insertions(+), 55 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index e676896cd34c..7d354832ed31 100644
+index e676896cd34c..5f974df1cd6f 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -386,6 +386,18 @@ All md devices contain:
+@@ -386,6 +386,19 @@ All md devices contain:
       This indicates the UUID of the array in the following format:
       xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
  
@@ -51,13 +53,14 @@ index e676896cd34c..7d354832ed31 100644
 +     The number of read errors a member may have corrected by rewriting
 +     before it is failed (raid1, raid10, raid4/5/6).  The count is kept
 +     per member, and halved for every hour since its last read error.
-+     raid1 and raid10 count each read request that has to be repaired;
++     raid1 and raid10 count each read request that has to be repaired.
 +     raid4/5/6 count each stripe block (``stripe_size``, 4 KiB by
-+     default), so one large read over a
-+     bad area can count several times.  Errors met by any read are
-+     counted, including those of ``check``, ``repair`` and ``resync``.
-+     Nothing is counted while the array is read-only, since nothing is
-+     rewritten then.  Default is 20.
++     default), so one read over a bad area can count several times.
++     Only errors met by normal reads are counted: those met by
++     ``check``, ``repair``, ``resync`` or recovery are rewritten and
++     reported, as in raid1 and raid10, but do not count.  Nothing is
++     counted while the array is read-only, since nothing is rewritten
++     then.  Default is 20.
 +
    bitmap_type
       [RW] When read, this file will display the current and available
@@ -195,7 +198,7 @@ index 341a9785e3f2..e29628e1ff80 100644
  			  mdname(mddev), rdev->bdev, read_errors, max_read_errors);
  		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Failing raid device\n",
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 454203fee0e0..7c5322aae8fe 100644
+index 454203fee0e0..4631b0e2eb4e 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
 @@ -2761,6 +2761,19 @@ static void shrink_stripes(struct r5conf *conf)
@@ -237,7 +240,7 @@ index 454203fee0e0..7c5322aae8fe 100644
  		if (test_bit(R5_ReadRepl, &sh->dev[i].flags))
  			pr_warn_ratelimited(
  				"md/raid:%s: read error on replacement device (sector %llu on %pg).\n",
-@@ -2852,15 +2859,12 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2852,15 +2859,13 @@ static void raid5_end_read_request(struct bio * bi)
  				mdname(conf->mddev),
  				(unsigned long long)s,
  				rdev->bdev);
@@ -252,6 +255,7 @@ index 454203fee0e0..7c5322aae8fe 100644
 -			}
 +		} else if (bi->bi_status != BLK_STS_PROTECTION &&
 +			   !conf->mddev->ro &&
++			   !test_bit(STRIPE_SYNCING, &sh->state) &&
 +			   (test_bit(R5_ReadNoMerge, &sh->dev[i].flags) ||
 +			    (sh->qd_idx >= 0 && sh->pd_idx == i)) &&
 +			   raid5_exceed_read_errors(conf->mddev, rdev)) {
