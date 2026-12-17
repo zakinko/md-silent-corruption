@@ -790,8 +790,21 @@ copy_checks() {
 		echo "  after: member byte 22 $byte, copy 1 alone: $r"
 		# copy 2 is rebuilt from P and does not need Q, on the first member
 		qoff=$(cat /sys/block/md0/md/dev-vda/offset)
+		qsum=$(dd if=/dev/vda bs=512 skip=$qoff count=8 iflag=direct 2>/dev/null | md5sum)
 		echo "$qoff 8" > /sys/block/md0/md/dev-vda/bad_blocks
 		copy_is $name /dev/md0 2 "0 7838787878" "does not need Q"
+		# Q was rebuilt alongside copy 2 and is not the member's;
+		# a plain read of the stripe afterwards must not write it
+		# over the bad block
+		dd if=/dev/md0 of=/dev/null bs=4k count=1 iflag=direct 2>/dev/null
+		sync
+		sleep 1
+		bb=$(cat /sys/block/md0/md/dev-vda/bad_blocks)
+		echo "  Q bad_blocks after: $bb"
+		expect "$name: the bad block on Q is left in place" \
+			$(echo "$bb" | grep -q "^$qoff 8\$"; echo $?)
+		expect "$name: Q is not rewritten with the rebuilt value" \
+			$([ "$(dd if=/dev/vda bs=512 skip=$qoff count=8 iflag=direct 2>/dev/null | md5sum)" = "$qsum" ]; echo $?)
 	fi
 	if [ $level = 5 ]; then
 		# a copy rebuilt from parity needs every member
