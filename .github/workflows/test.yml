@@ -49,6 +49,13 @@ jobs:
             patches: 'patches/000[1234]-*.patch ci/variants/rescue-before-review.patch'
             expect_fail: |
               raid5-spare-rescue: the rebuild does not go on
+          # the rescue patch before a member with a write error behind it
+          # was kept from md_error() at the limit: the array is lost
+          - name: before-wes-read
+            patches: 'patches/000[1234]-*.patch ci/variants/rescue-before-wes-read.patch'
+            expect_fail: |
+              raid5-wes-read-rescue: member is kept
+              raid5-wes-read-rescue: blocks outside the error ranges read back
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
