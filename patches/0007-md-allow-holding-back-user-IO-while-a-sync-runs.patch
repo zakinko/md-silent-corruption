@@ -45,7 +45,7 @@ index 945ca0ea2ac2..d28187bbb1ee 100644
       This shows the number of sectors that have been completed of
       whatever the current sync_action is, followed by the number of
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 5a4095d04fbb..f55cb7ec067e 100644
+index 5a4095d04fbb..068380d25555 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
 @@ -440,6 +440,53 @@ check_suspended:
@@ -87,7 +87,7 @@ index 5a4095d04fbb..f55cb7ec067e 100644
 +	    (bio->bi_opf & REQ_NOWAIT) || !md_sync_running(mddev))
 +		return;
 +
-+	if ((unsigned int)atomic_add_return(bio_sectors(bio),
++	if ((unsigned int)atomic_add_return((int)bio_sectors(bio),
 +					    &mddev->sync_throttle_cnt) < size * 2)
 +		return;
 +	atomic_set(&mddev->sync_throttle_cnt, 0);
