@@ -1,4 +1,4 @@
-From 77fc394e36c1fa46116b65eda59f8370487728b6 Mon Sep 17 00:00:00 2001
+From 70c977b2fc7bf8fe4645afb0b96731306d30fffc Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 15:50:43 +0900
 Subject: [PATCH] md/raid5: keep a member beyond redundancy for reads only
@@ -6,12 +6,12 @@ Subject: [PATCH] md/raid5: keep a member beyond redundancy for reads only
 Test variant: without the WriteErrorSeen test in raid5_error().
 ---
  Documentation/admin-guide/md.rst |  13 ++++
- drivers/md/raid5.c               | 111 +++++++++++++++++++++++++++++--
+ drivers/md/raid5.c               | 122 +++++++++++++++++++++++++++++--
  drivers/md/raid5.h               |   1 +
- 3 files changed, 119 insertions(+), 6 deletions(-)
+ 3 files changed, 130 insertions(+), 6 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..fc2f657223b9 100644
+index 5387433ec729..e676896cd34c 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
 @@ -821,3 +821,16 @@ These currently include:
@@ -24,15 +24,15 @@ index 5387433ec729..fc2f657223b9 100644
 +      while the array is already at the limit of its redundancy, or
 +      that cannot read a block at that limit, stays in the array for
 +      reads only, and the array becomes ``broken``:
-+      new writes are refused and no recovery, resync or reshape is
-+      started, but every stripe that the remaining members can still
-+      read is returned.  Stripes they cannot read fail with an I/O
-+      error.  A member that has had a write error is failed as
++      new writes are refused, no recovery, resync or reshape is
++      started and a spare being rebuilt is taken out, but every
++      stripe that the remaining members can still read is returned.
++      Stripes they cannot read fail with an I/O error.  A member that has had a write error is failed as
 +      before, since what it holds may no longer match the parity.
 +      The state is not recorded in the metadata; stopping and
 +      assembling the array again clears it.  Default is 0.
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 29d4f57e4b54..a772ff30232a 100644
+index 29d4f57e4b54..b31bae8edca5 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
 @@ -2824,6 +2824,7 @@ static void raid5_end_read_request(struct bio * bi)
@@ -194,6 +194,24 @@ index 29d4f57e4b54..a772ff30232a 100644
  	&raid5_rmw_level.attr,
  	&raid5_stripe_size.attr,
  	&r5c_journal_mode.attr,
+@@ -8647,6 +8746,17 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+ 		/* no point adding a device */
+ 		return -EINVAL;
+ 
++	/*
++	 * MD_BROKEN short of the limit means 'rescue' kept a failing member
++	 * for reads only.  A spare that recovery left part-built was taken
++	 * out by raid5_remove_disk(), since has_failed() is true; putting it
++	 * back would rebuild it from that member, over and over at the first
++	 * block it cannot read.
++	 */
++	if (test_bit(MD_BROKEN, &mddev->flags) &&
++	    mddev->degraded <= conf->max_degraded)
++		return -EBUSY;
++
+ 	if (rdev->raid_disk >= 0)
+ 		first = last = rdev->raid_disk;
+ 
 diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
 index e64be9ef8240..6a01b424ad6b 100644
 --- a/drivers/md/raid5.h
