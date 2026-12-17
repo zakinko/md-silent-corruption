@@ -1,4 +1,4 @@
-From 0bb28111d1c09353621954949d2ed2279242277e Mon Sep 17 00:00:00 2001
+From a5f25a90d2007cfc421196912967eca298b3fbda Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:57 +0900
 Subject: [PATCH 6/8] block: let a read ask for one copy of the data
