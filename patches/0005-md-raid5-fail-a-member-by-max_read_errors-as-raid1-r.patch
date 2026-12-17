@@ -1,4 +1,4 @@
-From 120ed5915bbc238834baab992d7d7d6f11354802 Mon Sep 17 00:00:00 2001
+From 185d6f728b871a1b07fb0017c139496c6f915d45 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:35:51 +0900
 Subject: [PATCH 5/5] md/raid5: fail a member by max_read_errors, as
@@ -40,7 +40,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  4 files changed, 89 insertions(+), 55 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index fc2f657223b9..5ff2f5a1801a 100644
+index e676896cd34c..7d354832ed31 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
 @@ -386,6 +386,18 @@ All md devices contain:
@@ -195,7 +195,7 @@ index 341a9785e3f2..e29628e1ff80 100644
  			  mdname(mddev), rdev->bdev, read_errors, max_read_errors);
  		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Failing raid device\n",
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 278669180a92..fbcbda9015ea 100644
+index 454203fee0e0..7c5322aae8fe 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
 @@ -2761,6 +2761,19 @@ static void shrink_stripes(struct r5conf *conf)

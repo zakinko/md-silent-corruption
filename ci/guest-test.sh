@@ -424,6 +424,11 @@ run_raid5_rewrite_case() {	# name rescue(yes|no)
 		{ expect "$name: assemble array" 1; return; }
 	off=$(cat /sys/block/md0/md/dev-$d/offset)
 	[ $rescue = yes ] && echo 1 > /sys/block/md0/md/rescue
+	# every block that does not read back counts against max_read_errors
+	# where that patch is in; this case is about rescue alone
+	echo 10000 > /sys/block/md0/md/max_read_errors
+	# "read error NOT corrected" is rate limited; let the last burst pass
+	sleep 6
 	r5r_table $off | dmsetup reload --noudevsync r5d &&
 		dmsetup resume --noudevsync r5d
 	r5_read_bounded $name $W/res || return

@@ -45,10 +45,19 @@ jobs:
           - name: without-write-error-seen
             patches: 'patches/000[12]-*.patch patches/0003-*.patch ci/variants/rescue-without-write-error-seen.patch patches/0005-*.patch'
             expect_fail: |
-              raid5-nobbl-rescue-write: no block returns wrong data
               raid5-nobbl-rescue-write: member is failed
               raid5-sbwrite-rescue: member is failed
               raid5-pplwrite-rescue: member is failed
+          # both patches as they were before the review: a failed
+          # rewrite fails the member with rescue set, a part-built spare
+          # is rebuilt again from the member kept for reads, and read
+          # errors are counted on a read-only array
+          - name: before-review
+            patches: 'patches/000[123]-*.patch ci/variants/rescue-before-review.patch ci/variants/mre-before-review.patch'
+            expect_fail: |
+              raid5-rewrite-rescue: member is kept
+              raid5-spare-rescue: the rebuild does not go on
+              raid5-readonly-over-threshold: member is not failed
           # without the raid5 patch, a member that keeps needing its
           # reads corrected is never failed; the threshold cases have
           # to catch that
