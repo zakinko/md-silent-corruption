@@ -401,7 +401,7 @@ copy_checks() {
 	copy_is $name /dev/md0 $((copies + 1)) "-22 0000000000" "is refused"
 	# nothing was written back: the bad member still holds the bad byte
 	off=$(cat /sys/block/md0/md/dev-${b#/dev/}/offset)
-	byte=$(dd if=$b bs=512 skip=$off count=1 2>/dev/null | od -An -tx1 -j21 -N1 | tr -d ' ')
+	byte=$(dd if=$b bs=512 skip=$off count=1 iflag=direct 2>/dev/null | od -An -tx1 -j21 -N1 | tr -d ' ')
 	expect "$name: the bad member is left as it was" $([ "$byte" = 40 ]; echo $?)
 	if [ $level = 6 ]; then
 		# copy 3 and copy 1 of one block at the same time
@@ -418,6 +418,9 @@ copy_checks() {
 			$([ $hung = 0 ] && [ "$(field "$r" err)" = 0 ] && [ "$(field "$r" good)" = 0 ]; echo $?)
 		expect "$name: copy 3 beside copy 1 is always rebuilt from Q" \
 			$([ $hung = 0 ] && [ "$(field "$r2" err)" = 0 ] && [ "$(field "$r2" bad)" = 0 ]; echo $?)
+		byte=$(dd if=$b bs=512 skip=$off count=1 iflag=direct 2>/dev/null | od -An -tx1 -j21 -N1 | tr -d ' ')
+		r=$(readcopy_n /dev/md0 0 1 4096 1)
+		echo "  after: member byte 22 $byte, copy 1 alone: $r"
 		# copy 2 is rebuilt from P and does not need Q, on the first member
 		qoff=$(cat /sys/block/md0/md/dev-vda/offset)
 		echo "$qoff 8" > /sys/block/md0/md/dev-vda/bad_blocks
@@ -523,6 +526,10 @@ copy_r5_races() {
 		$([ "$(field "$r" err)" = 0 ] && [ "$(field "$r" good)" = 0 ]; echo $?)
 	expect "$name: copy 2 beside copy 1 is always rebuilt" \
 		$([ "$(field "$r2" err)" = 0 ] && [ "$(field "$r2" bad)" = 0 ]; echo $?)
+	# what the member holds now, and copy 1 on its own
+	byte=$(dd if=$b bs=512 skip=$off count=1 iflag=direct 2>/dev/null | od -An -tx1 -j21 -N1 | tr -d ' ')
+	r=$(readcopy_n /dev/md0 0 1 4096 1)
+	echo "  after: member byte 22 $byte, copy 1 alone: $r"
 
 	# a read still waiting for a member when check starts: check waits
 	# for it, and the read returns the rebuilt data
@@ -531,7 +538,12 @@ copy_r5_races() {
 	dmesg -c >/dev/null
 	insmod /readcopy.ko dev=/dev/md0 sector=0 copy=2 2>/dev/null &
 	pid=$!
-	sleep 1
+	# start check only once the read is waiting for the slow member
+	n=0
+	while [ "$(awk '{print $1}' /sys/block/${s#/dev/}/inflight)" = 0 ] && [ $n -lt 50 ]; do
+		n=$((n + 1)); usleep 100000
+	done
+	echo "  reads in flight on the slow member: $(cat /sys/block/${s#/dev/}/inflight)"
 	echo 0 > /sys/block/md0/md/sync_min
 	echo 128 > /sys/block/md0/md/sync_max
 	echo check > /sys/block/md0/md/sync_action
@@ -583,7 +595,7 @@ copy_r5_races() {
 	expect "$name: copy 2 is rebuilt over a bad block" \
 		$([ "$(field "$r" err)" = 0 ] && [ "$(field "$r" good)" = 1 ]; echo $?)
 	sleep 1
-	byte=$(dd if=$b bs=512 skip=$off count=1 2>/dev/null | od -An -tx1 -j21 -N1 | tr -d ' ')
+	byte=$(dd if=$b bs=512 skip=$off count=1 iflag=direct 2>/dev/null | od -An -tx1 -j21 -N1 | tr -d ' ')
 	echo "  member byte 22: $byte, bad_blocks: $(cat $sb/bad_blocks | tr '\n' ' ')"
 	expect "$name: nothing is written over the bad block" \
 		$([ "$byte" = 40 ] && [ "$(cat $sb/bad_blocks)" = "$bbl" ]; echo $?)
