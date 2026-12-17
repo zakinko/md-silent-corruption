@@ -42,7 +42,14 @@ jobs:
           # replacement
           - name: without-column-sizes
             patches: '0001*'
-            expect_fail: ''
+            expect_fail: |
+              short-replace: --examine shows the column sizes
+              short-replace: a column size past the component size is refused
+              short-replace: assembles again with vdf
+              short-replace: column 1 keeps its length with vdb away
+              short-replace: rebuild onto vdf completes
+              short-replace: the kernel names the column
+              short-replace: vdf, the size of vdb, is taken
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
