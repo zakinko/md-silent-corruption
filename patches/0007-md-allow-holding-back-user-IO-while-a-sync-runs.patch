@@ -20,9 +20,9 @@ and either attribute at 0, the default, turns this off.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Documentation/admin-guide/md.rst |   9 +++
- drivers/md/md.c                  | 106 +++++++++++++++++++++++++++++--
+ drivers/md/md.c                  | 108 +++++++++++++++++++++++++++++--
  drivers/md/md.h                  |   7 ++
- 3 files changed, 116 insertions(+), 6 deletions(-)
+ 3 files changed, 118 insertions(+), 6 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index 945ca0ea2ac2..d28187bbb1ee 100644
@@ -45,10 +45,10 @@ index 945ca0ea2ac2..d28187bbb1ee 100644
       This shows the number of sectors that have been completed of
       whatever the current sync_action is, followed by the number of
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 5a4095d04fbb..3bc5d809defd 100644
+index 5a4095d04fbb..f55cb7ec067e 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -440,6 +440,52 @@ check_suspended:
+@@ -440,6 +440,53 @@ check_suspended:
  }
  EXPORT_SYMBOL(md_handle_request);
  
@@ -87,21 +87,22 @@ index 5a4095d04fbb..3bc5d809defd 100644
 +	    (bio->bi_opf & REQ_NOWAIT) || !md_sync_running(mddev))
 +		return;
 +
-+	if (atomic_add_return(bio_sectors(bio), &mddev->sync_throttle_cnt) <
-+	    size * 2)
++	if ((unsigned int)atomic_add_return(bio_sectors(bio),
++					    &mddev->sync_throttle_cnt) < size * 2)
 +		return;
 +	atomic_set(&mddev->sync_throttle_cnt, 0);
 +
 +	wait_event_timeout(mddev->recovery_wait,
 +			   !md_sync_running(mddev) ||
-+			   md_current_sync_speed(mddev) > speed_min(mddev),
++			   md_current_sync_speed(mddev) >
++			   (unsigned long)speed_min(mddev),
 +			   msecs_to_jiffies(delay));
 +}
 +
  static void md_submit_bio(struct bio *bio)
  {
  	const int rw = bio_data_dir(bio);
-@@ -469,6 +515,7 @@ static void md_submit_bio(struct bio *bio)
+@@ -469,6 +516,7 @@ static void md_submit_bio(struct bio *bio)
  	/* bio could be mergeable after passing to underlayer */
  	bio->bi_opf &= ~REQ_NOMERGE;
  
@@ -109,7 +110,7 @@ index 5a4095d04fbb..3bc5d809defd 100644
  	md_handle_request(mddev, bio);
  }
  
-@@ -5653,6 +5700,55 @@ sync_io_depth_store(struct mddev *mddev, const char *buf, size_t len)
+@@ -5653,6 +5701,55 @@ sync_io_depth_store(struct mddev *mddev, const char *buf, size_t len)
  static struct md_sysfs_entry md_sync_io_depth =
  __ATTR_RW(sync_io_depth);
  
@@ -165,7 +166,7 @@ index 5a4095d04fbb..3bc5d809defd 100644
  static ssize_t
  degraded_show(struct mddev *mddev, char *page)
  {
-@@ -5693,14 +5789,9 @@ __ATTR(sync_force_parallel, S_IRUGO|S_IWUSR,
+@@ -5693,14 +5790,9 @@ __ATTR(sync_force_parallel, S_IRUGO|S_IWUSR,
  static ssize_t
  sync_speed_show(struct mddev *mddev, char *page)
  {
@@ -181,7 +182,7 @@ index 5a4095d04fbb..3bc5d809defd 100644
  }
  
  static struct md_sysfs_entry md_sync_speed = __ATTR_RO(sync_speed);
-@@ -6270,6 +6361,8 @@ static struct attribute *md_redundancy_attrs[] = {
+@@ -6270,6 +6362,8 @@ static struct attribute *md_redundancy_attrs[] = {
  	&md_sync_min.attr,
  	&md_sync_max.attr,
  	&md_sync_io_depth.attr,
@@ -190,11 +191,12 @@ index 5a4095d04fbb..3bc5d809defd 100644
  	&md_sync_speed.attr,
  	&md_sync_force_parallel.attr,
  	&md_sync_completed.attr,
-@@ -7199,6 +7292,7 @@ static void md_clean(struct mddev *mddev)
+@@ -7199,6 +7293,8 @@ static void md_clean(struct mddev *mddev)
  	atomic64_set(&mddev->resync_mismatches, 0);
  	mddev->suspend_lo = mddev->suspend_hi = 0;
  	mddev->sync_speed_min = mddev->sync_speed_max = 0;
-+	mddev->sync_throttle_size = mddev->sync_throttle_delay = 0;
++	mddev->sync_throttle_size = 0;
++	mddev->sync_throttle_delay = 0;
  	mddev->recovery = 0;
  	mddev->in_sync = 0;
  	mddev->changed = 0;
