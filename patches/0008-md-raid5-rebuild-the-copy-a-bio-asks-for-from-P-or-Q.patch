@@ -1,4 +1,4 @@
-From 4eaa5a01c483db4ab5b65ae406fa449e175c25b0 Mon Sep 17 00:00:00 2001
+From 477ec6a77ef912adcd14166c5620a862fc960d95 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:58 +0900
 Subject: [PATCH 8/8] md/raid5: rebuild the copy a bio asks for from P or Q
@@ -19,7 +19,11 @@ The stripe cache would hide a member that returns wrong data, so such a
 read starts only on an idle, clean stripe and between passes of
 handle_stripe(), which looks at it under stripe_lock, drops the cached
 blocks and keeps other requests off until it is answered and nothing is
-in flight.  A stripe serves one such read for one data block at a time,
+in flight.  For copy 2 and 3 it then drops every cached block again, not
+only the one rebuilt: one the copy is not built from that could not be
+read, Q for copy 2, is rebuilt alongside it, and left in the cache it
+would be written over a bad block or used as the old Q of a later
+write.  A stripe serves one such read for one data block at a time,
 so the bio is split at chunk boundaries, within which it covers one
 block per stripe.  A read that has to wait for a busy stripe is woken by
 the next pass of handle_stripe(), since nothing else clears R5_Overlap
@@ -32,9 +36,9 @@ told apart then.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Documentation/admin-guide/md.rst |  11 ++
- drivers/md/raid5.c               | 299 ++++++++++++++++++++++++++++++-
+ drivers/md/raid5.c               | 304 ++++++++++++++++++++++++++++++-
  drivers/md/raid5.h               |   8 +
- 3 files changed, 312 insertions(+), 6 deletions(-)
+ 3 files changed, 317 insertions(+), 6 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index 2dd2af36d991..7959bf0e29ac 100644
@@ -61,7 +65,7 @@ index 2dd2af36d991..7959bf0e29ac 100644
  -------------------
  
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 9788cbdabe6d..351044e6ddc1 100644
+index 9788cbdabe6d..36b92934de34 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
 @@ -596,6 +596,8 @@ retry:
@@ -174,7 +178,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  	}
  
  	while (*bip && (*bip)->bi_iter.bi_sector < bi->bi_iter.bi_sector)
-@@ -4813,6 +4888,134 @@ static void handle_stripe_expansion(struct r5conf *conf, struct stripe_head *sh)
+@@ -4813,6 +4888,139 @@ static void handle_stripe_expansion(struct r5conf *conf, struct stripe_head *sh)
  	async_tx_quiesce(&tx);
  }
  
@@ -253,7 +257,12 @@ index 9788cbdabe6d..351044e6ddc1 100644
 +		/* the read's own errors, see raid5_end_read_request() */
 +		clear_bit(R5_ReadError, &dev->flags);
 +		clear_bit(R5_ReWrite, &dev->flags);
-+		if (read_copy_missing(sh, i) && !dev->towrite && !dev->written)
++		/*
++		 * Not only the copy's own block: a member the copy is
++		 * not built from that could not be read (Q for copy 2)
++		 * was rebuilt alongside it by ops_run_compute6_2().
++		 */
++		if (sh->read_copy >= 2 && !dev->towrite && !dev->written)
 +			clear_bit(R5_UPTODATE, &dev->flags);
 +	}
 +	sh->read_copy = 0;
@@ -309,7 +318,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  static void analyse_stripe(struct stripe_head *sh, struct stripe_head_state *s)
  {
  	struct r5conf *conf = sh->raid_conf;
-@@ -4829,6 +5032,8 @@ static void analyse_stripe(struct stripe_head *sh, struct stripe_head_state *s)
+@@ -4829,6 +5037,8 @@ static void analyse_stripe(struct stripe_head *sh, struct stripe_head_state *s)
  	s->failed_num[1] = -1;
  	s->log_failed = r5l_log_disk_error(conf);
  
@@ -318,7 +327,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  	/* Now to look around and see what can be done */
  	for (i=disks; i--; ) {
  		struct md_rdev *rdev;
-@@ -4976,6 +5181,20 @@ static void analyse_stripe(struct stripe_head *sh, struct stripe_head_state *s)
+@@ -4976,6 +5186,20 @@ static void analyse_stripe(struct stripe_head *sh, struct stripe_head_state *s)
  		}
  		if (test_bit(R5_ReadError, &dev->flags))
  			clear_bit(R5_Insync, &dev->flags);
@@ -339,7 +348,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  		if (!test_bit(R5_Insync, &dev->flags)) {
  			if (s->failed < 2)
  				s->failed_num[s->failed] = i;
-@@ -5183,7 +5402,7 @@ static void handle_stripe(struct stripe_head *sh)
+@@ -5183,7 +5407,7 @@ static void handle_stripe(struct stripe_head *sh)
  		 */
  		if (!test_bit(STRIPE_R5C_PARTIAL_STRIPE, &sh->state) &&
  		    !test_bit(STRIPE_R5C_FULL_STRIPE, &sh->state) &&
@@ -348,7 +357,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  		    test_and_clear_bit(STRIPE_SYNC_REQUESTED, &sh->state)) {
  			set_bit(STRIPE_SYNCING, &sh->state);
  			clear_bit(STRIPE_INSYNC, &sh->state);
-@@ -5222,6 +5441,9 @@ static void handle_stripe(struct stripe_head *sh)
+@@ -5222,6 +5446,9 @@ static void handle_stripe(struct stripe_head *sh)
  		s.blocked_rdev = NULL;
  	}
  
@@ -358,7 +367,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  	if (s.to_fill && !test_bit(STRIPE_BIOFILL_RUN, &sh->state)) {
  		set_bit(STRIPE_OP_BIOFILL, &s.ops_request);
  		set_bit(STRIPE_BIOFILL_RUN, &sh->state);
-@@ -5557,6 +5779,25 @@ finish:
+@@ -5557,6 +5784,25 @@ finish:
  			md_wakeup_thread(conf->mddev->thread);
  	}
  
@@ -384,7 +393,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  	clear_bit_unlock(STRIPE_ACTIVE, &sh->state);
  }
  
-@@ -5751,7 +5992,8 @@ static int raid5_read_one_chunk(struct mddev *mddev, struct bio *raid_bio)
+@@ -5751,7 +5997,8 @@ static int raid5_read_one_chunk(struct mddev *mddev, struct bio *raid_bio)
  	return 1;
  }
  
@@ -394,7 +403,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  {
  	sector_t sector = raid_bio->bi_iter.bi_sector;
  	unsigned chunk_sects = mddev->chunk_sectors;
-@@ -5762,9 +6004,15 @@ static struct bio *chunk_aligned_read(struct mddev *mddev, struct bio *raid_bio)
+@@ -5762,9 +6009,15 @@ static struct bio *chunk_aligned_read(struct mddev *mddev, struct bio *raid_bio)
  
  		raid_bio = bio_submit_split_bioset(raid_bio, sectors,
  						   &conf->bio_split);
@@ -412,7 +421,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  
  	if (!raid5_read_one_chunk(mddev, raid_bio))
  		return raid_bio;
-@@ -6014,7 +6262,8 @@ static void make_discard_request(struct mddev *mddev, struct bio *bi)
+@@ -6014,7 +6267,8 @@ static void make_discard_request(struct mddev *mddev, struct bio *bi)
  		for (d = 0; d < conf->raid_disks; d++) {
  			if (d == sh->pd_idx || d == sh->qd_idx)
  				continue;
@@ -422,7 +431,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  				set_bit(R5_Overlap, &sh->dev[d].flags);
  				spin_unlock_irq(&sh->stripe_lock);
  				raid5_release_stripe(sh);
-@@ -6260,6 +6509,14 @@ static enum stripe_result make_stripe_request(struct mddev *mddev,
+@@ -6260,6 +6514,14 @@ static enum stripe_result make_stripe_request(struct mddev *mddev,
  
  	seq = read_seqcount_begin(&conf->gen_lock);
  	loc = get_reshape_loc(mddev, conf, logical_sector);
@@ -437,7 +446,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  	if (loc == LOC_INSIDE_RESHAPE) {
  		ret = STRIPE_SCHEDULE_AND_RETRY;
  		goto out;
-@@ -6410,12 +6667,41 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
+@@ -6410,12 +6672,41 @@ static bool raid5_make_request(struct mddev *mddev, struct bio * bi)
  	}
  
  	md_write_start(mddev, bi);
@@ -480,7 +489,7 @@ index 9788cbdabe6d..351044e6ddc1 100644
  	    mddev->reshape_position == MaxSector) {
  		bi = chunk_aligned_read(mddev, bi);
  		if (!bi)
-@@ -8229,6 +8515,7 @@ static int raid5_set_limits(struct mddev *mddev)
+@@ -8229,6 +8520,7 @@ static int raid5_set_limits(struct mddev *mddev)
  	lim.io_opt = lim.io_min * (conf->raid_disks - conf->max_degraded);
  	lim.chunk_sectors = lim.io_opt >> 9;
  	lim.features |= BLK_FEAT_RAID_PARTIAL_STRIPES_EXPENSIVE;
