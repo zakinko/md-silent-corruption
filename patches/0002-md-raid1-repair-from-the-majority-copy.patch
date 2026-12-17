@@ -1,7 +1,7 @@
-From 81af7b60d1bd5b6f7a933b331c26f3815031058e Mon Sep 17 00:00:00 2001
+From d02d1b4c64fd1d1cebe278d0b2e3c7f11126d1fd Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 22:21:13 +0900
-Subject: [PATCH 2/2] md/raid1: repair from the majority copy
+Subject: [PATCH 2/3] md/raid1: repair from the majority copy
 
 Repair takes the first readable copy as the primary, copies it over
 every copy that differs, and does not write the primary itself.  When
@@ -19,14 +19,14 @@ value than before.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/raid1.c | 39 ++++++++++++++++++++++++++++-----------
- 1 file changed, 28 insertions(+), 11 deletions(-)
+ drivers/md/raid1.c | 34 ++++++++++++++++++++++++----------
+ 1 file changed, 24 insertions(+), 10 deletions(-)
 
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index fc9a79fc7ab3..93798bc8cb93 100644
+index 617c52db1b4d..9bb20cf570bf 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
-@@ -2253,18 +2253,22 @@ static int r1_sync_agree(struct r1bio *r1_bio, int i, int vcnt)
+@@ -2239,13 +2239,16 @@ static bool r1_sync_bio_readable(struct r1bio *r1_bio, int i)
   *
   * Only the first charge to a device in each check or repair is logged;
   * the rest show in its mismatch_cnt.
@@ -40,52 +40,42 @@ index fc9a79fc7ab3..93798bc8cb93 100644
  	struct mddev *mddev = r1_bio->mddev;
  	struct r1conf *conf = mddev->private;
  	int disks = conf->raid_disks * 2;
--	int i, agree, best = 0, nbest = 0;
-+	int i, agree, readable = 0, best = 0, nbest = 0, source = -1;
+-	int i, k, size, best = 0, nbest = 0, rep = -1;
++	int i, k, size, readable = 0, best = 0, nbest = 0, rep = -1;
  	bool majority;
  
+ 	/*
+@@ -2256,6 +2259,7 @@ static void account_check_mismatches(struct r1bio *r1_bio, int vcnt)
  	for (i = 0; i < disks; i++) {
  		if (!r1_sync_bio_readable(r1_bio, i))
  			continue;
 +		readable++;
- 		agree = r1_sync_agree(r1_bio, i, vcnt);
- 		conf->mirrors[i].sync_agree = agree;
- 		if (agree > best) {
-@@ -2282,8 +2286,11 @@ static void account_check_mismatches(struct r1bio *r1_bio, int vcnt)
- 
- 		if (!r1_sync_bio_readable(r1_bio, i))
- 			continue;
--		if (majority && conf->mirrors[i].sync_agree == best)
-+		if (majority && conf->mirrors[i].sync_agree == best) {
-+			if (source < 0 && best * 2 > readable)
-+				source = i;
- 			continue;
-+		}
- 		if (atomic64_add_return(r1_bio->sectors, &rdev->mismatches) ==
- 		    r1_bio->sectors)
- 			pr_warn("md/raid1:%s: %pg: mismatch at sector %llu%s, further mismatches are counted in dev-%pg/mismatch_cnt\n",
-@@ -2292,6 +2299,7 @@ static void account_check_mismatches(struct r1bio *r1_bio, int vcnt)
+ 		for (k = 0; k < i; k++)
+ 			if (r1_sync_bio_readable(r1_bio, k) &&
+ 			    r1_sync_bios_equal(r1_bio->bios[k],
+@@ -2296,6 +2300,7 @@ static void account_check_mismatches(struct r1bio *r1_bio, int vcnt)
  				majority ? "" : ", cannot tell which copy is correct",
  				rdev->bdev);
  	}
-+	return source;
++	return majority && best * 2 > readable ? rep : -1;
  }
  
  static void process_checks(struct r1bio *r1_bio)
-@@ -2307,6 +2315,7 @@ static void process_checks(struct r1bio *r1_bio)
+@@ -2311,6 +2316,7 @@ static void process_checks(struct r1bio *r1_bio)
  	struct r1conf *conf = mddev->private;
  	int primary;
  	int first = -1;
 +	int source = -1;
+ 	bool differ = false;
  	int i;
  	int vcnt;
- 
-@@ -2342,17 +2351,25 @@ static void process_checks(struct r1bio *r1_bio)
+@@ -2347,18 +2353,26 @@ static void process_checks(struct r1bio *r1_bio)
  			first = i;
  		} else if (!r1_sync_bios_equal(r1_bio->bios[first],
  					       r1_bio->bios[i], vcnt)) {
 -			account_check_mismatches(r1_bio, vcnt);
 +			source = account_check_mismatches(r1_bio, vcnt);
+ 			differ = true;
  			break;
  		}
  	}

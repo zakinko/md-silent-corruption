@@ -1,7 +1,7 @@
-From ce54ef81c295af28d68cb6a89d72e6ea08c0dc26 Mon Sep 17 00:00:00 2001
+From 4ee99342a4cde7384fc9fd7f81d32cc92e1bc84b Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 23:45:32 +0900
-Subject: [PATCH] md/raid1: give repair write targets the data they are to
+Subject: [PATCH 3/3] md/raid1: give repair write targets the data they are to
  write
 
 During repair, an In_sync device with a known bad block in the range is
@@ -23,10 +23,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 9 insertions(+)
 
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 93798bc8cb93..2be443621be1 100644
+index 9bb20cf570bf..c4aa9ec6732b 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
-@@ -2382,6 +2382,15 @@ static void process_checks(struct r1bio *r1_bio)
+@@ -2385,6 +2385,15 @@ static void process_checks(struct r1bio *r1_bio)
  		int page_len[RESYNC_PAGES] = { 0 };
  		struct bvec_iter_all iter_all;
  

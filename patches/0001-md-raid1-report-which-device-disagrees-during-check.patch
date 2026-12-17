@@ -1,7 +1,7 @@
-From 8110530308497142d1665017689bd81b044f5650 Mon Sep 17 00:00:00 2001
+From 5e4482e67771402868ac9d5434b1ea63a396c4eb Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 14:58:34 +0900
-Subject: [PATCH 1/2] md/raid1: report which device disagrees during check
+Subject: [PATCH 1/3] md/raid1: report which device disagrees during check
 
 A check of a RAID1 array compares every readable copy with the first
 one and adds to the array-wide mismatch_cnt when they differ.  It does
@@ -26,11 +26,10 @@ accounting.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Documentation/admin-guide/md.rst |  14 ++++
- drivers/md/md.c                  |  17 +++++
- drivers/md/md.h                  |   4 ++
- drivers/md/raid1.c               | 110 +++++++++++++++++++++++++++++++
- drivers/md/raid1.h               |   3 +
- 5 files changed, 148 insertions(+)
+ drivers/md/md.c                  |  18 +++++
+ drivers/md/md.h                  |   4 +
+ drivers/md/raid1.c               | 121 ++++++++++++++++++++++++++++++-
+ 4 files changed, 156 insertions(+), 1 deletion(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
 index 003fd34f73bc..c218b1ac2994 100644
@@ -58,10 +57,10 @@ index 003fd34f73bc..c218b1ac2994 100644
          This gives the role that the device has in the array.  It will
  	either be ``none`` if the device is not active in the array
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 05d0890fc1f4..5a4095d04fbb 100644
+index 05d0890fc1f4..3a7dd94f207d 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -3372,6 +3372,15 @@ errors_store(struct md_rdev *rdev, const char *buf, size_t len)
+@@ -3372,6 +3372,16 @@ errors_store(struct md_rdev *rdev, const char *buf, size_t len)
  static struct rdev_sysfs_entry rdev_errors =
  __ATTR(errors, S_IRUGO|S_IWUSR, errors_show, errors_store);
  
@@ -71,13 +70,14 @@ index 05d0890fc1f4..5a4095d04fbb 100644
 +	return sprintf(page, "%llu\n",
 +		       (unsigned long long)atomic64_read(&rdev->mismatches));
 +}
++
 +static struct rdev_sysfs_entry rdev_mismatch_cnt =
-+__ATTR(mismatch_cnt, S_IRUGO, mismatch_cnt_rdev_show, NULL);
++__ATTR(mismatch_cnt, 0444, mismatch_cnt_rdev_show, NULL);
 +
  static ssize_t
  slot_show(struct md_rdev *rdev, char *page)
  {
-@@ -3818,6 +3827,7 @@ __ATTR(ppl_size, S_IRUGO|S_IWUSR, ppl_size_show, ppl_size_store);
+@@ -3818,6 +3828,7 @@ __ATTR(ppl_size, S_IRUGO|S_IWUSR, ppl_size_show, ppl_size_store);
  static struct attribute *rdev_default_attrs[] = {
  	&rdev_state.attr,
  	&rdev_errors.attr,
@@ -85,7 +85,7 @@ index 05d0890fc1f4..5a4095d04fbb 100644
  	&rdev_slot.attr,
  	&rdev_offset.attr,
  	&rdev_new_offset.attr,
-@@ -3921,6 +3931,7 @@ int md_rdev_init(struct md_rdev *rdev)
+@@ -3921,6 +3932,7 @@ int md_rdev_init(struct md_rdev *rdev)
  	atomic_set(&rdev->nr_pending, 0);
  	atomic_set(&rdev->read_errors, 0);
  	atomic_set(&rdev->corrected_errors, 0);
@@ -93,7 +93,7 @@ index 05d0890fc1f4..5a4095d04fbb 100644
  
  	INIT_LIST_HEAD(&rdev->same_set);
  	init_waitqueue_head(&rdev->blocked_wait);
-@@ -9758,11 +9769,17 @@ EXPORT_SYMBOL_GPL(md_allow_write);
+@@ -9758,11 +9770,17 @@ EXPORT_SYMBOL_GPL(md_allow_write);
  static sector_t md_sync_max_sectors(struct mddev *mddev,
  				    enum sync_action action)
  {
@@ -127,10 +127,10 @@ index 6440da292105..324ed441d856 100644
  	struct serial_in_rdev *serial;  /* used for raid1 io serialization */
  
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 95f2d78e434e..fc9a79fc7ab3 100644
+index 95f2d78e434e..617c52db1b4d 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
-@@ -2200,6 +2200,100 @@ static int fix_sync_read_error(struct r1bio *r1_bio)
+@@ -2200,6 +2200,104 @@ static int fix_sync_read_error(struct r1bio *r1_bio)
  	return 1;
  }
  
@@ -160,20 +160,6 @@ index 95f2d78e434e..fc9a79fc7ab3 100644
 +	return b->bi_end_io == end_sync_read && !b->bi_status;
 +}
 +
-+/* Number of readable copies, @i included, identical to copy @i. */
-+static int r1_sync_agree(struct r1bio *r1_bio, int i, int vcnt)
-+{
-+	struct r1conf *conf = r1_bio->mddev->private;
-+	int k, agree = 0;
-+
-+	for (k = 0; k < conf->raid_disks * 2; k++)
-+		if (r1_sync_bio_readable(r1_bio, k) &&
-+		    (k == i || r1_sync_bios_equal(r1_bio->bios[i],
-+						  r1_bio->bios[k], vcnt)))
-+			agree++;
-+	return agree;
-+}
-+
 +/*
 + * The readable copies do not all match.  The array-wide mismatch_cnt says
 + * only that; charge the disagreement to the devices responsible so that
@@ -193,30 +179,48 @@ index 95f2d78e434e..fc9a79fc7ab3 100644
 +	struct mddev *mddev = r1_bio->mddev;
 +	struct r1conf *conf = mddev->private;
 +	int disks = conf->raid_disks * 2;
-+	int i, agree, best = 0, nbest = 0;
++	int i, k, size, best = 0, nbest = 0, rep = -1;
 +	bool majority;
 +
++	/*
++	 * Size each group of identical copies once, by its lowest
++	 * device: a copy equal to an earlier readable one is not a
++	 * representative and is skipped.
++	 */
 +	for (i = 0; i < disks; i++) {
 +		if (!r1_sync_bio_readable(r1_bio, i))
 +			continue;
-+		agree = r1_sync_agree(r1_bio, i, vcnt);
-+		conf->mirrors[i].sync_agree = agree;
-+		if (agree > best) {
-+			best = agree;
++		for (k = 0; k < i; k++)
++			if (r1_sync_bio_readable(r1_bio, k) &&
++			    r1_sync_bios_equal(r1_bio->bios[k],
++					       r1_bio->bios[i], vcnt))
++				break;
++		if (k < i)
++			continue;
++		size = 1;
++		for (k = i + 1; k < disks; k++)
++			if (r1_sync_bio_readable(r1_bio, k) &&
++			    r1_sync_bios_equal(r1_bio->bios[i],
++					       r1_bio->bios[k], vcnt))
++				size++;
++		if (size > best) {
++			best = size;
 +			nbest = 1;
-+		} else if (agree == best) {
++			rep = i;
++		} else if (size == best) {
 +			nbest++;
 +		}
 +	}
-+	/* the copies agreeing with the most others form a single group */
-+	majority = nbest == best;
++	majority = nbest == 1;
 +
 +	for (i = 0; i < disks; i++) {
 +		struct md_rdev *rdev = conf->mirrors[i].rdev;
 +
 +		if (!r1_sync_bio_readable(r1_bio, i))
 +			continue;
-+		if (majority && conf->mirrors[i].sync_agree == best)
++		if (majority && (i == rep ||
++				 r1_sync_bios_equal(r1_bio->bios[rep],
++						    r1_bio->bios[i], vcnt)))
 +			continue;
 +		if (atomic64_add_return(r1_bio->sectors, &rdev->mismatches) ==
 +		    r1_bio->sectors)
@@ -231,15 +235,16 @@ index 95f2d78e434e..fc9a79fc7ab3 100644
  static void process_checks(struct r1bio *r1_bio)
  {
  	/* We have read all readable devices.  If we haven't
-@@ -2212,6 +2306,7 @@ static void process_checks(struct r1bio *r1_bio)
+@@ -2212,6 +2310,8 @@ static void process_checks(struct r1bio *r1_bio)
  	struct mddev *mddev = r1_bio->mddev;
  	struct r1conf *conf = mddev->private;
  	int primary;
 +	int first = -1;
++	bool differ = false;
  	int i;
  	int vcnt;
  
-@@ -2236,6 +2331,21 @@ static void process_checks(struct r1bio *r1_bio)
+@@ -2236,6 +2336,22 @@ static void process_checks(struct r1bio *r1_bio)
  		/* initialize bvec table again */
  		md_bio_reset_resync_pages(b, rp, r1_bio->sectors << 9);
  	}
@@ -255,26 +260,25 @@ index 95f2d78e434e..fc9a79fc7ab3 100644
 +		} else if (!r1_sync_bios_equal(r1_bio->bios[first],
 +					       r1_bio->bios[i], vcnt)) {
 +			account_check_mismatches(r1_bio, vcnt);
++			differ = true;
 +			break;
 +		}
 +	}
  	for (primary = 0; primary < conf->raid_disks * 2; primary++)
  		if (r1_bio->bios[primary]->bi_end_io == end_sync_read &&
  		    !r1_bio->bios[primary]->bi_status) {
-diff --git a/drivers/md/raid1.h b/drivers/md/raid1.h
-index c98d43a7ae99..1342c44dd5b2 100644
---- a/drivers/md/raid1.h
-+++ b/drivers/md/raid1.h
-@@ -47,6 +47,9 @@ struct raid1_info {
- 	 */
- 	sector_t	next_seq_sect;
- 	sector_t	seq_start;
-+
-+	/* readable copies identical to this one, for raid1d's check/repair */
-+	int		sync_agree;
- };
+@@ -2263,7 +2379,10 @@ static void process_checks(struct r1bio *r1_bio)
+ 		bio_for_each_segment_all(bi, sbio, iter_all)
+ 			page_len[j++] = bi->bv_len;
  
- struct r1conf {
+-		if (!status) {
++		if (!differ && !status) {
++			/* already compared with the first, which is primary */
++			j = -1;
++		} else if (!status) {
+ 			for (j = vcnt; j-- ; ) {
+ 				if (memcmp(page_address(ppages[j]),
+ 					   page_address(spages[j]),
 -- 
 2.54.0 (Apple Git-157)
 
