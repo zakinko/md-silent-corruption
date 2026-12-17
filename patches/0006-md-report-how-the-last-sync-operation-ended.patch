@@ -1,7 +1,7 @@
-From 9e7231e74d117a434bd1ba3fb8aa347ff53460bc Mon Sep 17 00:00:00 2001
+From 7bf4f097e8c2dcea44b986bd77e0af8d9d20730d Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Sun, 13 Dec 2026 16:09:13 +0900
-Subject: [PATCH 6/6] md: report how the last sync operation ended
+Subject: [PATCH] md: report how the last sync operation ended
 
 last_sync_action says which sync operation ran last, but not whether
 it finished.  A check that was frozen half way, or a recovery cut short
@@ -24,16 +24,16 @@ Also document last_sync_action, which had no entry.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Documentation/admin-guide/md.rst | 16 +++++++++++++
+ Documentation/admin-guide/md.rst | 18 +++++++++++++++
  drivers/md/md.c                  | 39 ++++++++++++++++++++++++++++++++
  drivers/md/md.h                  | 12 ++++++++++
- 3 files changed, 67 insertions(+)
+ 3 files changed, 69 insertions(+)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 7aabadeaf351..9c9fa3d4eecd 100644
+index 7aabadeaf351..34f43c1baf3a 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
-@@ -729,6 +729,22 @@ also have
+@@ -729,6 +729,24 @@ also have
        achieved. In that case, the transition to ``recover`` isn't
        notified, but the transition away is.
  
@@ -45,9 +45,11 @@ index 7aabadeaf351..9c9fa3d4eecd 100644
 +   last_sync_result
 +      How the operation named in ``last_sync_action`` ended:
 +      ``completed``, ``interrupted`` (stopped by writing ``frozen`` or
-+      ``idle`` to ``sync_action``, by a device failure or by stopping
-+      the array), ``running``, or ``none`` if nothing has been started
-+      since the array was assembled.  When the operation was a
++      ``idle`` to ``sync_action``, by a device failure, by a block that
++      could not be read from any device, so that its data is lost, or
++      by stopping the array), ``running``, or ``none`` if nothing has
++      been started since the array was assembled.  When the operation
++      was a
 +      ``recover`` that rebuilt a replacement device (see
 +      ``want_replacement``) rather than only a spare, ``,replacement``
 +      is appended.  Read it once ``sync_action`` has gone back to

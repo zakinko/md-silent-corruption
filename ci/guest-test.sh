@@ -393,9 +393,41 @@ events_sync_result_reset() {
 	dmesg -c >/dev/null
 }
 
+# A check that meets a block no member can read cannot finish: raid1
+# stops the sync there, and what was in that block is lost.
+events_sync_result_lost() {
+	echo "=== events: a check that finds a block no member can read"
+	dmsetup create --noudevsync dusta --table "0 $SECTORS dust /dev/vda 0 512" &&
+	dmsetup create --noudevsync dustb --table "0 $SECTORS dust /dev/vdb 0 512" || {
+		expect "events: create dust devices" 1; return; }
+	da=$(dm_node dusta) db=$(dm_node dustb)
+	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
+		--metadata=1.2 --bitmap=none --assume-clean /dev/$da /dev/$db || {
+		expect "events: create lost-data array" 1
+		dmsetup remove --noudevsync dusta; dmsetup remove --noudevsync dustb
+		return; }
+	off=$(cat /sys/block/md0/md/dev-$da/offset)
+	for d in dusta dustb; do
+		dmsetup message --noudevsync $d 0 addbadblock $((off + 1024))
+		dmsetup message --noudevsync $d 0 enable
+	done
+	check_array md0 check
+	r=$(result md0); echo "  check over an unreadable block: $r"
+	expect "events-control: the log says the check was interrupted" \
+		$(dmesg | grep -q "md: md0: check interrupted"; echo $?)
+	expect "events: a check that loses a block reports interrupted" \
+		$([ "$r" = interrupted ]; echo $?)
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync dusta
+	dmsetup remove --noudevsync dustb
+	wipe /dev/vda /dev/vdb
+	dmesg -c >/dev/null
+}
+
 events_read_error
 events_bad_block
 events_sync_result
+events_sync_result_lost
 events_sync_result_reset
 
 if [ $fails -eq 0 ]; then
