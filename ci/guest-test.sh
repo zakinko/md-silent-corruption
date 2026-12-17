@@ -626,8 +626,9 @@ mon_fail() {
 	mon_done
 }
 
-# a member that has failed writes: md does not write back to it, so
-# with no spare it is failed
+# a member that has failed writes: md does not write back to it, and
+# asks for its replacement itself (want_replacement); Monitor leaves it
+# to that, and neither writes back nor fails it
 mon_rewrite_fails() {
 	name=mon-bb-rewrite-fails
 	echo "=== $name"
@@ -646,7 +647,9 @@ mon_rewrite_fails() {
 	mon_stop
 	expect "$name: BadBlocksRepaired is not raised" \
 		$(has_event BadBlocksRepaired $a; [ $? != 0 ]; echo $?)
-	expect "$name: BadBlocksFail is raised" $(has_event BadBlocksFail $a; echo $?)
+	expect "$name: it is not failed" $(has_event BadBlocksFail $a; [ $? != 0 ]; echo $?)
+	expect "$name: md asked for its replacement" \
+		$(dev_state $a | grep -q want_replacement; echo $?)
 	mon_done
 }
 
@@ -692,7 +695,7 @@ mon_after_rebuild() {
 	echo 2000 > /sys/block/md0/md/sync_speed_max
 	mon_start "POLICY badblocks=replace"
 	sleep 2
-	set_bb vda 512
+	set_bb vda $((4096 + 512))
 	mdadm -v /dev/md0 --add /dev/vdc
 	echo "after add: vda $(dev_state vda), vdc slot $(cat /sys/block/md0/md/dev-vdc/slot 2>&1)"
 	echo system > /sys/block/md0/md/sync_speed_max
@@ -724,7 +727,7 @@ mon_after_rebuild_no_spare() {
 	echo 2000 > /sys/block/md0/md/sync_speed_max
 	mon_start "POLICY badblocks=replace"
 	sleep 2
-	set_bb vda 512
+	set_bb vda $((4096 + 512))
 	echo "during: vda $(dev_state vda), sync_action $(cat /sys/block/md0/md/sync_action)"
 	echo system > /sys/block/md0/md/sync_speed_max
 	n=0

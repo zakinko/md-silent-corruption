@@ -50,13 +50,13 @@ jobs:
           - name: mdadm-badblocks-before-review
             patches: '*'
             mdadm_patches: '../ci/mdadm-rv2/000[12]-* ../ci/mdadm-old/0003-before-review'
-            expect_fail: mon-bb-stop-writes mon-bb-after-rebuild-no-spare mon-bb-degraded-stop-writes mon-bb-many-ranges mon-bb-journal mon-bb-mail mon-bb-spare-later mon-bb-frozen
+            expect_fail: mon-bb-rewrite mon-bb-stop-writes mon-bb-after-rebuild mon-bb-after-rebuild-no-spare mon-bb-degraded-stop-writes mon-bb-many-ranges mon-bb-journal mon-bb-mail mon-bb-spare-later mon-bb-frozen
           # mdadm as it was before the second review (2026-12-16): the
           # cases added for that review have to fail
           - name: mdadm-badblocks-rv2
             patches: '*'
             mdadm_patches: '../ci/mdadm-rv2/*'
-            expect_fail: mon-bb-many-ranges mon-bb-journal mon-bb-mail mon-bb-spare-later mon-bb-frozen mon-bb-after-rebuild mon-bb-after-rebuild-no-spare
+            expect_fail: mon-bb-rewrite mon-bb-after-rebuild mon-bb-after-rebuild-no-spare mon-bb-many-ranges mon-bb-journal mon-bb-mail mon-bb-spare-later mon-bb-frozen
           # the kernel side as it was before that review, with
           # stripe_lost kept in r5conf and recovery held by
           # MD_RECOVERY_FROZEN
