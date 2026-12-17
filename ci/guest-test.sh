@@ -61,8 +61,10 @@ reread_case() {
 	check_array md1
 	c1=$(cat $md/mismatch_cnt)
 	echo "  mismatch_cnt after the member changed: $c1"
-	expect "check-reread: raid$lvl check sees the member's change" \
-		$([ "$c1" -gt 0 ]; echo $?)
+	# every sector of the 512 KiB overwritten is counted; a cached
+	# stripe hides its share, so anything less is the cache answering
+	expect "check-reread: raid$lvl check sees all of the member's change" \
+		$([ "$c1" -eq 1024 ]; echo $?)
 	echo repair > $md/sync_action
 	sleep 1
 	n=0
