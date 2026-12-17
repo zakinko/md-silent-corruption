@@ -1,8 +1,7 @@
-From 7da9d914688cab0e1090e427bd62895910b95718 Mon Sep 17 00:00:00 2001
+From e5304424ea407af10fb9637fa4b051cdc8f5e2e7 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Fri, 18 Dec 2026 02:28:31 +0900
-Subject: [PATCH 3/3] nvme: complete a request that timed out with
- BLK_STS_TIMEOUT
+Subject: [PATCH] nvme: complete a request that timed out with BLK_STS_TIMEOUT
 
 A request that times out is ended in one of two ways.  On PCIe the
 timeout handler first sends Abort, and the controller answers the
@@ -18,18 +17,19 @@ outstanding when a controller is reset or deleted for any reason.  So
 mark the request in each transport's timeout handler, and end a marked
 request that comes back with either status as BLK_STS_TIMEOUT.  The
 mark is cleared when the request is retried, so that it speaks for the
-last attempt only.
+last attempt only.  A request sent through a multipath head is not
+ended here: Host Aborted Command is a path error and fails it over.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  drivers/nvme/host/apple.c |  2 ++
- drivers/nvme/host/core.c  | 25 ++++++++++++++++++++++++-
+ drivers/nvme/host/core.c  | 22 +++++++++++++++++++++-
  drivers/nvme/host/fc.c    |  2 ++
  drivers/nvme/host/nvme.h  | 10 ++++++++++
  drivers/nvme/host/pci.c   |  2 ++
  drivers/nvme/host/rdma.c  |  1 +
  drivers/nvme/host/tcp.c   |  1 +
- 7 files changed, 42 insertions(+), 1 deletion(-)
+ 7 files changed, 39 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/nvme/host/apple.c b/drivers/nvme/host/apple.c
 index 7e104f43ecc9..c6746c1c4377 100644
@@ -45,7 +45,7 @@ index 7e104f43ecc9..c6746c1c4377 100644
  		/*
  		 * From rdma.c:
 diff --git a/drivers/nvme/host/core.c b/drivers/nvme/host/core.c
-index f4aa02869b79..ebfb9e3be376 100644
+index f4aa02869b79..37571d69e303 100644
 --- a/drivers/nvme/host/core.c
 +++ b/drivers/nvme/host/core.c
 @@ -336,6 +336,8 @@ static void nvme_retry_req(struct request *req)
@@ -57,7 +57,7 @@ index f4aa02869b79..ebfb9e3be376 100644
  	if (ns)
  		atomic_long_inc(&ns->retries);
  
-@@ -463,9 +465,30 @@ static inline void __nvme_end_req(struct request *req)
+@@ -463,9 +465,27 @@ static inline void __nvme_end_req(struct request *req)
  		nvme_mpath_end_request(req);
  }
  
@@ -71,14 +71,11 @@ index f4aa02869b79..ebfb9e3be376 100644
 +static blk_status_t nvme_end_req_status(struct request *req)
 +{
 +	struct nvme_request *nr = nvme_req(req);
++	u16 sc = nr->status & NVME_SCT_SC_MASK;
 +
-+	if (nr->flags & NVME_REQ_TIMED_OUT) {
-+		switch (nr->status & NVME_SCT_SC_MASK) {
-+		case NVME_SC_ABORT_REQ:
-+		case NVME_SC_HOST_ABORTED_CMD:
-+			return BLK_STS_TIMEOUT;
-+		}
-+	}
++	if ((nr->flags & NVME_REQ_TIMED_OUT) &&
++	    (sc == NVME_SC_ABORT_REQ || sc == NVME_SC_HOST_ABORTED_CMD))
++		return BLK_STS_TIMEOUT;
 +	return nvme_error_status(nr->status);
 +}
 +

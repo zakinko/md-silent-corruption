@@ -37,14 +37,21 @@ jobs:
           # the patch left out: the test has to notice
           - name: without-timeout-mark
             patches: ''
-            expect_fail: timeout-mark timeout-mark-scsi timeout-mark-nvme
+            expect_fail: |
+              timeout-mark: raid1-timeout: state says timeout
+              timeout-mark: raid10-timeout: state says timeout
+              timeout-mark: raid5-timeout: state says timeout
+              timeout-mark-scsi: state says timeout
+              timeout-mark-nvme: state says timeout after a controller reset
           # SCSI and NVMe each left out: their mark has to go missing
           - name: without-scsi-timeout
             patches: '000[13]-*'
-            expect_fail: timeout-mark-scsi
+            expect_fail: |
+              timeout-mark-scsi: state says timeout
           - name: without-nvme-timeout
             patches: '000[12]-*'
-            expect_fail: timeout-mark-nvme
+            expect_fail: |
+              timeout-mark-nvme: state says timeout after a controller reset
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

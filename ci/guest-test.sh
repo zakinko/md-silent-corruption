@@ -208,6 +208,8 @@ nvme_reset_case() {
 		$(dmesg | grep -q "timeout, reset controller"; echo $?)
 	expect "timeout-mark-nvme: state says timeout after a controller reset" \
 		$(echo "$st" | grep -qw timeout; echo $?)
+	echo "$st" | grep -q faulty ||
+		dmesg | grep -E "nvme|md0" | tail -15
 	real_done "echo 5 > $P/max_retries; echo 30000 > /sys/block/$ns/queue/io_timeout"
 }
 
