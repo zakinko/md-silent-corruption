@@ -404,6 +404,10 @@ copy_checks() {
 	byte=$(dd if=$b bs=512 skip=$off count=1 iflag=direct 2>/dev/null | od -An -tx1 -j21 -N1 | tr -d ' ')
 	expect "$name: the bad member is left as it was" $([ "$byte" = 40 ]; echo $?)
 	if [ $level = 6 ]; then
+		# readcopy.ko tells the copies apart by byte 22 (dm-flakey
+		# changed byte 21), so put 0x40 there in the data block too
+		printf '\100' | dd of=$b bs=1 seek=$((off * 512 + 22)) conv=notrunc 2>/dev/null
+		sync
 		# copy 3 and copy 1 of one block at the same time
 		dmesg -c >/dev/null
 		insmod /readcopy.ko dev=/dev/md0 sector=0 copy=1 copy_b=3 count=5000 2>/dev/null &
@@ -509,6 +513,10 @@ copy_r5_races() {
 	# a check of that row tells whether it saw the member there
 	dd if=$W/x of=$b bs=512 seek=$((off + 8)) count=120 conv=notrunc \
 		oflag=direct 2>/dev/null
+	# dm-flakey's corrupt_bio_byte counts from 1, so it changed byte 21;
+	# readcopy.ko tells the copies apart by byte 22, so put 0x40 there too
+	printf '\100' | dd of=$b bs=1 seek=$((off * 512 + 22)) conv=notrunc 2>/dev/null
+	sync
 
 	# copy 1 and copy 2 of one block at the same time: each gets its own
 	dmesg -c >/dev/null
