@@ -179,18 +179,24 @@ inactive_case() {
 		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
 		expect "$name: create array" 1; return; }
 	mdadm --stop /dev/md0 >/dev/null 2>&1
-	# one of two members: mdadm leaves the array assembled but not started
-	mdadm --assemble /dev/md0 /dev/vda >/dev/null 2>&1
-	astate=$(cat /sys/block/md0/md/array_state)
-	echo 0 > /sys/block/md0/md/dev-vda/slot 2>/dev/null
-	pin vda 2>/dev/null; rc=$?
-	state=$(cat /sys/block/md0/md/dev-vda/state)
-	echo "  array_state=$astate level=$(cat /sys/block/md0/md/level) slot=$(cat /sys/block/md0/md/dev-vda/slot) pin rc=$rc state=$state"
+	# one of two members, added incrementally: mdadm keeps the array
+	# assembled but does not start it until the other one turns up
+	mdadm -I /dev/vda >/dev/null 2>&1
+	md=
+	for d in /sys/block/md*/md/dev-vda; do
+		[ -d "$d" ] && md=${d#/sys/block/} && md=${md%%/*}
+	done
+	m=/sys/block/$md/md
+	astate=$(cat $m/array_state 2>/dev/null)
+	echo 0 > $m/dev-vda/slot 2>/dev/null
+	echo readfrom > $m/dev-vda/state 2>/dev/null; rc=$?
+	state=$(cat $m/dev-vda/state 2>/dev/null)
+	echo "  md=$md array_state=$astate level=$(cat $m/level 2>/dev/null) slot=$(cat $m/dev-vda/slot 2>/dev/null) pin rc=$rc state=$state"
 	expect "$name: the array is not started" \
-		$([ "$astate" = inactive ]; echo $?)
+		$([ -n "$md" ] && [ "$astate" = inactive ]; echo $?)
 	expect "$name: a member of an array not started cannot be pinned" \
-		$([ $rc -ne 0 ] && case $state in (*readfrom*) false ;; esac; echo $?)
-	mdadm --stop /dev/md0 >/dev/null 2>&1
+		$([ -n "$md" ] && [ $rc -ne 0 ] && case $state in (*readfrom*) false ;; esac; echo $?)
+	[ -n "$md" ] && mdadm --stop /dev/$md >/dev/null 2>&1
 	wipe /dev/vda /dev/vdb
 	dmesg -c >/dev/null
 }
