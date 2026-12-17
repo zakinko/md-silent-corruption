@@ -1,0 +1,229 @@
+From 70c977b2fc7bf8fe4645afb0b96731306d30fffc Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Sun, 13 Dec 2026 15:50:43 +0900
+Subject: [PATCH] md/raid5: keep a member beyond redundancy for reads only
+
+Test variant: without the WriteErrorSeen test in raid5_error().
+---
+ Documentation/admin-guide/md.rst |  13 ++++
+ drivers/md/raid5.c               | 122 +++++++++++++++++++++++++++++--
+ drivers/md/raid5.h               |   1 +
+ 3 files changed, 130 insertions(+), 6 deletions(-)
+
+diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
+index 5387433ec729..e676896cd34c 100644
+--- a/Documentation/admin-guide/md.rst
++++ b/Documentation/admin-guide/md.rst
+@@ -821,3 +821,16 @@ These currently include:
+ 
+   ppl_write_hint
+       NVMe stream ID to be set for each PPL write request.
++
++  rescue (currently raid4/5/6 only)
++      When set to 1, a member that would otherwise be marked faulty
++      while the array is already at the limit of its redundancy, or
++      that cannot read a block at that limit, stays in the array for
++      reads only, and the array becomes ``broken``:
++      new writes are refused, no recovery, resync or reshape is
++      started and a spare being rebuilt is taken out, but every
++      stripe that the remaining members can still read is returned.
++      Stripes they cannot read fail with an I/O error.  A member that has had a write error is failed as
++      before, since what it holds may no longer match the parity.
++      The state is not recorded in the metadata; stopping and
++      assembling the array again clears it.  Default is 0.
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 29d4f57e4b54..b31bae8edca5 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -2824,6 +2824,7 @@ static void raid5_end_read_request(struct bio * bi)
+ 	} else {
+ 		int retry = 0;
+ 		int set_bad = 0;
++		bool beyond = false;
+ 		int max_nr_stripes = READ_ONCE(conf->max_nr_stripes);
+ 
+ 		clear_bit(R5_UPTODATE, &sh->dev[i].flags);
+@@ -2837,6 +2838,7 @@ static void raid5_end_read_request(struct bio * bi)
+ 				rdev->bdev);
+ 		else if (conf->mddev->degraded >= conf->max_degraded) {
+ 			set_bad = 1;
++			beyond = true;
+ 			pr_warn_ratelimited(
+ 				"md/raid:%s: read error not correctable (sector %llu on %pg).\n",
+ 				mdname(conf->mddev),
+@@ -2875,11 +2877,32 @@ static void raid5_end_read_request(struct bio * bi)
+ 		else {
+ 			clear_bit(R5_ReadError, &sh->dev[i].flags);
+ 			clear_bit(R5_ReWrite, &sh->dev[i].flags);
+-			if (set_bad && test_bit(In_sync, &rdev->flags))
+-				rdev_set_badblocks(rdev, sh->sector,
+-						   RAID5_STRIPE_SECTORS(conf), 0);
+-			else
++			if (set_bad && test_bit(In_sync, &rdev->flags)) {
++				/*
++				 * At the limit the array is past its
++				 * redundancy even though the bad block was
++				 * recorded; with 'rescue' let raid5_error()
++				 * keep the member and stop writes, as for any
++				 * other failure.  Once writes are stopped it
++				 * has nothing more to do.
++				 */
++				if (rdev_set_badblocks(rdev, sh->sector,
++						       RAID5_STRIPE_SECTORS(conf), 0) &&
++				    beyond && READ_ONCE(conf->rescue) &&
++				    !test_bit(MD_BROKEN, &conf->mddev->flags))
++					md_error(conf->mddev, rdev);
++			} else {
+ 				md_error(conf->mddev, rdev);
++			}
++			/*
++			 * A member kept for reads only by raid5_error() may
++			 * have no bad block to show for this; fail the block
++			 * here, or handle_stripe() would read it again for
++			 * ever.
++			 */
++			if (beyond && READ_ONCE(conf->rescue) &&
++			    !test_bit(Faulty, &rdev->flags))
++				set_bit(R5_ReadError, &sh->dev[i].flags);
+ 		}
+ 	}
+ 	rdev_dec_pending(rdev, conf->mddev);
+@@ -2962,13 +2985,47 @@ static void raid5_end_write_request(struct bio *bi)
+ static void raid5_error(struct mddev *mddev, struct md_rdev *rdev)
+ {
+ 	struct r5conf *conf = mddev->private;
++	bool rescue = READ_ONCE(conf->rescue);
+ 	unsigned long flags;
+ 	pr_debug("raid456: error called\n");
+ 
+-	pr_crit("md/raid:%s: Disk failure on %pg, disabling device.\n",
+-		mdname(mddev), rdev->bdev);
++	if (!rescue)
++		pr_crit("md/raid:%s: Disk failure on %pg, disabling device.\n",
++			mdname(mddev), rdev->bdev);
+ 
+ 	spin_lock_irqsave(&conf->device_lock, flags);
++
++	/*
++	 * With 'rescue' set, a member whose failure would take the array
++	 * past its redundancy stays in place for reads only.  MD_BROKEN
++	 * refuses new writes and keeps recovery, resync and reshape from
++	 * starting, so what the member can still read stays readable.
++	 * Not after a write error: the block it could not write may have
++	 * found no bad block to go in, and the member and the parity would
++	 * then disagree there unnoticed.  The decision is taken under
++	 * device_lock, so that two members failing at once cannot both
++	 * see the array short of its limit.
++	 */
++	if (rescue) {
++		if (test_bit(In_sync, &rdev->flags) &&
++		    rdev->raid_disk >= 0 &&
++		    conf->disks[rdev->raid_disk].rdev == rdev &&
++		    raid5_calc_degraded(conf) >= conf->max_degraded) {
++			set_bit(MD_BROKEN, &mddev->flags);
++			spin_unlock_irqrestore(&conf->device_lock, flags);
++			set_bit(MD_RECOVERY_INTR, &mddev->recovery);
++			/*
++			 * Without a bad block log every unreadable block
++			 * comes here again through rdev_set_badblocks().
++			 */
++			pr_crit_ratelimited("md/raid:%s: Cannot continue operation, keeping %pg for reads only.\n",
++					    mdname(mddev), rdev->bdev);
++			return;
++		}
++		pr_crit("md/raid:%s: Disk failure on %pg, disabling device.\n",
++			mdname(mddev), rdev->bdev);
++	}
++
+ 	set_bit(Faulty, &rdev->flags);
+ 	clear_bit(In_sync, &rdev->flags);
+ 	mddev->degraded = raid5_calc_degraded(conf);
+@@ -7454,6 +7511,47 @@ raid5_skip_copy = __ATTR(skip_copy, S_IRUGO | S_IWUSR,
+ 					raid5_show_skip_copy,
+ 					raid5_store_skip_copy);
+ 
++static ssize_t
++raid5_show_rescue(struct mddev *mddev, char *page)
++{
++	struct r5conf *conf;
++	int ret = 0;
++
++	spin_lock(&mddev->lock);
++	conf = mddev->private;
++	if (conf)
++		ret = sprintf(page, "%d\n", READ_ONCE(conf->rescue));
++	spin_unlock(&mddev->lock);
++	return ret;
++}
++
++static ssize_t
++raid5_store_rescue(struct mddev *mddev, const char *page, size_t len)
++{
++	struct r5conf *conf;
++	bool new;
++	int err;
++
++	if (kstrtobool(page, &new))
++		return -EINVAL;
++
++	err = mddev_lock(mddev);
++	if (err)
++		return err;
++	conf = mddev->private;
++	if (conf)
++		WRITE_ONCE(conf->rescue, new);
++	else
++		err = -ENODEV;
++	mddev_unlock(mddev);
++	return err ?: len;
++}
++
++static struct md_sysfs_entry
++raid5_rescue = __ATTR(rescue, 0644,
++		      raid5_show_rescue,
++		      raid5_store_rescue);
++
+ static ssize_t
+ stripe_cache_active_show(struct mddev *mddev, char *page)
+ {
+@@ -7546,6 +7644,7 @@ static struct attribute *raid5_attrs[] =  {
+ 	&raid5_preread_bypass_threshold.attr,
+ 	&raid5_group_thread_cnt.attr,
+ 	&raid5_skip_copy.attr,
++	&raid5_rescue.attr,
+ 	&raid5_rmw_level.attr,
+ 	&raid5_stripe_size.attr,
+ 	&r5c_journal_mode.attr,
+@@ -8647,6 +8746,17 @@ static int raid5_add_disk(struct mddev *mddev, struct md_rdev *rdev)
+ 		/* no point adding a device */
+ 		return -EINVAL;
+ 
++	/*
++	 * MD_BROKEN short of the limit means 'rescue' kept a failing member
++	 * for reads only.  A spare that recovery left part-built was taken
++	 * out by raid5_remove_disk(), since has_failed() is true; putting it
++	 * back would rebuild it from that member, over and over at the first
++	 * block it cannot read.
++	 */
++	if (test_bit(MD_BROKEN, &mddev->flags) &&
++	    mddev->degraded <= conf->max_degraded)
++		return -EBUSY;
++
+ 	if (rdev->raid_disk >= 0)
+ 		first = last = rdev->raid_disk;
+ 
+diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
+index e64be9ef8240..6a01b424ad6b 100644
+--- a/drivers/md/raid5.h
++++ b/drivers/md/raid5.h
+@@ -633,6 +633,7 @@ struct r5conf {
+ 	int			bypass_count; /* bypassed prereads */
+ 	int			bypass_threshold; /* preread nice */
+ 	int			skip_copy; /* Don't copy data from bio to stripe cache */
++	int			rescue; /* Keep members beyond redundancy for reads */
+ 	struct list_head	*last_hold; /* detect hold_list promotions */
+ 
+ 	atomic_t		reshape_stripes; /* stripes with pending writes for reshape */
+-- 
+2.54.0 (Apple Git-157)
+

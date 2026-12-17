@@ -21,24 +21,34 @@ concurrency:
 jobs:
   qemu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: all-patches
-            patches: '*'
+            patches: 'patches/*.patch'
             expect_fail: ''
           # without the repair patch, repair copies from the bad first
           # member; the test has to catch that
           - name: without-repair-fix
-            patches: '000[14]-*'
-            expect_fail: four-way-first-bad-repair
-          # without the rescue patch, the member is failed or the array
-          # stays writable; the rescue cases have to catch that
-          - name: without-rescue
-            patches: '000[123]-*'
-            expect_fail: raid5-bbl-rescue raid5-nobbl-rescue
+            patches: 'patches/0001-*.patch patches/000[45]-*.patch'
+            expect_fail: |
+              four-way-first-bad-repair: every member holds the correct data
+          # the rescue patch without its WriteErrorSeen test: a member
+          # that lost a write is kept, and what it holds is read back
+          - name: without-write-error-seen
+            patches: 'patches/000[1234]-*.patch ci/variants/rescue-without-write-error-seen.patch'
+            expect_fail: |
+              raid5-nobbl-rescue-write: member is failed
+              raid5-sbwrite-rescue: member is failed
+              raid5-pplwrite-rescue: member is failed
+          # the rescue patch as it was before the review: a part-built
+          # spare is rebuilt again from the member kept for reads
+          - name: before-review
+            patches: 'patches/000[1234]-*.patch ci/variants/rescue-before-review.patch'
+            expect_fail: |
+              raid5-spare-rescue: the rebuild does not go on
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -68,7 +78,7 @@ jobs:
       - name: Apply patches
         run: |
           cd linux
-          set -- ../patches/${{ matrix.patches }}.patch
+          set -- $(cd .. && for p in ${{ matrix.patches }}; do echo ../$p; done)
           git -c user.name=ci -c user.email=ci@localhost am -q "$@"
           git log --oneline -n $#
 
@@ -148,7 +158,7 @@ jobs:
         if: matrix.cc == 'gcc'
         run: |
           cd linux
-          for p in ../patches/0005-*.patch ../patches/0006-*.patch ../patches/0007-*.patch; do
+          for p in ../patches/000[4-8]-*.patch; do
             ./scripts/checkpatch.pl --strict --codespell "$p" | grep -E -A3 "^(ERROR|WARNING|CHECK)|^total:" || true
           done
 
@@ -179,20 +189,26 @@ jobs:
               $objs 2>&1 | grep -E '(warn|error):' |
               sed -E 's/:[0-9]+ /: /; s/line [0-9]+/line N/' | sort > ../m-$1.txt || true
           }
-          git -c user.name=ci -c user.email=ci@localhost am -q \
-            ../patches/000[1234]-*.patch
+          am() { git -c user.name=ci -c user.email=ci@localhost am -q "$@"; }
+          # three steps: the raid1 patches, then rescue (0004-0005),
+          # then the copy reads (0006-0008), each counted on its own
+          am ../patches/000[123]-*.patch
           run before
-          git -c user.name=ci -c user.email=ci@localhost am -q \
-            ../patches/000[5-7]-*.patch
-          git log --oneline -n 4
+          am ../patches/000[45]-*.patch
+          run rescue
+          am ../patches/000[678]-*.patch
+          git log --oneline -n 8
           run after
-          for k in w s m; do
-            echo "== $k: before $(wc -l < ../$k-before.txt) after $(wc -l < ../$k-after.txt)"
-            for f in bio.c blk-core.c fops.c blk-sysfs.c md.c raid1.c raid10.c raid5.c; do
-              echo "   $f: $(grep -c "/$f" ../$k-before.txt) -> $(grep -c "/$f" ../$k-after.txt)"
+          for step in "before rescue" "rescue after"; do
+            set -- $step
+            for k in w s m; do
+              echo "== $1 -> $2, $k: $(wc -l < ../$k-$1.txt) -> $(wc -l < ../$k-$2.txt)"
+              for f in bio.c blk-core.c fops.c blk-sysfs.c md.c raid1.c raid10.c raid5.c; do
+                echo "   $f: $(grep -c "/$f" ../$k-$1.txt) -> $(grep -c "/$f" ../$k-$2.txt)"
+              done
+              echo "   new:"
+              comm -13 ../$k-$1.txt ../$k-$2.txt | sed 's/^/     /'
             done
-            echo "   new:"
-            comm -13 ../$k-before.txt ../$k-after.txt | sed 's/^/     /'
           done
           # W=123 is shown, not gated: new lines that follow the style
           # of the code around them are explained in the review record

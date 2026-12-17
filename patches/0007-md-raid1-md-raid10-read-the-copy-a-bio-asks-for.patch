@@ -1,7 +1,7 @@
-From 47c98643c3390497b290393afb2b3e43b7a279c9 Mon Sep 17 00:00:00 2001
+From a2f02d61f0bca5f58ba305d10a2802be40023392 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:36:58 +0900
-Subject: [PATCH 6/7] md/raid1, md/raid10: read the copy a bio asks for
+Subject: [PATCH 7/8] md/raid1, md/raid10: read the copy a bio asks for
 
 Honour bi_read_copy: copy n is mirror n - 1 on raid1, and the n-th
 copy in the order raid10_find_phys() lays them out on raid10.  A copy
@@ -22,7 +22,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  3 files changed, 121 insertions(+), 3 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index c218b1ac2994..819ba75f00ea 100644
+index a0bf9da4c9f4..2dd2af36d991 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
 @@ -177,6 +177,27 @@ Once started with RUN_ARRAY, uninitialized spares can be added with

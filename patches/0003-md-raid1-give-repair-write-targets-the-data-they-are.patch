@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 2c5a175bb5239765b4aae75ae4f2b2592fef0f5d Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 23:45:32 +0900
-Subject: [PATCH 3/3] md/raid1: give repair write targets the data they are to
+Subject: [PATCH 3/8] md/raid1: give repair write targets the data they are to
  write
 
 During repair, an In_sync device with a known bad block in the range is
