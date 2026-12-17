@@ -564,6 +564,87 @@ run_raid5_spare_case() {	# name
 }
 
 dmesg -c >/dev/null
+# A member that has seen a write error, at the limit, then fails a read
+# elsewhere.  The dm member fails the writes to 256 KiB 2 MiB into its
+# data (array blocks 96-107), which the bad block log records, setting
+# WriteErrorSeen; then /dev/vda is failed and the member cannot read
+# 256 KiB 1 MiB in (blocks 48-59).  The bad block log records that as
+# well, and without rescue the array goes on.  With rescue it must not
+# be worse off: the member stays and only the unreadable blocks fail.
+r5wes_table() {	# data-offset
+	e=$(($1 + 4096)) l=512
+	printf '0 %d linear /dev/vdd 0\n%d %d flakey /dev/vdd %d 0 1 1 error_writes\n%d %d linear /dev/vdd %d\n' \
+		$e $e $l $e $((e + l)) $((SECTORS - e - l)) $((e + l))
+}
+
+run_raid5_wes_read_case() {	# name rescue(yes|no)
+	name=$1 rescue=$2
+	echo "=== $name"
+	if [ $wedged = 1 ]; then
+		expect "$name: skipped, an earlier case left a read hanging" 1
+		return
+	fi
+	dmsetup create --noudevsync r5d --table "$(r5_table 0 no)"
+	d=$(dm_node r5d)
+	members="/dev/vda /dev/vdb /dev/vdc /dev/$d"
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=4 \
+		--chunk=64 --metadata=1.2 --bitmap=none --assume-clean $members || {
+		expect "$name: create array" 1; dmsetup remove --noudevsync r5d; return; }
+	echo 10000 > /sys/block/md0/md/max_read_errors 2>/dev/null
+	dd if=$W/pat of=/dev/md0 bs=64k oflag=direct 2>/dev/null
+	sync
+	off=$(cat /sys/block/md0/md/dev-$d/offset)
+	if [ $rescue = yes ]; then
+		echo 1 > /sys/block/md0/md/rescue 2>/dev/null
+		expect "$name: rescue can be enabled" \
+			$([ "$(cat /sys/block/md0/md/rescue 2>/dev/null)" = 1 ]; echo $?)
+	fi
+	r5wes_table $off | dmsetup reload --noudevsync r5d &&
+		dmsetup resume --noudevsync r5d
+	i=96
+	while [ $i -le 107 ]; do
+		dd if=$W/pat of=/dev/md0 bs=64k skip=$i seek=$i count=1 \
+			oflag=direct 2>/dev/null
+		i=$((i + 1))
+	done
+	state=$(cat /sys/block/md0/md/dev-$d/state)
+	echo "after the failed writes: member state=$state"
+	expect "$name-control: the member has seen a write error and is kept" \
+		$(echo "$state" | grep -q write_error &&
+		  ! echo "$state" | grep -q faulty; echo $?)
+	mdadm /dev/md0 --fail /dev/vda >/dev/null 2>&1
+	r5_table $off yes | dmsetup reload --noudevsync r5d &&
+		dmsetup resume --noudevsync r5d
+	echo 17 > /sys/block/md0/md/stripe_cache_size
+	echo 256 > /sys/block/md0/md/stripe_cache_size
+
+	r5_read_bounded $name $W/res || return
+	outside_bad=0 inside_eio=0
+	while read -r i r; do
+		[ "$i" = done ] && continue
+		if [ $i -ge $R5_BAD_FIRST ] && [ $i -le $R5_BAD_LAST ]; then
+			[ "$r" = eio ] && inside_eio=$((inside_eio + 1))
+		elif [ $i -lt 96 ] || [ $i -gt 107 ]; then
+			[ "$r" = ok ] || outside_bad=$((outside_bad + 1))
+		fi
+	done < $W/res
+	state=$(cat /sys/block/md0/md/dev-$d/state)
+	echo "array_state=$(cat /sys/block/md0/md/array_state) member state=$state" \
+		"lost outside=$outside_bad failed inside=$inside_eio"
+	expect "$name: member is kept" \
+		$(echo "$state" | grep -q faulty; [ $? = 1 ]; echo $?)
+	expect "$name: blocks outside the error ranges read back" \
+		$([ $outside_bad -eq 0 ]; echo $?)
+	expect "$name: the read error range fails" \
+		$([ $inside_eio -gt 0 ]; echo $?)
+	echo "--- md/raid log"
+	dmesg | grep -E "md/raid:md0" | grep -v "read error" | tail -4
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync r5d
+	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	dmesg -c >/dev/null
+}
+
 # negative control first: a clean array must report nothing
 run_case four-way-clean 4 no
 run_case four-way-one-bad 4 yes
@@ -594,6 +675,9 @@ run_raid5_rewrite_case raid5-rewrite-rescue yes
 run_raid5_metawrite_case raid5-sbwrite-rescue sb
 run_raid5_metawrite_case raid5-pplwrite-rescue ppl
 run_raid5_spare_case raid5-spare-rescue
+# a member with a write error behind it fails a read at the limit
+run_raid5_wes_read_case raid5-wes-read no
+run_raid5_wes_read_case raid5-wes-read-rescue yes
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
