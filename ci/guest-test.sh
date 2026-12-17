@@ -180,10 +180,10 @@ whole_case() {	# level
 	dd if=/dev/md0 of=/run/tail bs=512 skip=$((comp + short)) count=128 \
 		2>/dev/null
 	r=$?
-	n=$(wc -c < /run/tail) z=$(tr -d '\000' < /run/tail | wc -c)
-	echo "  past the short column: dd $r, $n bytes, $z non-zero"
+	nb=$(wc -c < /run/tail) z=$(tr -d '\000' < /run/tail | wc -c)
+	echo "  past the short column: dd $r, $nb bytes, $z non-zero"
 	expect "$name: past the short column reads zeros" \
-		$(ok $r -eq 0 -a "$n" -eq 65536 -a "$z" -eq 0)
+		$(ok $r -eq 0 -a "$nb" -eq 65536 -a "$z" -eq 0)
 	dd if=/dev/urandom of=/dev/md0 bs=512 seek=$((comp + short)) count=8 \
 		oflag=direct conv=fsync 2>/dev/null
 	expect "$name: past the short column cannot be written" $(ok $? -ne 0)
@@ -201,8 +201,10 @@ whole_case() {	# level
 		m=$(mdadm --grow /dev/md0 $g 2>&1)
 		r=$?
 		echo "  mdadm --grow $g: $r $m"
+		# raid6 asks for a backup file before it looks at the layout
 		expect "$name: mdadm --grow $g is refused" $(ok $r -ne 0 -a \
-			-n "$(echo "$m" | grep "Cannot reshape or convert a parity-last-disk array")")
+			-n "$(echo "$m" | grep -e "Cannot reshape or convert a parity-last-disk array" \
+				-e "has a non-standard layout")")
 	done
 	for a in layout=5 chunk_size=131072 component_size=32768; do
 		(echo ${a#*=} > /sys/block/md0/md/${a%%=*}) 2>/dev/null
@@ -439,8 +441,10 @@ manydev_case() {
 	expect "$name: 125 spares added" $(ok $i -eq 128)
 	cols=$(mdadm --examine $(node 0) | grep "Column Sizes")
 	mdadm --readonly /dev/md0 >/dev/null 2>&1
-	mdadm /dev/md0 --add $(node 128) >/dev/null 2>&1
-	expect "$name: a read-only array refuses the add" $(ok $? -ne 0)
+	m=$(mdadm /dev/md0 --add $(node 128) 2>&1)
+	r=$?
+	echo "  add to the read-only array: $r $m"
+	expect "$name: a read-only array refuses the add" $(ok $r -ne 0)
 	mdadm --examine $(node 128) | grep -E "Device Role|Column Sizes|Device Number|Checksum" |
 		sed 's/^ */  /'
 	expect "$name: device 128 is written as a spare" \
