@@ -546,24 +546,29 @@ copy_r5_races() {
 	dmesg -c >/dev/null
 	insmod /readcopy.ko dev=/dev/md0 sector=0 copy=2 2>/dev/null &
 	pid=$!
-	# start check only once the read is waiting for the slow member
+	t0=$(date +%s)
+	# start check only once the read has reached md; the slow member
+	# holds it for 3 s
 	n=0
-	while [ "$(awk '{print $1}' /sys/block/${s#/dev/}/inflight)" = 0 ] && [ $n -lt 50 ]; do
+	while [ "$(awk '{print $1}' /sys/block/md0/inflight)" = 0 ] && [ $n -lt 50 ]; do
 		n=$((n + 1)); usleep 100000
 	done
-	echo "  reads in flight on the slow member: $(cat /sys/block/${s#/dev/}/inflight)"
+	echo "  reads in flight on the array: $(cat /sys/block/md0/inflight)"
 	echo 0 > /sys/block/md0/md/sync_min
 	echo 128 > /sys/block/md0/md/sync_max
 	echo check > /sys/block/md0/md/sync_action
 	hung=0
 	wait_pid $pid 60 || hung=1
+	t1=$(date +%s)
 	dm_set slow /dev/vda good
 	r=$(dmesg | sed -n 's/.*readcopy-n: //p' | tail -1)
+	echo "  the read took $((t1 - t0)) s"
 	echo "  copy 2 with check started behind it: $r"
 	expect "$name: copy 2 in flight when check starts finishes" $hung
 	[ $hung = 1 ] && { echo "  (array left as it is)"; return; }
 	expect "$name: copy 2 in flight when check starts is rebuilt" \
-		$([ "$(field "$r" err)" = 0 ] && [ "$(field "$r" good)" = 1 ]; echo $?)
+		$([ "$(field "$r" err)" = 0 ] && [ "$(field "$r" good)" = 1 ] &&
+		  [ $((t1 - t0)) -ge 2 ]; echo $?)
 	# check stops at sync_max and waits there; read the count, then end it
 	n=0
 	while [ "$(cut -d' ' -f1 /sys/block/md0/md/sync_completed)" != 128 ] &&
