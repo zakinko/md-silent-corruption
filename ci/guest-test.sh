@@ -197,6 +197,8 @@ whole_case() {	# level
 	fi
 
 	# no reshape, layout change or resize
+	# a spare, so that --raid-devices gets past the count of spares
+	mdadm /dev/md0 --add $spare >/dev/null 2>&1
 	for g in --layout=parity-last --chunk=128 --raid-devices=$((n + 1)); do
 		m=$(mdadm --grow /dev/md0 $g 2>&1)
 		r=$?
@@ -206,6 +208,8 @@ whole_case() {	# level
 			-n "$(echo "$m" | grep -e "Cannot reshape or convert a parity-last-disk array" \
 				-e "has a non-standard layout")")
 	done
+	mdadm /dev/md0 --remove $spare >/dev/null 2>&1
+	mdadm --zero-superblock $spare 2>/dev/null
 	for a in layout=5 chunk_size=131072 component_size=32768; do
 		(echo ${a#*=} > /sys/block/md0/md/${a%%=*}) 2>/dev/null
 		expect "$name: kernel refuses md/${a%%=*} <- ${a#*=}" $(ok $? -ne 0)
@@ -415,9 +419,10 @@ short_case() {
 	rm -f /run/sum*
 }
 
-# mdadm's copy of the superblock for a device numbered past max_dev: the
-# role is written after max_dev grows, not under it.  A read-only array
-# refuses the add, so the superblock mdadm wrote is the one left.
+# a device numbered past max_dev: max_dev grows, and moves the column
+# sizes, in mdadm's copy of the superblock.  The kernel rewrites that copy
+# once the add succeeds, and mdadm clears it when the add fails, so what
+# mdadm wrote cannot be read back here; this checks that the add works.
 manydev_case() {
 	name=add-past-max-dev
 	echo "=== $name"
@@ -440,11 +445,8 @@ manydev_case() {
 	done
 	expect "$name: 125 spares added" $(ok $i -eq 128)
 	cols=$(mdadm --examine $(node 0) | grep "Column Sizes")
-	mdadm --readonly /dev/md0 >/dev/null 2>&1
-	m=$(mdadm /dev/md0 --add $(node 128) 2>&1)
-	r=$?
-	echo "  add to the read-only array: $r $m"
-	expect "$name: a read-only array refuses the add" $(ok $r -ne 0)
+	mdadm /dev/md0 --add $(node 128) >/dev/null 2>&1
+	expect "$name: device 128 is added" $?
 	mdadm --examine $(node 128) | grep -E "Device Role|Column Sizes|Device Number|Checksum" |
 		sed 's/^ */  /'
 	expect "$name: device 128 is written as a spare" \
