@@ -158,9 +158,11 @@ run_case() {	# name ndisks corrupt(yes|no)
 # rewrite of those places succeeds, as a drive that remaps sectors does.
 # dm-dust fails reads of the listed 4 KiB blocks and forgets a block once
 # it is written.  Each block costs one correction; once the corrections
-# pass the array's max_read_errors the member is failed.
+# met by normal reads pass the array's max_read_errors the member is
+# failed.
 #
-# how: check  - the errors are met by a check;
+# how: check  - the errors are met by a check, which corrects them
+#               without counting them, as raid1/raid10 do;
 #      read   - by reading the array, with 64 KiB chunks and the bad
 #               blocks in rows where the member holds data;
 #      ro     - the same reads with the array read-only: nothing is
@@ -219,16 +221,16 @@ run_rerr_case() {	# name level nbad max how
 			$(echo "$state" | grep -qv faulty; echo $?)
 		expect "$name: nothing was rewritten" \
 			$([ "$corrected" -eq 0 ]; echo $?)
-	elif [ $nbad -gt $max ]; then
-		expect "$name: member is failed" \
-			$(echo "$state" | grep -q faulty; echo $?)
-		expect "$name: log names the threshold" \
-			$(dmesg | grep -q "md/raid:md0: $d: Raid device exceeded read_error threshold \[cur $((max + 1)):max $max\]"; echo $?)
-	else
+	elif [ $how = check ] || [ $nbad -le $max ]; then
 		expect "$name: member is not failed" \
 			$(echo "$state" | grep -qv faulty; echo $?)
 		expect "$name: every bad block was corrected" \
 			$([ "$corrected" -eq $((nbad * 8)) ]; echo $?)
+	else
+		expect "$name: member is failed" \
+			$(echo "$state" | grep -q faulty; echo $?)
+		expect "$name: log names the threshold" \
+			$(dmesg | grep -q "md/raid:md0: $d: Raid device exceeded read_error threshold \[cur $((max + 1)):max $max\]"; echo $?)
 	fi
 	echo "--- md/raid log (last 3)"
 	dmesg | grep -E "md/raid:md0" | tail -3
@@ -245,12 +247,10 @@ run_case four-way-one-bad 4 yes
 run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
 
-# below the threshold first: corrected, not failed
-run_rerr_case raid5-below-threshold 5 4 4
-run_rerr_case raid5-over-threshold 5 8 4
-run_rerr_case raid6-below-threshold 6 4 4
-run_rerr_case raid6-over-threshold 6 8 4
-# met by reading the array instead of by a check
+# a check corrects past the threshold without failing the member
+run_rerr_case raid5-check-not-counted 5 8 4 check
+run_rerr_case raid6-check-not-counted 6 8 4 check
+# normal reads count: below the threshold first
 run_rerr_case raid5-read-below-threshold 5 4 4 read
 run_rerr_case raid5-read-over-threshold 5 8 4 read
 run_rerr_case raid5-readonly-over-threshold 5 8 4 ro
