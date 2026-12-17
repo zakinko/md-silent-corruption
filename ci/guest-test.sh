@@ -353,6 +353,12 @@ mdstat_delayed_case() {
 raid10_serialize_case() {	# layout
 	name=raid10-serialize-$1
 	echo "=== $name"
+	# --assume-clean takes the copies as equal: with far copies the second
+	# half of each disk holds them, past what wipe clears, and earlier
+	# cases leave data there
+	for d in /dev/vda /dev/vdb /dev/vdc /dev/vdd; do
+		dd if=/dev/zero of=$d bs=1M 2>/dev/null
+	done
 	mdadm --create /dev/md0 --run --quiet --level=10 --layout=$1 \
 		--raid-devices=4 --metadata=1.2 --bitmap=none --assume-clean \
 		/dev/vda /dev/vdb /dev/vdc /dev/vdd || {
