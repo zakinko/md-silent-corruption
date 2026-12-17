@@ -569,8 +569,8 @@ dmesg -c >/dev/null
 # data (array blocks 96-107), which the bad block log records, setting
 # WriteErrorSeen; then /dev/vda is failed and the member cannot read
 # 256 KiB 1 MiB in (blocks 48-59).  The bad block log records that as
-# well, and without rescue the array goes on.  With rescue it must not
-# be worse off: the member stays and only the unreadable blocks fail.
+# well, and without rescue the array goes on.  With rescue the member
+# stays, only the unreadable blocks fail, and writes stop.
 r5wes_table() {	# data-offset
 	e=$(($1 + 4096)) l=512
 	printf '0 %d linear /dev/vdd 0\n%d %d flakey /dev/vdd %d 0 1 1 error_writes\n%d %d linear /dev/vdd %d\n' \
@@ -637,6 +637,16 @@ run_raid5_wes_read_case() {	# name rescue(yes|no)
 		$([ $outside_bad -eq 0 ]; echo $?)
 	expect "$name: the read error range fails" \
 		$([ $inside_eio -gt 0 ]; echo $?)
+	astate=$(cat /sys/block/md0/md/array_state)
+	dd if=$W/pat of=/dev/md0 bs=64k count=1 oflag=direct 2>/dev/null
+	wrc=$?
+	if [ $rescue = yes ]; then
+		# past the redundancy: writes stop, as for any member kept
+		expect "$name: array is broken" $([ "$astate" = broken ]; echo $?)
+		expect "$name: writes are refused" $([ $wrc != 0 ]; echo $?)
+	else
+		expect "$name: writes are accepted" $wrc
+	fi
 	echo "--- md/raid log"
 	dmesg | grep -E "md/raid:md0" | grep -v "read error" | tail -4
 	mdadm --stop /dev/md0 >/dev/null 2>&1
