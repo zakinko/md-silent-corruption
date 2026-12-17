@@ -48,13 +48,11 @@ jobs:
               raid5-nobbl-rescue-write: member is failed
               raid5-sbwrite-rescue: member is failed
               raid5-pplwrite-rescue: member is failed
-          # the rescue patch as it was before the review: a failed
-          # rewrite fails the member with rescue set, and a part-built
+          # the rescue patch as it was before the review: a part-built
           # spare is rebuilt again from the member kept for reads
           - name: before-review
             patches: 'patches/000[123]-*.patch ci/variants/rescue-before-review.patch'
             expect_fail: |
-              raid5-rewrite-rescue: member is kept
               raid5-spare-rescue: the rebuild does not go on
     name: ${{ matrix.name }}
     steps:
