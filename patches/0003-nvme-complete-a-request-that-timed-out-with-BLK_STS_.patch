@@ -1,7 +1,8 @@
-From e5304424ea407af10fb9637fa4b051cdc8f5e2e7 Mon Sep 17 00:00:00 2001
+From 2f0a21b15ba03c4327d0bb37b9733f1f5782a793 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Fri, 18 Dec 2026 02:28:31 +0900
-Subject: [PATCH] nvme: complete a request that timed out with BLK_STS_TIMEOUT
+Subject: [PATCH 3/4] nvme: complete a request that timed out with
+ BLK_STS_TIMEOUT
 
 A request that times out is ended in one of two ways.  On PCIe the
 timeout handler first sends Abort, and the controller answers the
@@ -45,7 +46,7 @@ index 7e104f43ecc9..c6746c1c4377 100644
  		/*
  		 * From rdma.c:
 diff --git a/drivers/nvme/host/core.c b/drivers/nvme/host/core.c
-index f4aa02869b79..37571d69e303 100644
+index f4aa02869b79..e5a36d0796c7 100644
 --- a/drivers/nvme/host/core.c
 +++ b/drivers/nvme/host/core.c
 @@ -336,6 +336,8 @@ static void nvme_retry_req(struct request *req)
@@ -53,7 +54,7 @@ index f4aa02869b79..37571d69e303 100644
  
  	nvme_req(req)->retries++;
 +	/* this attempt timed out, not the one about to be made */
-+	nvme_req(req)->flags &= ~NVME_REQ_TIMED_OUT;
++	nvme_req(req)->flags &= (u8)~NVME_REQ_TIMED_OUT;
  	if (ns)
  		atomic_long_inc(&ns->retries);
  

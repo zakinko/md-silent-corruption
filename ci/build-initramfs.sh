@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build an initramfs with busybox, mdadm, dmsetup and the guest test.
+# Build an initramfs with busybox, mdadm, dmsetup, mkfs.btrfs and the guest test.
 # Usage: build-initramfs.sh <output.cpio.gz>
 set -eu
 out=$(realpath -m "$1")
@@ -13,8 +13,8 @@ for a in $("$root/bin/busybox" --list); do
 	[ -e "$root/bin/$a" ] || ln -s busybox "$root/bin/$a"
 done
 
-# mdadm and dmsetup are dynamically linked; bring their libraries along
-for b in "$(command -v mdadm)" "$(command -v dmsetup)"; do
+# mdadm, dmsetup and mkfs.btrfs are dynamically linked; bring their libraries along
+for b in "$(command -v mdadm)" "$(command -v dmsetup)" "$(command -v mkfs.btrfs)"; do
 	cp "$b" "$root/sbin/"
 	ldd "$b" | awk '/=>/ {print $3} /ld-linux/ {print $1}' | while read -r lib; do
 		[ -f "$lib" ] || continue

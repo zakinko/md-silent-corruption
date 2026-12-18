@@ -213,6 +213,39 @@ nvme_reset_case() {
 	real_done "echo 5 > $P/max_retries; echo 30000 > /sys/block/$ns/queue/io_timeout"
 }
 
+# btrfs on a null_blk disk whose next request times out: the write that
+# hit the timeout has to show in the device error counters.  The control
+# is that btrfs saw the failed bio at all, counted or only warned about.
+btrfs_timeout_case() {
+	echo "=== btrfs-timeout"
+	command -v mkfs.btrfs >/dev/null || { expect "mkfs.btrfs present" 1; return; }
+	mkdir $CFS/nbt0 || { expect "btrfs-timeout: null_blk nbt0" 1; return; }
+	echo 256 > $CFS/nbt0/size
+	echo 1 > $CFS/nbt0/memory_backed
+	echo 4096 > $CFS/nbt0/blocksize
+	echo 1 > $CFS/nbt0/power
+	echo 1000 > /sys/block/nbt0/queue/io_timeout
+	mkdir -p /mnt/bt
+	mkfs.btrfs -q -f /dev/nbt0 >/dev/null 2>&1 &&
+	mount -t btrfs /dev/nbt0 /mnt/bt || {
+		expect "btrfs-timeout: mkfs and mount" 1; nb_remove nbt0; return; }
+	dmesg -c >/dev/null
+	echo 1 > $CFS/nbt0/timeout_inject/interval
+	echo 1 > $CFS/nbt0/timeout_inject/times
+	echo 100 > $CFS/nbt0/timeout_inject/probability
+	dd if=/dev/urandom of=/mnt/bt/f bs=64k count=1 oflag=direct conv=fsync 2>/dev/null
+	sync
+	sleep 3
+	dmesg | grep -i btrfs | tail -5
+	expect "btrfs-timeout-control: btrfs saw the failed bio" \
+		$(dmesg | grep -qE "unexpected block io error|errs: wr"; echo $?)
+	expect "btrfs-timeout: device stats count the timed-out write" \
+		$(dmesg | grep -qE "errs: wr [1-9]"; echo $?)
+	umount /mnt/bt 2>/dev/null
+	nb_remove nbt0
+	dmesg -c >/dev/null
+}
+
 mount -t configfs none /sys/kernel/config 2>/dev/null
 mount -t debugfs none /sys/kernel/debug 2>/dev/null
 if [ -d $CFS ]; then
@@ -228,6 +261,7 @@ if [ -d $CFS ]; then
 	nvme_case ioerr 0x280
 	nvme_case abort-status 0x7
 	nvme_reset_case
+	btrfs_timeout_case
 	# last: the scsi_debug disk may be left offline
 	scsi_timeout_case
 else

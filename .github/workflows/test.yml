@@ -43,15 +43,21 @@ jobs:
               timeout-mark: raid5-timeout: state says timeout
               timeout-mark-scsi: state says timeout
               timeout-mark-nvme: state says timeout after a controller reset
+              btrfs-timeout: device stats count the timed-out write
           # SCSI and NVMe each left out: their mark has to go missing
           - name: without-scsi-timeout
-            patches: '000[13]-*'
+            patches: '000[134]-*'
             expect_fail: |
               timeout-mark-scsi: state says timeout
           - name: without-nvme-timeout
-            patches: '000[12]-*'
+            patches: '000[124]-*'
             expect_fail: |
               timeout-mark-nvme: state says timeout after a controller reset
+          # btrfs left out: the timed-out write goes uncounted
+          - name: without-btrfs-timeout
+            patches: '000[123]-*'
+            expect_fail: |
+              btrfs-timeout: device stats count the timed-out write
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +67,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
             build-essential bc bison flex libelf-dev libssl-dev cpio \
-            busybox-static mdadm dmsetup qemu-system-x86 ccache
+            busybox-static mdadm dmsetup btrfs-progs qemu-system-x86 ccache
           sudo chmod 666 /dev/kvm || true
 
       - name: Fetch upstream at the pinned base

@@ -1,0 +1,39 @@
+From 57b47d79169aa366c8708872bd1b915bf63c6772 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Fri, 18 Dec 2026 10:00:08 +0900
+Subject: [PATCH 4/4] btrfs: count a bio that timed out as a device I/O error
+
+btrfs_log_dev_io_error() counts IOERR, TARGET, MEDIUM and PROTECTION
+in the device statistics and only warns about any other status, which
+it expects not to happen.  A request the block layer timed out is
+ended with BLK_STS_TIMEOUT by nbd, mtip32xx and the s390 dasd driver
+today, and SCSI and NVMe are about to do the same instead of
+BLK_STS_IOERR.  Such a bio failed on the device as surely as an I/O
+error does, but it is left out of the write, read and flush error
+counters, so "btrfs device stats" stays at zero for a disk whose
+writes are timing out.
+
+Count BLK_STS_TIMEOUT with the others.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ fs/btrfs/bio.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/fs/btrfs/bio.c b/fs/btrfs/bio.c
+index 2c6234f6182f..cb167b01a7f3 100644
+--- a/fs/btrfs/bio.c
++++ b/fs/btrfs/bio.c
+@@ -322,7 +322,8 @@ static void btrfs_log_dev_io_error(const struct bio *bio, struct btrfs_device *d
+ 	if (unlikely(sts == BLK_STS_OK))
+ 		return;
+ 	if (unlikely(sts != BLK_STS_IOERR && sts != BLK_STS_TARGET &&
+-		     sts != BLK_STS_MEDIUM && sts != BLK_STS_PROTECTION)) {
++		     sts != BLK_STS_MEDIUM && sts != BLK_STS_PROTECTION &&
++		     sts != BLK_STS_TIMEOUT)) {
+ 		btrfs_warn_rl(dev->fs_info, "bdev %s unexpected block io error: %d",
+ 			      btrfs_dev_name(dev), sts);
+ 		return;
+-- 
+2.54.0 (Apple Git-157)
+
