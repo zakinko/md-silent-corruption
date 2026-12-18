@@ -42,7 +42,7 @@ jobs:
               timeout-mark: raid10-timeout: state says timeout
               timeout-mark: raid5-timeout: state says timeout
               timeout-mark-scsi: state says timeout
-              timeout-mark-nvme: state says timeout after a controller reset
+              timeout-mark-nvme-tcp: state says timeout
               btrfs-timeout: device stats count the timed-out write
           # SCSI and NVMe each left out: their mark has to go missing
           - name: without-scsi-timeout
@@ -52,7 +52,7 @@ jobs:
           - name: without-nvme-timeout
             patches: '000[124]-*'
             expect_fail: |
-              timeout-mark-nvme: state says timeout after a controller reset
+              timeout-mark-nvme-tcp: state says timeout
           # btrfs left out: the timed-out write goes uncounted
           - name: without-btrfs-timeout
             patches: '000[123]-*'

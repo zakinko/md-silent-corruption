@@ -11,12 +11,9 @@ for n in a b c d; do
 	truncate -s 64M "$work/vd$n.img"
 	drives="$drives -drive file=$work/vd$n.img,if=virtio,format=raw,cache=unsafe"
 done
-# NVMe disks for the timeout mark on a real driver
+# an NVMe disk for the timeout mark on a real driver
 truncate -s 64M "$work/nv.img"
 drives="$drives -drive file=$work/nv.img,if=none,id=nv0,format=raw,cache=unsafe -device nvme,serial=mdtest,drive=nv0"
-# and one that answers slowly enough for a short request timeout to fire
-truncate -s 64M "$work/nvs.img"
-drives="$drives -drive file=$work/nvs.img,if=none,id=nv1,format=raw,cache=unsafe,throttling.iops-total=5 -device nvme,serial=mdslow,drive=nv1"
 accel=tcg
 [ -w /dev/kvm ] && accel=kvm
 # shellcheck disable=SC2086

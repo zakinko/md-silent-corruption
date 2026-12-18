@@ -192,25 +192,65 @@ nvme_case() {	# how status
 	real_done "echo 0 > $FI/probability"
 }
 
-# A real timeout on the second NVMe disk, which QEMU throttles to 5 I/Os
-# a second, with a 200 ms request timeout and no retries.  The first
-# timeout sends Abort, which QEMU's NVMe does not act on; the second
-# resets the controller, which cancels the request with Host Aborted
-# Command.
-nvme_reset_case() {
-	ns=$(nvme_ns mdslow)
-	[ -n "$ns" ] || { expect "slow nvme disk present" 1; return; }
+# A real timeout over NVMe/TCP.  The target in the same guest exports a
+# null_blk disk that holds the next request for 30 seconds; the host
+# times it out after 500 ms with no retries, tears the queues down, and
+# the request comes back cancelled with Host Aborted Command.
+#
+# A timeout on the QEMU NVMe disk cannot be made to end this way: QEMU
+# completes the outstanding I/O when the controller is reset, so the
+# request the host gave up on comes back successful and nothing is
+# cancelled (tried with a disk throttled to 5 I/Os a second: the
+# controller was reset and the member stayed in_sync).
+NVMET=/sys/kernel/config/nvmet
+nvme_tcp_case() {
+	[ -d $NVMET ] || { expect "nvmet configfs present" 1; return; }
+	ip link set lo up
+	mkdir $CFS/ntt0 || { expect "nvme-tcp: null_blk ntt0" 1; return; }
+	echo 64 > $CFS/ntt0/size
+	echo 1 > $CFS/ntt0/memory_backed
+	echo 4096 > $CFS/ntt0/blocksize
+	echo 1 > $CFS/ntt0/power
+	echo 30000 > /sys/block/ntt0/queue/io_timeout
+	sub=$NVMET/subsystems/mdtcp
+	mkdir $sub && echo 1 > $sub/attr_allow_any_host &&
+	mkdir $sub/namespaces/1 && echo -n /dev/ntt0 > $sub/namespaces/1/device_path &&
+	echo 1 > $sub/namespaces/1/enable &&
+	mkdir $NVMET/ports/1 && echo tcp > $NVMET/ports/1/addr_trtype &&
+	echo ipv4 > $NVMET/ports/1/addr_adrfam &&
+	echo 127.0.0.1 > $NVMET/ports/1/addr_traddr &&
+	echo 4420 > $NVMET/ports/1/addr_trsvcid &&
+	ln -s $sub $NVMET/ports/1/subsystems/mdtcp &&
+	echo "transport=tcp,traddr=127.0.0.1,trsvcid=4420,nqn=mdtcp" > /dev/nvme-fabrics ||
+		{ expect "nvme-tcp: target and connect" 1; return; }
+	ctrl=
+	for c in /sys/class/nvme/nvme*; do
+		[ "$(cat $c/transport 2>/dev/null)" = tcp ] && ctrl=${c##*/}
+	done
+	t=0
+	while [ -n "$ctrl" ] && [ ! -b /dev/${ctrl}n1 ] && [ $t -lt 10 ]; do
+		sleep 1; t=$((t + 1))
+	done
+	ns=${ctrl}n1
+	[ -b /dev/$ns ] || { expect "nvme-tcp: namespace present" 1; return; }
 	P=/sys/module/nvme_core/parameters
-	real_case nvme-reset $ns "echo 0 > $P/max_retries; echo 200 > /sys/block/$ns/queue/io_timeout"
-	expect "nvme-reset-failed: the member is faulty" \
+	TI=$CFS/ntt0/timeout_inject
+	real_case nvme-tcp $ns "echo 0 > $P/max_retries; echo 500 > /sys/block/$ns/queue/io_timeout; echo 1 > $TI/interval; echo 1 > $TI/times; echo 100 > $TI/probability"
+	expect "nvme-tcp-failed: the member is faulty" \
 		$(echo "$st" | grep -q faulty; echo $?)
-	expect "nvme-reset-control: the controller was reset after a timeout" \
-		$(dmesg | grep -q "timeout, reset controller"; echo $?)
-	expect "timeout-mark-nvme: state says timeout after a controller reset" \
+	expect "nvme-tcp-control: the host timed the request out" \
+		$(dmesg | grep -qiE "nvme.*timeout"; echo $?)
+	expect "timeout-mark-nvme-tcp: state says timeout" \
 		$(echo "$st" | grep -qw timeout; echo $?)
-	echo "$st" | grep -q faulty ||
+	echo "$st" | grep -qw timeout ||
 		dmesg | grep -E "nvme|md0" | tail -15
-	real_done "echo 5 > $P/max_retries; echo 30000 > /sys/block/$ns/queue/io_timeout"
+	real_done "echo 0 > $TI/probability; echo 5 > $P/max_retries"
+	echo 1 > /sys/class/nvme/$ctrl/delete_controller 2>/dev/null
+	rm $NVMET/ports/1/subsystems/mdtcp
+	rmdir $NVMET/ports/1
+	echo 0 > $sub/namespaces/1/enable
+	rmdir $sub/namespaces/1 $sub
+	nb_remove ntt0
 }
 
 # btrfs on a null_blk disk whose next request times out: the write that
@@ -236,7 +276,8 @@ btrfs_timeout_case() {
 	dd if=/dev/urandom of=/mnt/bt/f bs=64k count=1 oflag=direct conv=fsync 2>/dev/null
 	sync
 	sleep 3
-	dmesg | grep -i btrfs | tail -5
+	# whole, so that any warning the timeout set off shows with its head
+	dmesg | tail -60
 	expect "btrfs-timeout-control: btrfs saw the failed bio" \
 		$(dmesg | grep -qE "unexpected block io error|errs: wr"; echo $?)
 	expect "btrfs-timeout: device stats count the timed-out write" \
@@ -260,7 +301,7 @@ if [ -d $CFS ]; then
 	# that came without a timeout reads as one
 	nvme_case ioerr 0x280
 	nvme_case abort-status 0x7
-	nvme_reset_case
+	nvme_tcp_case
 	btrfs_timeout_case
 	# last: the scsi_debug disk may be left offline
 	scsi_timeout_case
