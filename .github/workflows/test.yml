@@ -35,14 +35,14 @@ jobs:
             patches: 'patches/*.patch'
             expect_fail: ''
           - name: without-repair-fix
-            patches: 'patches/000[13]-*.patch'
+            patches: 'patches/000[134]-*.patch'
             expect_fail: |
               four-way-first-bad-repair: every member holds the correct data
           # without the raid5 patch, a member that keeps needing its
           # reads corrected is never failed; the threshold case has to
           # catch that
           - name: without-max-read-errors
-            patches: 'patches/000[12]-*.patch'
+            patches: 'patches/000[123]-*.patch'
             expect_fail: |
               raid5-read-over-threshold: member is failed
               raid5-read-over-threshold: log names the threshold

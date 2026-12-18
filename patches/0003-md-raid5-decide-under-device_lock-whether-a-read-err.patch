@@ -1,0 +1,105 @@
+From 4ff4a12d2a9f15e7f080cd1bfd8abea7741758a1 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Fri, 18 Dec 2026 07:57:56 +0900
+Subject: [PATCH 3/4] md/raid5: decide under device_lock whether a read error
+ fails a member
+
+raid5_end_read_request() records a read error as a bad block and keeps
+the member when mddev->degraded says the array is already at its
+limit, and otherwise fails it once it has too many read errors.  It
+reads degraded without a lock, and degraded only changes when
+raid5_error() runs.  Read completions run on several CPUs, so two
+members whose reads fail at the same time can both see the array short
+of its limit and both be failed, taking a RAID5 array down where,
+taken one after the other, the second would have kept its data with a
+bad block.
+
+Make the decision in raid5_fail_read_member() under device_lock, and
+count the members that have been let through to md_error() but are
+not yet failed, so that a second one sees the first.  The branch for a
+read error that a rewrite did not correct already records a bad block
+and keeps an in-sync member, so it does not need the check.  Failures
+for other reasons still go straight to md_error().
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid5.c | 39 ++++++++++++++++++++++++++++++++++++++-
+ drivers/md/raid5.h |  4 ++++
+ 2 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 29d4f57e4b54..86135445f52b 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -2761,6 +2761,39 @@ static void shrink_stripes(struct r5conf *conf)
+ 	conf->slab_cache = NULL;
+ }
+ 
++/*
++ * A read error that is not to be retried or rewritten fails the member,
++ * unless that would take the array past its redundancy, in which case
++ * the block is recorded as bad and the member kept, as when the array
++ * was already degraded.  Read completions run on several CPUs, and
++ * md_error() only counts the member as failed once raid5_error() has
++ * run, so two members failing at once would each see the array short of
++ * its limit.  Decide under device_lock, counting the members that have
++ * been let through but are not yet failed.
++ */
++static bool raid5_fail_read_member(struct r5conf *conf, struct md_rdev *rdev)
++{
++	unsigned long flags;
++	bool keep;
++
++	spin_lock_irqsave(&conf->device_lock, flags);
++	keep = test_bit(In_sync, &rdev->flags) &&
++	       raid5_calc_degraded(conf) + conf->read_failing >=
++	       conf->max_degraded;
++	if (!keep)
++		conf->read_failing++;
++	spin_unlock_irqrestore(&conf->device_lock, flags);
++	if (keep)
++		return false;
++
++	md_error(conf->mddev, rdev);
++
++	spin_lock_irqsave(&conf->device_lock, flags);
++	conf->read_failing--;
++	spin_unlock_irqrestore(&conf->device_lock, flags);
++	return true;
++}
++
+ static void raid5_end_read_request(struct bio * bi)
+ {
+ 	struct stripe_head *sh = bi->bi_private;
+@@ -2878,8 +2911,12 @@ static void raid5_end_read_request(struct bio * bi)
+ 			if (set_bad && test_bit(In_sync, &rdev->flags))
+ 				rdev_set_badblocks(rdev, sh->sector,
+ 						   RAID5_STRIPE_SECTORS(conf), 0);
+-			else
++			else if (set_bad ||
++				 test_bit(R5_ReadRepl, &sh->dev[i].flags))
+ 				md_error(conf->mddev, rdev);
++			else if (!raid5_fail_read_member(conf, rdev))
++				rdev_set_badblocks(rdev, sh->sector,
++						   RAID5_STRIPE_SECTORS(conf), 0);
+ 		}
+ 	}
+ 	rdev_dec_pending(rdev, conf->mddev);
+diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
+index e64be9ef8240..e5086f5c411b 100644
+--- a/drivers/md/raid5.h
++++ b/drivers/md/raid5.h
+@@ -680,6 +680,10 @@ struct r5conf {
+ 	int			pool_size; /* number of disks in stripeheads in pool */
+ 	int			disks_cnt; /* number of entries in disks[] array */
+ 	spinlock_t		device_lock;
++	int			read_failing;	/* members being failed for a
++						 * read error, under device_lock,
++						 * see raid5_fail_read_member()
++						 */
+ 	struct disk_info	*disks;
+ 	struct bio_set		bio_split;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

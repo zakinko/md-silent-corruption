@@ -1,8 +1,8 @@
-From 3384d61f8a6a281a8003356205bb20fdb9069d66 Mon Sep 17 00:00:00 2001
+From 1ced664cc2577d563504666c45e9e59922b14790 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:35:51 +0900
-Subject: [PATCH] md/raid5: fail a member by max_read_errors, as raid1/raid10
- do
+Subject: [PATCH 4/4] md/raid5: fail a member by max_read_errors, as
+ raid1/raid10 do
 
 raid5 counted every failed read in rdev->read_errors, cleared it on
 any successful read, and failed the member only after more than
@@ -198,11 +198,11 @@ index 341a9785e3f2..e29628e1ff80 100644
  			  mdname(mddev), rdev->bdev, read_errors, max_read_errors);
  		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Failing raid device\n",
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 29d4f57e4b54..89dea956c68b 100644
+index 86135445f52b..d1aaa9273aa9 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -2761,6 +2761,19 @@ static void shrink_stripes(struct r5conf *conf)
- 	conf->slab_cache = NULL;
+@@ -2794,6 +2794,19 @@ static bool raid5_fail_read_member(struct r5conf *conf, struct md_rdev *rdev)
+ 	return true;
  }
  
 +static bool raid5_exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev)
@@ -221,7 +221,7 @@ index 29d4f57e4b54..89dea956c68b 100644
  static void raid5_end_read_request(struct bio * bi)
  {
  	struct stripe_head *sh = bi->bi_private;
-@@ -2818,17 +2831,11 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2851,17 +2864,11 @@ static void raid5_end_read_request(struct bio * bi)
  			 * must be preparing for prexor in rmw
  			 */
  			set_bit(R5_OrigPageUPTDODATE, &sh->dev[i].flags);
@@ -239,7 +239,7 @@ index 29d4f57e4b54..89dea956c68b 100644
  		if (test_bit(R5_ReadRepl, &sh->dev[i].flags))
  			pr_warn_ratelimited(
  				"md/raid:%s: read error on replacement device (sector %llu on %pg).\n",
-@@ -2850,15 +2857,13 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2883,15 +2890,13 @@ static void raid5_end_read_request(struct bio * bi)
  				mdname(conf->mddev),
  				(unsigned long long)s,
  				rdev->bdev);
