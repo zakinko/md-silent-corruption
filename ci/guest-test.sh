@@ -98,16 +98,22 @@ run_case() {	# name level
 # being retried or counted.  But reads complete while raid1d/raid10d
 # handles an earlier error (freeze_array() waits for them), and those
 # that failed while both copies were in sync are handled next, on a
-# member that is now the last copy.  32 reads at once make sure some
-# fail on each member.  Without the fix that member is not failed but
+# member that is now the last copy.  32 reads at once, held back by
+# dm-delay so that they overlap, make sure some fail on each member.  Without the fix that member is not failed but
 # the array is marked broken and refuses writes; with it the member is
 # kept and the places are recorded as bad blocks.
 run_two_case() {	# name level
 	name=$1 level=$2 nbad=32
 	echo "=== $name"
-	dmsetup create --noudevsync dust0 --table "0 $SECTORS dust /dev/vdc 0 4096"
-	dmsetup create --noudevsync dust1 --table "0 $SECTORS dust /dev/vdd 0 4096"
-	d0=$(dm_node dust0) d1=$(dm_node dust1)
+	# dm-delay over each dust device holds every request 200 ms, so
+	# that the reads overlap and read balancing spreads them
+	for n in 0 1; do
+		[ $n = 0 ] && dev=/dev/vdc || dev=/dev/vdd
+		dmsetup create --noudevsync dust$n --table "0 $SECTORS dust $dev 0 4096"
+		dmsetup create --noudevsync slow$n \
+			--table "0 $SECTORS delay /dev/$(dm_node dust$n) 0 200"
+	done
+	d0=$(dm_node slow0) d1=$(dm_node slow1)
 	case $level in
 	1)
 		mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
@@ -118,7 +124,7 @@ run_two_case() {	# name level
 			--chunk=64 --raid-devices=4 --metadata=1.2 --bitmap=none \
 			--assume-clean /dev/vda /dev/vdb /dev/$d0 /dev/$d1
 		;;
-	esac || { expect "$name: create array" 1; dmsetup remove --noudevsync dust0 dust1; return; }
+	esac || { expect "$name: create array" 1; finish slow0 slow1 dust0 dust1; return; }
 	echo 0 > /sys/block/md0/md/max_read_errors
 	bad_rows dust0 $d0 $nbad
 	bad_rows dust1 $d1 $nbad
@@ -150,7 +156,7 @@ run_two_case() {	# name level
 		$(dmesg | grep -q "md/raid$level:md0: $kept: not failing the last copy"; echo $?)
 	expect "$name: the kept member has bad blocks recorded" \
 		$([ "$nbb" -gt 0 ]; echo $?)
-	finish dust0 dust1
+	finish slow0 slow1 dust0 dust1
 }
 
 dmesg -c >/dev/null
