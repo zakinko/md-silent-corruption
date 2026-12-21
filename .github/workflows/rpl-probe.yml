@@ -1,0 +1,20 @@
+name: rpl-probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: build
+        run: |
+          sudo apt-get install -y -q --no-install-recommends libudev-dev >/dev/null
+          git clone -q https://github.com/md-raid-utilities/mdadm.git fix
+          cd fix && git checkout -q 5848962 && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && cd ..
+          gcc -O2 -static -DNO_COROSYNC -DNO_DLM -I fix -o rpl-probe ci/rpl-probe.c -Wl,--unresolved-symbols=ignore-all
+          file rpl-probe; sha256sum rpl-probe
+          curl -sSfL -o sm.tgz https://github.com/smartmontools/smartmontools/releases/download/RELEASE_7_4/smartmontools-7.4.tar.gz
+          tar xzf sm.tgz && cd smartmontools-7.4 && ./configure -q LDFLAGS=-static --without-libsystemd --without-libcap-ng >/dev/null && make -j4 smartctl >/dev/null && cp smartctl .. && cd .. && file smartctl && sha256sum smartctl
+      - uses: actions/upload-artifact@v4
+        with: { name: rpl-probe, path: "rpl-probe\nsmartctl", retention-days: 3 }
