@@ -1,4 +1,4 @@
-From 1fada28a53809ee509c669071dfbd89402dce255 Mon Sep 17 00:00:00 2001
+From c30fa495afb17fb3d0818c66e00efbb339424119 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:05:58 +0900
 Subject: [PATCH] mdmonitor: replace failing members early and copy back
@@ -37,9 +37,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h                 |  18 ++
  mdmonitor.c             |  22 +-
  policy.c                |  20 ++
- replace.c               | 464 ++++++++++++++++++++++++++++++++++++++++
+ replace.c               | 477 ++++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace | 128 +++++++++++
- 9 files changed, 766 insertions(+), 4 deletions(-)
+ 9 files changed, 779 insertions(+), 4 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -377,10 +377,10 @@ index cd0e6391..ad6a88f4 100644
  	char **paths = NULL;
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..675f2d15
+index 00000000..dd086236
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,477 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails, and copy back to the
@@ -760,7 +760,7 @@ index 00000000..675f2d15
 +	const struct replace_conf *rc = conf_get_replace();
 +	struct mdinfo *sra, *dev, *spare = NULL;
 +	struct rpl_array *arr;
-+	int spares = 0;
++	int spares = 0, free_spares;
 +
 +	if (!rc->smart && !rc->copyback)
 +		return;
@@ -782,6 +782,17 @@ index 00000000..675f2d15
 +		}
 +
 +	arr = rpl_array(devnm);
++	/*
++	 * md copies to one spare per member marked, so mark no more members
++	 * than there are spares not already claimed; the rest wait for a
++	 * later pass.
++	 */
++	free_spares = spares;
++	for (dev = sra->devs; dev; dev = dev->next)
++		if (dev->disk.raid_disk >= 0 &&
++		    !(dev->disk.state & (1 << MD_DISK_FAULTY)) &&
++		    member_wants_replacement(sra, dev))
++			free_spares--;
 +
 +	for (dev = sra->devs; dev; dev = dev->next) {
 +		int slot = dev->disk.raid_disk;
@@ -794,7 +805,7 @@ index 00000000..675f2d15
 +		if (rc->copyback && !degraded && !arr->home[slot])
 +			arr->home[slot] = member_path(dev);
 +
-+		if (rc->smart && spares) {
++		if (rc->smart && free_spares > 0) {
 +			struct rpl_drive *drv;
 +			const char *why;
 +
@@ -806,6 +817,7 @@ index 00000000..675f2d15
 +			if (why && !member_wants_replacement(sra, dev) &&
 +			    sysfs_set_str(sra, dev, "state", "want_replacement") == 0) {
 +				drv->requested = true;
++				free_spares--;
 +				event(false, why, dev->sys_name + 4);
 +			}
 +		}
@@ -816,7 +828,8 @@ index 00000000..675f2d15
 +	 * slot's member used to be.  With more than one spare md would pick
 +	 * any of them, so leave it.
 +	 */
-+	if (rc->copyback && !degraded && spares == 1 && array_idle(sra)) {
++	if (rc->copyback && !degraded && spares == 1 && free_spares == 1 &&
++	    array_idle(sra)) {
 +		char *spath = member_path(spare);
 +
 +		for (dev = sra->devs; spath && dev; dev = dev->next) {
