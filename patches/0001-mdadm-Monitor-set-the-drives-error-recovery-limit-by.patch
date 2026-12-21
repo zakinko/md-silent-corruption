@@ -1,4 +1,4 @@
-From 83b3e546e9a248e4e82a3596d76fc5c1a7f1808f Mon Sep 17 00:00:00 2001
+From 6e57512df984afa9d3a98917e10ab53daf7bd017 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -44,9 +44,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  erc.c               | 390 ++++++++++++++++++++++++++++++++++++++++++++
  man/mdadm.conf.5.in |  58 +++++++
  mdadm.h             |  21 +++
- mdmonitor.c         | 179 +++++++++++++++++++-
+ mdmonitor.c         | 184 ++++++++++++++++++++-
  tests/07monitor-erc | 112 +++++++++++++
- 7 files changed, 838 insertions(+), 3 deletions(-)
+ 7 files changed, 843 insertions(+), 3 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -686,7 +686,7 @@ index baffb2b..599f351 100644
  extern bool conf_get_probing_ddf_extended(void);
  extern bool conf_get_imsm_disable_orom(void);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a70986..9efa24b 100644
+index 4a70986..70fa301 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -61,6 +61,7 @@ struct state {
@@ -728,7 +728,7 @@ index 4a70986..9efa24b 100644
  
  		/* now check if there are any new devices found in mdstat */
  		if (c->scan)
-@@ -749,6 +758,173 @@ static void alert(const enum event event_enum, const char *description, const ui
+@@ -749,6 +758,178 @@ static void alert(const enum event event_enum, const char *description, const ui
  		log_event_to_syslog(&data);
  }
  
@@ -839,10 +839,15 @@ index 4a70986..9efa24b 100644
 +
 +	for (ent = mdstat; ent; ent = ent->next) {
 +		struct dev_member *m;
-+		int level, active;
++		int level, active, raid;
 +		bool lost;
 +
-+		if (!ent->level || ent->raid_disks <= 0)
++		/*
++		 * RAID0 and linear show no [n/m], and the monitor does not
++		 * watch them (st->err is set), so they are only counted here.
++		 */
++		raid = ent->raid_disks > 0 ? ent->raid_disks : ent->devcnt;
++		if (!ent->level || raid <= 0)
 +			continue;
 +		for (st = statelist; st; st = st->next)
 +			if (st->err == 0 && strcmp(st->devnm, ent->devnm) == 0)
@@ -852,7 +857,7 @@ index 4a70986..9efa24b 100644
 +		level = map_name(pers, ent->level);
 +		if (level == UnSet || is_container(level))
 +			continue;
-+		active = ent->raid_disks;
++		active = raid;
 +		if (ent->pattern) {
 +			char *c;
 +
@@ -860,7 +865,7 @@ index 4a70986..9efa24b 100644
 +			for (c = ent->pattern; *c; c++)
 +				active += *c == 'U';
 +		}
-+		lost = erc_no_redundancy(level, active, ent->raid_disks);
++		lost = erc_no_redundancy(level, active, raid);
 +		for (m = ent->members; m; m = m->next) {
 +			dev_t devid = devnm2devid(m->name);
 +
@@ -902,7 +907,7 @@ index 4a70986..9efa24b 100644
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
  {
-@@ -947,6 +1123,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -947,6 +1128,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	st->failed = array.failed_disks;
  	st->utime = array.utime;
  	st->raid = array.raid_disks;
