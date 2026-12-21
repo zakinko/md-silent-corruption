@@ -1,4 +1,4 @@
-From 6a200df1665b85a4965aa5cc9a73d4a6c4aaa38f Mon Sep 17 00:00:00 2001
+From ea13f386e1b3c63df39efa10453b4e0fe87127f0 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -41,8 +41,8 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h             |   5 +
  mdmonitor.c         |  10 +-
  sysfs.c             | 375 ++++++++++++++++++++++++++++++++++++++++++++
- tests/06cache       | 128 +++++++++++++++
- 8 files changed, 571 insertions(+), 2 deletions(-)
+ tests/06cache       | 129 +++++++++++++++
+ 8 files changed, 572 insertions(+), 2 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -217,7 +217,7 @@ index 4a709862..e93cf07f 100644
  	st->raid = array.raid_disks;
  	st->err = 0;
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..576885ee 100644
+index eaf956ee..818e829c 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,6 +27,7 @@
@@ -319,7 +319,7 @@ index eaf956ee..576885ee 100644
 +
 +int cache_rules_present(void)
 +{
-+	return cache_rules != NULL;
++	return cache_rules ? 1 : 0;
 +}
 +
 +/*
@@ -608,16 +608,17 @@ index eaf956ee..576885ee 100644
 +}
 diff --git a/tests/06cache b/tests/06cache
 new file mode 100644
-index 00000000..8c867558
+index 00000000..1bbd46a9
 --- /dev/null
 +++ b/tests/06cache
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,129 @@
 +# The CACHE line: member write caches and the array's read-ahead are set
 +# when the array is assembled, and the monitor sets them on a member that
 +# joins later.  scsi_debug gives SCSI disks whose Caching mode page can be
-+# changed through the sd driver's cache_type.
++# changed through the sd driver's cache_type.  Each disk is on its own host
++# with its own store; by default scsi_debug backs all disks with one.
 +
-+modprobe scsi_debug num_tgts=4 dev_size_mb=64 2>/dev/null ||
++modprobe scsi_debug add_host=4 per_host_store=1 dev_size_mb=64 2>/dev/null ||
 +	skip "scsi_debug is not available"
 +udevadm settle
 +sd=$(for h in /sys/bus/pseudo/drivers/scsi_debug/adapter*/host*/target*/*/block/*; do
