@@ -1,0 +1,56 @@
+name: mdadm-patrol
+on:
+  push:
+    branches: [mdadm-patrol-ci]
+  workflow_dispatch:
+concurrency:
+  group: mpatrol-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: deps
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends make gcc libudev-dev shellcheck perl
+      - name: trees
+        run: |
+          git clone -q https://github.com/md-raid-utilities/mdadm.git base
+          git -C base checkout -q 58489627
+          cp -a base fix
+          cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -2
+      - name: checkpatch
+        run: |
+          u=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts
+          for f in checkpatch.pl spelling.txt const_structs.checkpatch; do curl -sSfL -o $f "$u/$f?h=v6.12"; done
+          for p in ci/patches/*.patch; do perl checkpatch.pl --no-tree --strict --show-types $p || true; done
+      - name: shellcheck (new findings only)
+        run: |
+          for t in base fix; do
+            shellcheck -s bash -f gcc -S style $t/misc/mdcheck.in | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort > sc-$t.txt || true
+            wc -l sc-$t.txt
+          done
+          echo "== new"; comm -13 sc-base.txt sc-fix.txt
+          echo "== tests/19mdcheck-speed"; shellcheck -s bash -S warning -e SC2154,SC2034 fix/tests/19mdcheck-speed || true
+      - name: build
+        run: |
+          for t in base fix; do make -C $t -j4 BINDIR=/usr/sbin MISCDIR=/usr/libexec/mdadm all all-misc all-systemd; done
+          grep -n MDADM_CHECK fix/systemd/mdcheck_continue.service
+          systemd-analyze verify fix/systemd/mdcheck_continue.service 2>&1 || true
+      - name: test-19mdcheck-speed
+        run: |
+          sudo modprobe raid1
+          sudo systemctl stop multipathd.socket multipathd udisks2 2>/dev/null || true
+          d=$PWD/inst
+          sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
+          sudo mkdir -p /mnt/t
+          cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
+          set +e
+          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=19mdcheck-speed --save-logs --logdir=/mnt/t/logs; rc=$?
+          sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -60 "$1"' _ {} \; 2>/dev/null
+          grep -q SKIPPING /mnt/t/logs/19mdcheck-speed.log 2>/dev/null && { echo skipped; exit 1; }
+          exit $rc

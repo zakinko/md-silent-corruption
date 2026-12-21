@@ -1,0 +1,231 @@
+From 4eb5156226cf01c415a51793523dbb80fbf61223 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 04:04:41 +0900
+Subject: [PATCH] mdcheck: add --speed-min and --speed-max
+
+The scheduled check is the one md operation that runs for hours on a
+healthy array while it is in use, yet the only way to make it gentler
+is /proc/sys/dev/raid/speed_limit_{min,max}, which also slows every
+resync and recovery on the machine.  md has had per-array
+sync_speed_min and sync_speed_max for this, but mdcheck never sets
+them.
+
+Let mdcheck set them for the arrays it checks, and put back what the
+array had (a local value, or "system") when the check is paused at the
+end of the window or finishes.  A value of 0 means "use the system
+value" to the kernel, so it is refused rather than passed through.
+mdcheck_continue.service takes the options from MDADM_CHECK_OPTIONS,
+so a drop-in can set them without replacing ExecStart.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ misc/mdcheck.in                     | 54 ++++++++++++++++++++++++++-
+ systemd/mdcheck_continue.service.in |  4 +-
+ tests/19mdcheck-speed               | 57 +++++++++++++++++++++++++++++
+ 3 files changed, 113 insertions(+), 2 deletions(-)
+ create mode 100644 tests/19mdcheck-speed
+
+diff --git a/misc/mdcheck.in b/misc/mdcheck.in
+index b65b89aa..6742cf3e 100644
+--- a/misc/mdcheck.in
++++ b/misc/mdcheck.in
+@@ -63,6 +63,10 @@ Options:
+ 	--duration <time-offset>
+ 			Set the amount of time to run the checks for
+ 			(<time-offset> must be understood by "date --date").
++	--speed-min <KiB/s>, --speed-max <KiB/s>
++			Set the array's own sync_speed_min and sync_speed_max
++			while mdcheck runs its check, and put the previous
++			values back when the check is paused or finished.
+ 
+ Arrays are identified by UUID, and the 'sync_completed' value is stored
+ in /var/lib/mdcheck/MD_UUID_<UUID>. When mdcheck has finished checking an
+@@ -83,6 +87,12 @@ While checks are running, progress is monitored and stored in state files.
+ If mdcheck exits, then a subsequent invocation via --continue or --start will
+ resume any unfinished checks from the last location.
+ 
++md lets a check run at sync_speed_max while the array is otherwise idle,
++and slows it down towards sync_speed_min while other I/O is going on. The
++system-wide limits in /proc/sys/dev/raid/ apply to every resync and recovery
++as well, so --speed-min and --speed-max are the way to make a scheduled
++check gentler (or faster) without touching those.
++
+ If mdcheck is run from systemd, logs are written to the systemd journal;
+ otherwise, logs are written to the syslog "daemon" facility.
+ EOF
+@@ -100,7 +110,7 @@ set_mode() {
+ }
+ 
+ endtime_file=/var/lib/mdcheck/endtime
+-args=$(getopt -o "" -l help,continue,start,restart,duration: -n mdcheck -- "$@")
++args=$(getopt -o "" -l help,continue,start,restart,duration:,speed-min:,speed-max: -n mdcheck -- "$@")
+ rv=$?
+ if [ $rv -ne 0 ]; then
+ 	usage
+@@ -111,6 +121,8 @@ eval set -- $args
+ 
+ MODE=
+ endtime=
++speed_min=
++speed_max=
+ while [ " $1" != " --" ]
+ do
+     case $1 in
+@@ -125,6 +137,15 @@ do
+ 		shift; dur=$1
+ 		endtime=$(date --date "$dur" "+%s")
+ 		;;
++	--speed-min|--speed-max )
++		[[ "$2" =~ ^[1-9][0-9]*$ ]] || {
++			echo >&2 "ERROR: $1 needs a value in KiB/s, above 0"
++			usage
++			exit 1
++		}
++		if [ "$1" = --speed-min ]; then speed_min=$2; else speed_max=$2; fi
++		shift
++		;;
+     esac
+     shift
+ done
+@@ -151,6 +172,33 @@ esac
+ tmp=/var/lib/mdcheck/.md-check-$$
+ cnt=0
+ 
++# Documentation/admin-guide/md.rst: sync_speed_min and sync_speed_max
++# read back as "<value> (system)" or "<value> (local)", and writing the
++# word "system" returns the array to the system-wide value.
++# speed_save <sysfs> <i>: remember what the array had, then set ours.
++speed_save() {
++    local sys=$1 i=$2 a v how
++    for a in min max; do
++	eval v=\$speed_$a
++	[ -n "$v" ] || continue
++	read -r v how < "$sys/md/sync_speed_$a"
++	[ "$how" = "(local)" ] || v=system
++	eval MD_${i}_speed_$a=\$v
++	eval echo \$speed_$a > "$sys/md/sync_speed_$a"
++    done
++}
++
++# speed_restore <sysfs> <i>: put back what speed_save found.
++speed_restore() {
++    local sys=$1 i=$2 a v
++    for a in min max; do
++	eval v=\$MD_${i}_speed_$a
++	[ -n "$v" ] || continue
++	echo "$v" > "$sys/md/sync_speed_$a"
++	eval MD_${i}_speed_$a=
++    done
++}
++
+ cleanup() {
+     # We've waited, and there are still checks running.
+     # Time to stop them.
+@@ -166,9 +214,11 @@ cleanup() {
+ 	then
+ 	    eval MD_${i}_fl=
+ 	    rm -f $fl
++	    speed_restore "$sys" "$i"
+ 	    continue;
+ 	fi
+ 	echo idle > $sys/md/sync_action
++	speed_restore "$sys" "$i"
+ 	cat $sys/md/sync_min > $fl
+ 	log pause checking $dev at `cat $fl`
+     done
+@@ -279,6 +329,7 @@ do
+ 	eval MD_${cnt}_dev=\$dev
+ 	echo $start > $fl
+ 	echo $start > $sys/md/sync_min
++	speed_save "$sys" "$cnt"
+ 	echo check > $sys/md/sync_action
+ 	log checking $dev from $start
+ done
+@@ -309,6 +360,7 @@ do
+ 			log finished checking $dev
+ 			eval MD_${i}_fl=
+ 			rm -f "$fl"
++			speed_restore "$sys" "$i"
+ 			touch "${fl/MD_UUID_/Checked_}"
+ 			continue;
+ 		fi
+diff --git a/systemd/mdcheck_continue.service.in b/systemd/mdcheck_continue.service.in
+index 310afdf7..d237d074 100644
+--- a/systemd/mdcheck_continue.service.in
++++ b/systemd/mdcheck_continue.service.in
+@@ -12,6 +12,8 @@ Documentation=man:mdadm(8)
+ [Service]
+ Type=simple
+ Environment="MDADM_CHECK_DURATION=6 hours"
++# Extra mdcheck options, e.g. "--speed-max 50000" to keep the check gentle.
++Environment="MDADM_CHECK_OPTIONS="
+ # mdcheck --start will continues previously started checks, and starts from
+ # zero for arrays without a "Checked_$UUID" marker in /var/lib/mdcheck
+-ExecStart=@MISCDIR@/mdcheck --start --duration ${MDADM_CHECK_DURATION}
++ExecStart=@MISCDIR@/mdcheck --start --duration ${MDADM_CHECK_DURATION} $MDADM_CHECK_OPTIONS
+diff --git a/tests/19mdcheck-speed b/tests/19mdcheck-speed
+new file mode 100644
+index 00000000..c6464d68
+--- /dev/null
++++ b/tests/19mdcheck-speed
+@@ -0,0 +1,57 @@
++# mdcheck --speed-min/--speed-max set the array's own sync speed limits
++# while its check runs, and put back what the array had before.
++
++mdcheck=$testdir/../misc/mdcheck
++[[ -x "$mdcheck" ]] || die "mdcheck is missing or not executable: $mdcheck"
++
++sys=/sys/block/${md0#/dev/}/md
++
++speed() {
++	read -r v how < "$sys/sync_speed_$1"
++	echo "$v $how"
++}
++
++expect_speed() {
++	local got
++	got=$(speed "$1")
++	[ "$got" = "$2" ] || die "sync_speed_$1: expected '$2', got '$got'"
++}
++
++# A value of 0 means "system" to the kernel, so mdcheck refuses it.
++INVOCATION_ID=t "$mdcheck" --start --speed-max 0 2>/dev/null &&
++	die "mdcheck accepted --speed-max 0"
++
++mdadm -CR $md0 -l1 -n2 $dev0 $dev1
++check wait
++
++# One limit left to the system, one set locally beforehand.
++echo system > $sys/sync_speed_max
++echo 500 > $sys/sync_speed_min
++expect_speed min "500 (local)"
++
++rm -rf /var/lib/mdcheck
++INVOCATION_ID=t "$mdcheck" --speed-min 900 --speed-max 1000 \
++	--duration "15 seconds" 2> /tmp/mdcheck.log &
++pid=$!
++
++sleep 3
++[ "$(cat $sys/sync_action)" = check ] || die "mdcheck did not start a check"
++expect_speed min "900 (local)"
++expect_speed max "1000 (local)"
++
++wait $pid || die "mdcheck failed: $(cat /tmp/mdcheck.log)"
++
++[ "$(cat $sys/sync_action)" = idle ] || die "check still running after mdcheck"
++expect_speed min "500 (local)"
++v=$(speed max)
++[ "${v#* }" = "(system)" ] || die "sync_speed_max not returned to system: $v"
++
++# Without the options mdcheck leaves the limits alone.
++echo idle > $sys/sync_action
++INVOCATION_ID=t "$mdcheck" --start --duration "3 seconds" 2>> /tmp/mdcheck.log ||
++	die "mdcheck failed: $(cat /tmp/mdcheck.log)"
++expect_speed min "500 (local)"
++
++echo system > $sys/sync_speed_min
++rm -rf /var/lib/mdcheck /tmp/mdcheck.log
++mdadm -S $md0
+-- 
+2.54.0 (Apple Git-157)
+
