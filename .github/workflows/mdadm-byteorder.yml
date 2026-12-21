@@ -24,10 +24,11 @@ jobs:
           cp -a base fix
           cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -4
       - name: checkpatch
+        continue-on-error: true
         run: |
-          curl -sSfL -o checkpatch.pl https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/checkpatch.pl
-          curl -sSfL -o spelling.txt https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/spelling.txt
-          curl -sSfL -o const_structs.checkpatch https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/const_structs.checkpatch
+          curl -sSfL -o checkpatch.pl "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts/checkpatch.pl?h=v6.12"
+          curl -sSfL -o spelling.txt "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts/spelling.txt?h=v6.12"
+          curl -sSfL -o const_structs.checkpatch "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts/const_structs.checkpatch?h=v6.12"
           cat fix/.github/tools/.checkpatch.conf || true
           for p in ci/patches/*.patch; do echo "== $p"; perl checkpatch.pl --no-tree --strict --show-types $p || true; done
       - name: strict-warnings
