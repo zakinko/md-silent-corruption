@@ -345,7 +345,10 @@ sata_timeout_case() {
 	[ -n "$sd" ] || { expect "libata-timeout: AHCI disk present" 1; return; }
 	echo 1 > /sys/block/$sd/device/timeout
 	dmesg -c >/dev/null
-	dd if=/dev/zero of=/dev/$sd bs=16k count=1 oflag=direct 2>&1
+	# 64 KiB at 512 bytes a second: two minutes against a 1 s timeout
+	echo "QMP-THROTTLE sata0dev 512"
+	sleep 5
+	dd if=/dev/zero of=/dev/$sd bs=64k count=1 oflag=direct 2>&1
 	rc=$?
 	echo "dd rc=$rc"
 	dmesg | grep -E "ata[0-9]|$sd" | tail -40

@@ -14,10 +14,11 @@ done
 # an NVMe disk for the timeout mark on a real driver
 truncate -s 64M "$work/nv.img"
 drives="$drives -drive file=$work/nv.img,if=none,id=nv0,format=raw,cache=unsafe -device nvme,serial=mdtest,drive=nv0"
-# a SATA disk on the q35 AHCI controller, throttled so that a 16 KiB
-# write takes two seconds and outlives a one-second command timeout
+# a SATA disk on the q35 AHCI controller; the guest asks for it to be
+# throttled (ci/qmp-throttle.py) once it has booted, so that a write
+# outlives its command timeout
 truncate -s 64M "$work/sata.img"
-drives="$drives -drive file=$work/sata.img,if=none,id=sata0,format=raw,cache=unsafe,throttling.bps-total=8192 -device ide-hd,drive=sata0,bus=ide.0"
+drives="$drives -drive file=$work/sata.img,if=none,id=sata0,format=raw,cache=unsafe -device ide-hd,drive=sata0,bus=ide.0,id=sata0dev"
 accel=tcg
 [ -w /dev/kvm ] && accel=kvm
 # shellcheck disable=SC2086
@@ -25,7 +26,11 @@ timeout 1800 ${QEMU_SYSTEM:-qemu-system-x86_64 -machine q35,accel=$accel -cpu ma
 	-nographic -no-reboot \
 	-kernel "$kernel" -initrd "$initrd" \
 	-append "console=${CONSOLE:-ttyS0} panic=-1 quiet loglevel=4" \
-	$drives | tee "$log"
+	-qmp unix:"$work/qmp.sock",server=on,wait=off \
+	$drives | tee "$log" &
+qemu=$!
+python3 "$(dirname "$0")/qmp-throttle.py" "$log" "$work/qmp.sock" &
+wait $qemu
 grep -q '^GUEST-DONE' "$log" || { echo "guest did not finish"; exit 1; }
 
 # EXPECT_FAIL lists, one per line, every item that must fail, and no
