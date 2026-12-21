@@ -164,14 +164,15 @@ run_case() {	# name ndisks corrupt(yes|no|abc)
 				expect "$name: log points at mismatch_cnt" \
 					$(dmesg | grep -q "counted in dev-$bad/mismatch_cnt"; echo $?)
 				;;
-			two-way-one-bad)
-				expect "$name: bad member is charged" $([ "$badcnt" -gt 0 ]; echo $?)
-				expect "$name: the other member is charged too" $([ "$others" -gt 0 ]; echo $?)
-				expect "$name: log says it cannot tell" \
-					$(dmesg | grep -q "cannot tell which copy is correct"; echo $?)
-				expect "$name: log has one line for each member" \
-					$([ "$(log_lines md0 $bad)" -eq 1 ] &&
-					 [ "$(log_lines md0)" -eq 2 ]; echo $?)
+			two-way-one-bad|four-way-no-majority)
+				# no copy is backed by more than half: nobody
+				# is named, the array count still says it
+				expect "$name: array count is non-zero" $([ "$total" -gt 0 ]; echo $?)
+				expect "$name: no member is charged" $([ "$((badcnt + others))" -eq 0 ]; echo $?)
+				expect "$name: log says it cannot tell, once" \
+					$([ "$(dmesg | grep -c "md/raid1:md0: mismatch at sector .*, cannot tell which copy is correct")" -eq 1 ]; echo $?)
+				expect "$name: log names no member" \
+					$([ "$(log_lines md0)" -eq 0 ]; echo $?)
 				;;
 			four-way-clean)
 				expect "$name: array count is zero" $([ "$total" -eq 0 ]; echo $?)
@@ -233,6 +234,7 @@ run_case two-way-one-bad 2 yes
 run_case four-way-first-bad-repair 4f yes
 run_case three-way-first-bad-repair 3f yes
 run_case four-way-no-majority-repair 4 abc
+run_case four-way-no-majority 4 abc
 badblock_case two-way-badblock-repair
 
 if [ $fails -eq 0 ]; then

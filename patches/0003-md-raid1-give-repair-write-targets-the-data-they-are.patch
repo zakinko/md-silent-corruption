@@ -1,4 +1,4 @@
-From 66a3f5efa65ca65127eafb90c364562dede3fe70 Mon Sep 17 00:00:00 2001
+From dd6c9cfde42ff41264f860c3ad8f9c6e53a5616e Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 23:45:32 +0900
 Subject: [PATCH 3/3] md/raid1: give repair write targets the data they are to
@@ -10,6 +10,8 @@ block.  For check and repair each bio has its own pages, and
 process_checks() copies the primary's data only into the bios that were
 read.  The write target keeps whatever its pages last held, usually
 another range read in an earlier window, and that is what gets written.
+The resync pages come from alloc_page() and are not zeroed, so if the
+r1bio's pages were never read into, it is uninitialised kernel memory.
 The write succeeds, so end_sync_write() also clears the bad block, and
 mismatch_cnt does not count it: the wrong data is left without a trace.
 
@@ -23,10 +25,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 9 insertions(+)
 
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 9bb20cf570bf..c4aa9ec6732b 100644
+index eeaf431ee7d1..617d0243b7a5 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
-@@ -2385,6 +2385,15 @@ static void process_checks(struct r1bio *r1_bio)
+@@ -2397,6 +2397,15 @@ static void process_checks(struct r1bio *r1_bio)
  		int page_len[RESYNC_PAGES] = { 0 };
  		struct bvec_iter_all iter_all;
  
