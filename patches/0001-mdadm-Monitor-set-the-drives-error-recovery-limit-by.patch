@@ -1,4 +1,4 @@
-From 412e19cf347a6051303ed930e18adba685b05235 Mon Sep 17 00:00:00 2001
+From 451ec7a4fa09547a7b114ab0f13770f56176f117 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -38,9 +38,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  erc.c               | 353 ++++++++++++++++++++++++++++++++++++++++++++
  man/mdadm.conf.5.in |  44 ++++++
  mdadm.h             |  17 +++
- mdmonitor.c         | 106 ++++++++++++-
+ mdmonitor.c         | 107 +++++++++++++-
  tests/07monitor-erc |  72 +++++++++
- 7 files changed, 645 insertions(+), 3 deletions(-)
+ 7 files changed, 646 insertions(+), 3 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -600,7 +600,7 @@ index baffb2b..8d61ea6 100644
  extern bool conf_get_probing_ddf_extended(void);
  extern bool conf_get_imsm_disable_orom(void);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a70986..8067a09 100644
+index 4a70986..cd6d012 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -61,6 +61,7 @@ struct state {
@@ -611,7 +611,15 @@ index 4a70986..8067a09 100644
  	struct state *subarray;
  	struct state *parent;
  	struct state *next;
-@@ -203,7 +204,8 @@ int Monitor(struct mddev_dev *devlist,
+@@ -133,6 +134,7 @@ static void try_spare_migration(struct state *statelist);
+ static void wait_for_events(int *delay_for_event, int c_delay);
+ static void wait_for_events_mdstat(int *delay_for_event, int c_delay);
+ static int write_autorebuild_pid(void);
++static void update_erc(struct state *statelist);
+ 
+ int Monitor(struct mddev_dev *devlist,
+ 	    char *mailaddr, char *alert_cmd,
+@@ -203,7 +205,8 @@ int Monitor(struct mddev_dev *devlist,
  
  	mailfrom = conf_get_mailfrom();
  
@@ -621,7 +629,7 @@ index 4a70986..8067a09 100644
  		pr_err("No mail address or alert command - not monitoring.\n");
  		return 1;
  	}
-@@ -319,6 +321,7 @@ int Monitor(struct mddev_dev *devlist,
+@@ -319,6 +322,7 @@ int Monitor(struct mddev_dev *devlist,
  			if (st->err == 0 && !anyredundant)
  				anyredundant = 1;
  		}
@@ -629,7 +637,7 @@ index 4a70986..8067a09 100644
  
  		/* now check if there are any new devices found in mdstat */
  		if (c->scan)
-@@ -749,6 +752,106 @@ static void alert(const enum event event_enum, const char *description, const ui
+@@ -749,6 +753,106 @@ static void alert(const enum event event_enum, const char *description, const ui
  		log_event_to_syslog(&data);
  }
  
@@ -736,7 +744,7 @@ index 4a70986..8067a09 100644
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
  {
-@@ -947,6 +1050,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -947,6 +1051,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	st->failed = array.failed_disks;
  	st->utime = array.utime;
  	st->raid = array.raid_disks;
