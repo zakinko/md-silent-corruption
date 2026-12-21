@@ -1,4 +1,4 @@
-From b27ddfb1aaab9be5b7cbd48f431b3acb94620668 Mon Sep 17 00:00:00 2001
+From c2ce5ae44684776c71b4e845505f32c54532d8d3 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 01:53:01 +0900
 Subject: [PATCH] md/raid1,raid10: keep the last copy on too many read errors
@@ -7,24 +7,33 @@ raid1_end_read_request() and raid10_end_read_request() return a read
 error straight up when the member holds the last copy, without retrying
 or counting it.  That is decided when the read completes, but the error
 is handled later by raid1d/raid10d, and another member can be failed in
-between.  When two members fail reads at the same time, the first error
-handled can fail its member for passing max_read_errors, while
-freeze_array() waits for the reads still in flight.  The errors of the
-second member are then handled on what is now the last copy, and
-exceed_read_errors() calls md_error() on it.  raid1_error() and
-raid10_error() do not fail it but set MD_BROKEN, and from then on every
-write to the array returns an error, while the member stays in place
-and reads still go to it.
+between.  When two members fail reads at the same time, raid1d/raid10d
+handles the first error under freeze_array(), which waits for the
+reads still in flight, so the second member's errors are queued while
+both copies are still there.  If the first error then fails its member
+for passing max_read_errors, the second member's errors are handled on
+what is now the last copy, and exceed_read_errors() calls md_error() on
+it.  raid1_error() and raid10_error() do not fail it but set MD_BROKEN,
+and from then on every write to the array returns an error, while the
+member stays in place and reads still go to it.
 
 raid5 keeps the member in this situation and records the range as a bad
-block.  Do the same here.  Before failing the member,
-exceed_read_errors() asks, under device_lock, whether the error handler
-would set MD_BROKEN instead, using the same test the handler uses, now
-in raid1_last_in_sync() and raid10_last_in_sync().  If so, and
-MD_FAILLAST_DEV is not set, the member is kept and the read goes on to
-fix_read_error(), which reads the range from any copy left and rewrites
-it, or, when there is none, records it as a bad block.  The read then
-fails only for that range, and writes keep working.
+block.  Do the same here.  raid1 and raid10 now tell
+exceed_read_errors() whether failing the member would set MD_BROKEN
+instead, tested under device_lock with the same test the error handler
+uses, now in raid1_last_in_sync() and raid10_last_in_sync().  If so,
+and MD_FAILLAST_DEV is not set, the member is kept and the read goes on
+to fix_read_error(), which reads the range from any copy left and
+rewrites it, or, when there is none, records the first range it cannot
+read as a bad block.  The request that met the error still fails, and
+so does a later write to the recorded range, as no member can take it;
+the rest of the array keeps taking writes.
+
+raid10 also stops reading the kept member for that request.  During a
+reshape, raid10_end_read_request() tests one geometry and raid10_error()
+both, so a read the former retries can be found to be on the last copy
+by the latter, and without this it would come back to fix_read_error()
+again and again.
 
 This only helps a member with a bad block log that has room.  When the
 block cannot be recorded, rdev_set_badblocks() calls md_error(), and
@@ -32,25 +41,30 @@ the array is marked broken as before.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/raid1-10.c | 12 ++++++++++++
- drivers/md/raid1.c    | 27 +++++++++++++++++++++++++--
- drivers/md/raid10.c   | 26 +++++++++++++++++++++++++-
- 3 files changed, 62 insertions(+), 3 deletions(-)
+ drivers/md/raid1-10.c | 17 ++++++++++++++++-
+ drivers/md/raid1.c    | 30 +++++++++++++++++++++++++++---
+ drivers/md/raid10.c   | 39 +++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 80 insertions(+), 6 deletions(-)
 
 diff --git a/drivers/md/raid1-10.c b/drivers/md/raid1-10.c
-index 341a9785e3f2..afca013fefbc 100644
+index 341a9785e3f2..eafec091a12e 100644
 --- a/drivers/md/raid1-10.c
 +++ b/drivers/md/raid1-10.c
-@@ -228,6 +228,8 @@ static inline void check_decay_read_errors(struct mddev *mddev, struct md_rdev *
+@@ -228,7 +228,12 @@ static inline void check_decay_read_errors(struct mddev *mddev, struct md_rdev *
  		atomic_set(&rdev->read_errors, read_errors >> hours_since_last);
  }
  
-+static bool rdev_holds_last_copy(struct mddev *mddev, struct md_rdev *rdev);
-+
- static inline bool exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev)
+-static inline bool exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev)
++/*
++ * @last_copy: failing @rdev would mark the array broken rather than fail
++ * it, as the personality's error handler decides.
++ */
++static inline bool exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev,
++				      bool last_copy)
  {
  	int max_read_errors = atomic_read(&mddev->max_corr_read_errors);
-@@ -238,6 +240,16 @@ static inline bool exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev)
+ 	int read_errors;
+@@ -238,6 +243,16 @@ static inline bool exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev)
  	if (read_errors > max_read_errors) {
  		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Raid device exceeded read_error threshold [cur %d:max %d]\n",
  			  mdname(mddev), rdev->bdev, read_errors, max_read_errors);
@@ -59,7 +73,7 @@ index 341a9785e3f2..afca013fefbc 100644
 +		 * with the correction instead: it reads from whatever copy
 +		 * is left, or records the range as a bad block.
 +		 */
-+		if (rdev_holds_last_copy(mddev, rdev)) {
++		if (last_copy) {
 +			pr_notice("md/"RAID_1_10_NAME":%s: %pg: not failing the last copy\n",
 +				  mdname(mddev), rdev->bdev);
 +			return false;
@@ -68,7 +82,7 @@ index 341a9785e3f2..afca013fefbc 100644
  			  mdname(mddev), rdev->bdev);
  		md_error(mddev, rdev);
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 95f2d78e434e..9609987762ce 100644
+index 95f2d78e434e..cd878078b52f 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -1699,6 +1699,30 @@ static void raid1_status(struct seq_file *seq, struct mddev *mddev)
@@ -86,9 +100,9 @@ index 95f2d78e434e..9609987762ce 100644
 + * Whether raid1_error() would set MD_BROKEN rather than fail @rdev.  Used
 + * by exceed_read_errors().
 + */
-+static bool rdev_holds_last_copy(struct mddev *mddev, struct md_rdev *rdev)
++static bool raid1_holds_last_copy(struct r1conf *conf, struct md_rdev *rdev)
 +{
-+	struct r1conf *conf = mddev->private;
++	struct mddev *mddev = conf->mddev;
 +	unsigned long flags;
 +	bool last;
 +
@@ -112,8 +126,18 @@ index 95f2d78e434e..9609987762ce 100644
  		set_bit(MD_BROKEN, &mddev->flags);
  
  		if (!test_bit(MD_FAILLAST_DEV, &mddev->flags)) {
+@@ -2587,7 +2610,8 @@ static void handle_read_error(struct r1conf *conf, struct r1bio *r1_bio)
+ 		md_error(mddev, rdev);
+ 	} else {
+ 		freeze_array(conf, 1);
+-		if (exceed_read_errors(mddev, rdev))
++		if (exceed_read_errors(mddev, rdev,
++				       raid1_holds_last_copy(conf, rdev)))
+ 			r1_bio->bios[r1_bio->read_disk] = IO_BLOCKED;
+ 		else
+ 			fix_read_error(conf, r1_bio);
 diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
-index 8a3bfd0421d3..bb9d5ecbc64f 100644
+index 8a3bfd0421d3..1339308789c5 100644
 --- a/drivers/md/raid10.c
 +++ b/drivers/md/raid10.c
 @@ -1952,6 +1952,30 @@ static int enough(struct r10conf *conf, int ignore)
@@ -131,9 +155,9 @@ index 8a3bfd0421d3..bb9d5ecbc64f 100644
 + * Whether raid10_error() would set MD_BROKEN rather than fail @rdev.  Used
 + * by exceed_read_errors().
 + */
-+static bool rdev_holds_last_copy(struct mddev *mddev, struct md_rdev *rdev)
++static bool raid10_holds_last_copy(struct r10conf *conf, struct md_rdev *rdev)
 +{
-+	struct r10conf *conf = mddev->private;
++	struct mddev *mddev = conf->mddev;
 +	unsigned long flags;
 +	bool last;
 +
@@ -156,6 +180,40 @@ index 8a3bfd0421d3..bb9d5ecbc64f 100644
  		set_bit(MD_BROKEN, &mddev->flags);
  
  		if (!test_bit(MD_FAILLAST_DEV, &mddev->flags)) {
+@@ -2580,6 +2604,7 @@ static void fix_read_error(struct r10conf *conf, struct mddev *mddev, struct r10
+ 	int sectors = r10_bio->sectors, slot = r10_bio->read_slot;
+ 	struct md_rdev *rdev;
+ 	int d = r10_bio->devs[slot].devnum;
++	bool last;
+ 
+ 	/* still own a reference to this rdev, so it cannot
+ 	 * have been cleared recently.
+@@ -2591,7 +2616,8 @@ static void fix_read_error(struct r10conf *conf, struct mddev *mddev, struct r10
+ 		   more fix_read_error() attempts */
+ 		return;
+ 
+-	if (exceed_read_errors(mddev, rdev)) {
++	last = raid10_holds_last_copy(conf, rdev);
++	if (exceed_read_errors(mddev, rdev, last)) {
+ 		r10_bio->devs[slot].bio = IO_BLOCKED;
+ 		return;
+ 	}
+@@ -2727,6 +2753,15 @@ static void fix_read_error(struct r10conf *conf, struct mddev *mddev, struct r10
+ 		sectors -= s;
+ 		sect += s;
+ 	}
++
++	/*
++	 * Kept as the last copy: do not read from it again for this request.
++	 * During a reshape, read completion tests one geometry and
++	 * raid10_error() both, so the request could come back here again
++	 * and again.
++	 */
++	if (last)
++		r10_bio->devs[slot].bio = IO_BLOCKED;
+ }
+ 
+ static void narrow_write_error(struct r10bio *r10_bio, int i)
 -- 
 2.54.0 (Apple Git-157)
 
