@@ -1,4 +1,4 @@
-From 98face3ecd943512469ef1e0b82ff1cb75b980ff Mon Sep 17 00:00:00 2001
+From c874b1a89eb1ef6552f82ef296086d94ff2a06ca Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -50,10 +50,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  config.c            |   6 +-
  man/mdadm.conf.5.in |  74 ++++
  mdadm.h             |   6 +
- sed.c               | 827 ++++++++++++++++++++++++++++++++++++++++++++
+ sed.c               | 829 ++++++++++++++++++++++++++++++++++++++++++++
  tests/06sed         | 257 ++++++++++++++
  tests/sed-shim.c    | 170 +++++++++
- 11 files changed, 1371 insertions(+), 5 deletions(-)
+ 11 files changed, 1373 insertions(+), 5 deletions(-)
  create mode 100644 sed.c
  create mode 100644 tests/06sed
  create mode 100644 tests/sed-shim.c
@@ -338,10 +338,10 @@ index baffb2bf..b6684b7b 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..f4f09937
+index 00000000..421d39e1
 --- /dev/null
 +++ b/sed.c
-@@ -0,0 +1,827 @@
+@@ -0,0 +1,829 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Self-encrypting drive (TCG Opal) locking for md members.
@@ -685,16 +685,18 @@ index 00000000..f4f09937
 +		}
 +		usleep(10000);
 +	}
++	/* a command that failed says more by its exit status than by its output */
++	if (w > 0 && WIFEXITED(status) && WEXITSTATUS(status) != 0) {
++		pr_err("SED: key command %s exited with status %d\n",
++		       r->keycommand, WEXITSTATUS(status));
++		goto fail;
++	}
 +	if (res != SED_KEY_OK) {
 +		sed_key_error(res, err, "command", r->keycommand);
 +		goto fail;
 +	}
-+	if (w < 0 || killed || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-+		if (w > 0 && WIFEXITED(status))
-+			pr_err("SED: key command %s exited with status %d\n",
-+			       r->keycommand, WEXITSTATUS(status));
-+		else
-+			pr_err("SED: key command %s did not exit normally\n", r->keycommand);
++	if (w < 0 || killed || !WIFEXITED(status)) {
++		pr_err("SED: key command %s did not exit normally\n", r->keycommand);
 +		goto fail;
 +	}
 +	return 0;
