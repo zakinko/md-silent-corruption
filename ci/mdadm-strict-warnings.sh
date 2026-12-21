@@ -21,7 +21,9 @@ for t in "$base" "$fix"; do
 		objs=
 		for c in "$@"; do [ -f "$t/$c" ] && objs="$objs ${c%.c}.o"; done
 		make -C "$t" clean >/dev/null 2>&1 || true
-		if ! make -C "$t" -j4 CC=$cc CWFLAGS="$f" $objs > "sw-log-$tag-$cc.txt" 2>&1; then
+		# no -j: parallel compilers interleave stderr mid-line, and the
+		# counts then change from run to run
+		if ! make -C "$t" CC=$cc CWFLAGS="$f" $objs > "sw-log-$tag-$cc.txt" 2>&1; then
 			echo "BUILD FAILED: $t $cc"; tail -30 "sw-log-$tag-$cc.txt"; fail=1
 		fi
 		for o in $objs; do [ -f "$t/$o" ] || { echo "MISSING $t/$o ($cc)"; fail=1; }; done
