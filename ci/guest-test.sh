@@ -287,6 +287,58 @@ btrfs_timeout_case() {
 	dmesg -c >/dev/null
 }
 
+# nilfs2 on a null_blk disk with a volatile write cache, whose cache
+# flush times out: fsync has to report it.  The test first counts the
+# requests a one-block fsync sends (segment writes, then the flush) and
+# then times out the last of them on the next one.  Should the timeout
+# land on a write instead, nilfs2 fails the fsync with or without the
+# fix, and the run that leaves the fix out stops failing as expected.
+nb_ios() {	# name -> reads + writes + discards + flushes completed
+	awk '{print $1 + $5 + $12 + $16}' /sys/block/$1/stat
+}
+
+nilfs_timeout_case() {
+	echo "=== nilfs-timeout"
+	command -v mkfs.nilfs2 >/dev/null || { expect "mkfs.nilfs2 present" 1; return; }
+	mkdir $CFS/nbf0 || { expect "nilfs-timeout: null_blk nbf0" 1; return; }
+	echo 256 > $CFS/nbf0/size
+	echo 1 > $CFS/nbf0/memory_backed
+	echo 4096 > $CFS/nbf0/blocksize
+	echo 64 > $CFS/nbf0/cache_size
+	echo 1 > $CFS/nbf0/power
+	echo 1000 > /sys/block/nbf0/queue/io_timeout
+	echo "write cache: $(cat /sys/block/nbf0/queue/write_cache)"
+	mkdir -p /mnt/nf
+	mkfs.nilfs2 -q -f /dev/nbf0 >/dev/null 2>&1 &&
+	mount -t nilfs2 /dev/nbf0 /mnt/nf || {
+		expect "nilfs-timeout: mkfs and mount" 1; nb_remove nbf0; return; }
+	# once to settle what the first fsync after mount adds, once to count
+	dd if=/dev/urandom of=/mnt/nf/e bs=4k count=1 conv=fsync 2>/dev/null
+	sync
+	sleep 1
+	a=$(nb_ios nbf0)
+	dd if=/dev/urandom of=/mnt/nf/f bs=4k count=1 conv=fsync 2>/dev/null
+	n=$(( $(nb_ios nbf0) - a ))
+	echo "a one-block fsync sent $n requests"
+	sleep 1
+	dmesg -c >/dev/null
+	echo $n > $CFS/nbf0/timeout_inject/interval
+	echo 1 > $CFS/nbf0/timeout_inject/times
+	echo 100 > $CFS/nbf0/timeout_inject/probability
+	dd if=/dev/urandom of=/mnt/nf/g bs=4k count=1 conv=fsync 2>/dev/null
+	rc=$?
+	sleep 2
+	dmesg | tail -30
+	echo "fsync rc=$rc"
+	expect "nilfs-timeout-control: the injected timeout fired" \
+		$(dmesg | grep -q "timed out"; echo $?)
+	expect "nilfs-timeout: fsync reports the timed-out flush" \
+		$([ $rc -ne 0 ]; echo $?)
+	umount /mnt/nf 2>/dev/null
+	nb_remove nbf0
+	dmesg -c >/dev/null
+}
+
 mount -t configfs none /sys/kernel/config 2>/dev/null
 mount -t debugfs none /sys/kernel/debug 2>/dev/null
 if [ -d $CFS ]; then
@@ -303,6 +355,7 @@ if [ -d $CFS ]; then
 	nvme_case abort-status 0x7
 	nvme_tcp_case
 	btrfs_timeout_case
+	nilfs_timeout_case
 	# last: the scsi_debug disk may be left offline
 	scsi_timeout_case
 else

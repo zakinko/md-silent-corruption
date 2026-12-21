@@ -1,0 +1,35 @@
+From b59c413284e873807ee5da180182605132b8047f Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 02:02:10 +0900
+Subject: [PATCH] nilfs2: do not ignore a cache flush that timed out
+
+nilfs_flush_device() passes on only -EIO from blkdev_issue_flush() and
+turns every other error into success, so that a device that cannot
+flush is not treated as failing.  nbd, mtip32xx and the s390 dasd
+driver end a request that timed out with BLK_STS_TIMEOUT, which
+reaches nilfs2 as -ETIMEDOUT, and a flush that never completed is then
+taken as having reached stable storage.
+
+Treat -ETIMEDOUT like -EIO.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ fs/nilfs2/the_nilfs.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/nilfs2/the_nilfs.h b/fs/nilfs2/the_nilfs.h
+index 4776a70f01ae..47266905a39c 100644
+--- a/fs/nilfs2/the_nilfs.h
++++ b/fs/nilfs2/the_nilfs.h
+@@ -368,7 +368,7 @@ static inline int nilfs_flush_device(struct the_nilfs *nilfs)
+ 	smp_wmb();
+ 
+ 	err = blkdev_issue_flush(nilfs->ns_bdev);
+-	if (err != -EIO)
++	if (err != -EIO && err != -ETIMEDOUT)
+ 		err = 0;
+ 	return err;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

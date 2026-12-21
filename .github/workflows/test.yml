@@ -44,20 +44,26 @@ jobs:
               timeout-mark-scsi: state says timeout
               timeout-mark-nvme-tcp: state says timeout
               btrfs-timeout: device stats count the timed-out write
+              nilfs-timeout: fsync reports the timed-out flush
           # SCSI and NVMe each left out: their mark has to go missing
           - name: without-scsi-timeout
-            patches: '000[134]-*'
+            patches: '000[1345]-*'
             expect_fail: |
               timeout-mark-scsi: state says timeout
           - name: without-nvme-timeout
-            patches: '000[124]-*'
+            patches: '000[1245]-*'
             expect_fail: |
               timeout-mark-nvme-tcp: state says timeout
           # btrfs left out: the timed-out write goes uncounted
           - name: without-btrfs-timeout
-            patches: '000[123]-*'
+            patches: '000[1235]-*'
             expect_fail: |
               btrfs-timeout: device stats count the timed-out write
+          # nilfs2 left out: the timed-out flush reads as success
+          - name: without-nilfs-timeout
+            patches: '000[1234]-*'
+            expect_fail: |
+              nilfs-timeout: fsync reports the timed-out flush
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -67,7 +73,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
             build-essential bc bison flex libelf-dev libssl-dev cpio \
-            busybox-static mdadm dmsetup btrfs-progs qemu-system-x86 ccache
+            busybox-static mdadm dmsetup btrfs-progs nilfs-tools qemu-system-x86 ccache
           sudo chmod 666 /dev/kvm || true
 
       - name: Fetch upstream at the pinned base
