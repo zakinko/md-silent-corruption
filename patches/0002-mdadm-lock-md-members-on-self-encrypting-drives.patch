@@ -1,4 +1,4 @@
-From 8d2b59df7493719cae12d588f1ad7ee7459dce9b Mon Sep 17 00:00:00 2001
+From dcacd4cd09d52234c5b099ea4d5b6060ff2f2677 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -1817,7 +1817,7 @@ index 00000000..88f04fa5
 +}
 diff --git a/tests/06sed b/tests/06sed
 new file mode 100644
-index 00000000..3a802413
+index 00000000..30c05f90
 --- /dev/null
 +++ b/tests/06sed
 @@ -0,0 +1,361 @@
@@ -1952,7 +1952,7 @@ index 00000000..3a802413
 +	die "assembled without a drive identity"
 +fi
 +said "no serial number"
-+[ ! -s $log ] || { cat $log; die "PIN sent without a drive identity"; }
++reject "key="
 +not_running $dev0
 +# NVMe: the controller's serial and model and the namespace ID; the wwid,
 +# which the shim changes on every read, plays no part
