@@ -58,7 +58,7 @@ jobs:
           mkdir -p old/linux
           curl -sSfL -o old/linux/sed-opal.h "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/include/uapi/linux/sed-opal.h?h=v5.4"
           ! grep -q IOC_OPAL_GET_STATUS old/linux/sed-opal.h
-          cd fix && gcc -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -I../old -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS sed.c && echo "old headers: ok"
+          cd fix && gcc -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -I../old -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS -DNO_COROSYNC -DNO_DLM sed.c && echo "old headers: ok"
       - name: build
         run: |
           for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done

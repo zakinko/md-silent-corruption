@@ -1,4 +1,4 @@
-From a2ef03195d2d7cd85a737ad3034cba69ff9c75a7 Mon Sep 17 00:00:00 2001
+From 0ebdd273acfc1e3f6f4113b8aac26ee9427e9515 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -338,7 +338,7 @@ index baffb2bf..82cc177e 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..7a5773df
+index 00000000..8ef54bea
 --- /dev/null
 +++ b/sed.c
 @@ -0,0 +1,813 @@
@@ -772,7 +772,6 @@ index 00000000..7a5773df
 +{
 +	char path[64], buf[32];
 +	unsigned long long size;
-+	unsigned long partno;
 +	struct stat stb;
 +
 +	if (fstat(fd, &stb) || !S_ISBLK(stb.st_mode)) {
@@ -785,7 +784,8 @@ index 00000000..7a5773df
 +	snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/partition",
 +		 major(stb.st_rdev), minor(stb.st_rdev));
 +	if (load_sys(path, buf, sizeof(buf)) == 0) {
-+		partno = strtoul(buf, NULL, 10);
++		unsigned long partno = strtoul(buf, NULL, 10);
++
 +		/* range 0 is the global range */
 +		if (partno < 1 || partno >= OPAL_MAX_LRS) {
 +			pr_err("SED: %s is partition %lu; only partitions 1 to %d have a locking range\n",
