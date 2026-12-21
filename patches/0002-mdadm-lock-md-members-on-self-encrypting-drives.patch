@@ -1,4 +1,4 @@
-From e66fb69064131f773763d60110f700f4c4221aab Mon Sep 17 00:00:00 2001
+From 8d2b59df7493719cae12d588f1ad7ee7459dce9b Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -8,9 +8,14 @@ key file or a program that prints it.  When the array is created, or a
 device is added to it, each member gets a TCG Opal locking range from its
 data offset to its end, taking a factory-state drive over first; when it
 is assembled, re-added or arrives through incremental assembly, the range
-is unlocked and the key saved in the kernel so the range is unlocked
-again on resume.  A member that cannot be unlocked is not assembled,
-since md would only fail it again on the first read.
+is unlocked and the PIN saved in the kernel so the range is unlocked
+again on resume.  A member that cannot be unlocked is left out as a
+missing one would be, since md would only fail it on the first read;
+--run and --force decide as usual whether the array starts without it.
+Incremental assembly unlocks only members of arrays named in mdadm.conf
+or of this homehost, and a member whose drive has Locking off, added
+before the array had a SED line, is left alone.  --grow --add to linear
+sets up no range and is refused.
 
 The range runs to the end of the member rather than over the component
 size, so raid0 and linear, which use all of data_size, and journal
@@ -28,18 +33,24 @@ refused when a range would be made or moved.  If a create or add fails
 after drives were set up, they are put back: a whole disk that was taken
 over is reverted to its factory state, a partition's Locking SP is
 reverted keeping the global range key, and a moved range is moved back.
+A partition put back that way keeps SID at its PIN, so a later take
+ownership refused as Not Authorized is followed by activating with it.
 
-The configured key is not itself sent to the drives.  Each drive gets
-the HMAC-SHA256 of the identity it reports, VPD pages 0x80 and 0x83 or
-the NVMe serial number and namespace identifier, keyed with it.  The
-name and UUID in the superblock are not locked, so a disk carrying a
-copy of a member's superblock would otherwise be handed the PIN of every
-member; a drive that reports no identity is refused.  SHA-256 is carried
-in sed.c, as mdadm links no crypto library.
+The configured key is not itself sent to the drives.  Each drive's SID
+and Admin1 PIN is HMAC-SHA256, keyed with it, of the identity the drive
+reports: the unit serial number and the logical unit's NAA and EUI-64
+designators for SCSI and SATA, leaving out port descriptors, which
+differ between libata and a SAS HBA; the controller serial number and
+model and the namespace ID for NVMe, whose namespace identifiers the
+kernel rewrites for quirky drives.  The name and UUID in the superblock
+are not locked, so a disk carrying a copy of a member's superblock would
+otherwise be handed the PIN of every member.  The PIN is written as 32
+hex digits so that --sed-pin can print it for recovery tools.  SHA-256
+is carried in sed.c, as mdadm links no crypto library.
 
 The key is never put in an argument, the environment or a message, and
-the buffers that held it are cleared with explicit_bzero() and kept out
-of core dumps.  A key longer than the 32 bytes a C_PIN holds is refused
+the buffers that held it are cleared with explicit_bzero(); core dumps
+stay off until the PINs kept for undoing a create or add are cleared.  A key longer than the 32 bytes a C_PIN holds is refused
 rather than cut short.  The key command runs without a shell, with only
 PATH in its environment and none of mdadm's descriptors, and is killed
 after 30 seconds.
@@ -50,40 +61,46 @@ issues through an LD_PRELOAD stand-in.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Assemble.c          |    5 +
- Create.c            |    8 +
- Incremental.c       |    6 +
+ Assemble.c          |    7 +
+ Create.c            |   10 +
+ Grow.c              |   13 +
+ Incremental.c       |   18 +
  Makefile            |    4 +-
- Manage.c            |   13 +-
+ Manage.c            |   19 +-
+ ReadMe.c            |    2 +
  config.c            |    6 +-
- man/mdadm.conf.5.in |   88 ++++
- mdadm.h             |    6 +
- sed.c               | 1035 +++++++++++++++++++++++++++++++++++++++++++
- tests/06sed         |  310 +++++++++++++
- tests/sed-shim.c    |  247 +++++++++++
- 11 files changed, 1723 insertions(+), 5 deletions(-)
+ man/mdadm.8.in      |   11 +
+ man/mdadm.conf.5.in |  120 ++++
+ mdadm.c             |    5 +
+ mdadm.h             |   10 +
+ sed.c               | 1269 +++++++++++++++++++++++++++++++++++++++++++
+ tests/06sed         |  361 ++++++++++++
+ tests/sed-shim.c    |  325 +++++++++++
+ 15 files changed, 2176 insertions(+), 4 deletions(-)
  create mode 100644 sed.c
  create mode 100644 tests/06sed
  create mode 100644 tests/sed-shim.c
 
 diff --git a/Assemble.c b/Assemble.c
-index 0b3e863f..e7007f10 100644
+index 0b3e863f..b96c6706 100644
 --- a/Assemble.c
 +++ b/Assemble.c
-@@ -651,6 +651,11 @@ static int load_devices(struct devs *devices, char *devmap,
+@@ -651,6 +651,13 @@ static int load_devices(struct devs *devices, char *devmap,
  
  		if (tmpdev->used != 1)
  			continue;
++		/* a locked member is missing; --run and --force decide the rest */
 +		if (sed_member(devname, false)) {
-+			pr_err("%s could not be unlocked - not assembling %s\n",
++			pr_err("%s could not be unlocked - leaving it out of %s\n",
 +			       devname, mddev);
-+			goto error;
++			tmpdev->used = 2;
++			continue;
 +		}
  		/* looks like a good enough match to update the super block if needed */
  		if (c->update) {
  			/* prepare useful information in info structures */
 diff --git a/Create.c b/Create.c
-index 11deabae..8ef5a160 100644
+index 11deabae..42a3c1cf 100644
 --- a/Create.c
 +++ b/Create.c
 @@ -304,6 +304,13 @@ static int add_disk_to_super(int mdfd, struct shape *s, struct context *c,
@@ -100,31 +117,75 @@ index 11deabae..8ef5a160 100644
  	if (fd >= 0 && s->write_zeroes) {
  		*zero_pid = write_zeroes_fork(fd, s, st, dv);
  		if (*zero_pid <= 0) {
-@@ -480,6 +487,7 @@ static int add_disks(int mdfd, struct mdinfo *info, struct shape *s,
- out:
- 	if (ret)
- 		wait_for_zero_forks(zero_pids, total_slots);
-+	sed_done(ret != 0);
- 	free(infos);
- 	sigprocmask(SIG_SETMASK, &orig_sigset, NULL);
- 	return ret;
+@@ -1336,12 +1343,15 @@ int Create(struct supertype *st, struct mddev_ident *ident, int subdevs,
+ 		wait_for(chosen_name, mdfd);
+ 	close(mdfd);
+ 	dev_policy_free(custom_pols);
++	sed_done(false);
+ 
+ 	return 0;
+ 
+  abort:
+ 	map_lock(&map);
+  abort_locked:
++	/* drives set up for an array that did not come about are put back */
++	sed_done(true);
+ 	udev_unblock();
+ 	map_remove(&map, fd2devnm(mdfd));
+ 	map_unlock(&map);
+diff --git a/Grow.c b/Grow.c
+index c258855e..9fbac8c7 100644
+--- a/Grow.c
++++ b/Grow.c
+@@ -185,6 +185,19 @@ int Grow_Add_device(char *devname, int fd, char *newdev)
+ 		}
+ 		close(fd2);
+ 	}
++	{
++		struct mdinfo si;
++
++		/* a linear member is not set up for locking here */
++		st->ss->getinfo_super(st, &si, NULL);
++		if (sed_forbid(st, &si, newdev,
++			       "--grow --add does not set up a locking range, so it is refused for an array with a SED line")) {
++			close(nfd);
++			st->ss->free_super(st);
++			free(st);
++			return 1;
++		}
++	}
+ 	/* Ok, looks good. Lets update the superblock and write it out to
+ 	 * newdev.
+ 	 */
 diff --git a/Incremental.c b/Incremental.c
-index 40611387..e04163ea 100644
+index 40611387..75b0638c 100644
 --- a/Incremental.c
 +++ b/Incremental.c
-@@ -208,6 +208,12 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
- 	close (dfd); dfd = -1;
+@@ -244,6 +244,24 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
+ 	if (trustworthy == LOCAL_ANY)
+ 		trustworthy = LOCAL;
  
- 	st->ss->getinfo_super(st, &info, NULL);
++	/*
++	 * Only a member of an array this host knows, by an ARRAY line or its
++	 * homehost, is unlocked: the superblock that names the array is not
++	 * locked and can be written onto any device.
++	 */
++	if (trustworthy == FOREIGN &&
++	    sed_forbid(st, &info, devname,
++		       "not unlocked, as its array is neither in mdadm.conf nor of this homehost")) {
++		rv = 1;
++		goto out;
++	}
 +	if (sed_member(devname, false)) {
 +		pr_err("%s could not be unlocked - not adding it to an array\n",
 +		       devname);
 +		rv = 1;
 +		goto out;
 +	}
- 
- 	/* 3/ Check if there is a match in mdadm.conf */
- 	match = conf_match(st, &info, devname, c->verbose, &rv);
++
+ 	name_to_use = info.name;
+ 	if (name_to_use[0] == 0 && is_container(info.array.level)) {
+ 		name_to_use = info.text_version;
 diff --git a/Makefile b/Makefile
 index df6ca60b..975c17c2 100644
 --- a/Makefile
@@ -148,23 +209,29 @@ index df6ca60b..975c17c2 100644
  MON_SRCS = $(patsubst %.o,%.c,$(MON_OBJS))
  
 diff --git a/Manage.c b/Manage.c
-index a299306f..0ca9a6d2 100644
+index a299306f..36b7ada1 100644
 --- a/Manage.c
 +++ b/Manage.c
-@@ -890,7 +890,11 @@ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
+@@ -890,6 +890,18 @@ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
  			dev_st = dup_super(tst);
  			dev_st->ss->load_super(dev_st, tfd, NULL);
  
--			if (dev_st->sb) {
-+			/* a member left locked would be failed again at once */
-+			if (dev_st->sb && sed_member(dv->devname, false))
-+				pr_err("%s could not be unlocked, so it is not re-added\n",
++			/*
++			 * A member left locked would be failed again at once,
++			 * and going on to add it as new would overwrite its
++			 * superblock.
++			 */
++			if (dev_st->sb && sed_member(dv->devname, false)) {
++				pr_err("%s could not be unlocked, so it is not added\n",
 +				       dv->devname);
-+			else if (dev_st->sb) {
++				dev_st->ss->free_super(dev_st);
++				free(dev_st);
++				return -1;
++			}
+ 			if (dev_st->sb) {
  				rv = attempt_re_add(fd, tfd, dv, dev_st, tst, rdev, update,
  						    devname, verbose, array);
- 
-@@ -1011,6 +1015,8 @@ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
+@@ -1011,6 +1023,8 @@ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
  		if (tst->ss->write_init_super(tst))
  			goto unlock;
  		add_new_super = true;
@@ -173,7 +240,7 @@ index a299306f..0ca9a6d2 100644
  	} else if (dv->disposition == 'A') {
  		/*  this had better be raid1.
  		 * As we are "--re-add"ing we must find a spare slot
-@@ -1073,11 +1079,13 @@ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
+@@ -1073,11 +1087,13 @@ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
  		}
  
  	}
@@ -187,7 +254,7 @@ index a299306f..0ca9a6d2 100644
  	if (add_new_super)
  		Kill(dv->devname, tst, 0, -1, 0);
  	map_unlock(&map);
-@@ -1604,7 +1612,8 @@ int Manage_subdevs(char *devname, int fd,
+@@ -1604,7 +1620,8 @@ int Manage_subdevs(char *devname, int fd,
  			}
  
  			/* Let's first try to write re-add to sysfs */
@@ -197,6 +264,26 @@ index a299306f..0ca9a6d2 100644
  				sysfs_init_dev(&devinfo, rdev);
  				if (sysfs_set_str(&info, &devinfo, "state", "re-add") == 0) {
  					pr_err("re-add %s to %s succeed\n", dv->devname,
+diff --git a/ReadMe.c b/ReadMe.c
+index 5d629b1a..30dcf799 100644
+--- a/ReadMe.c
++++ b/ReadMe.c
+@@ -111,6 +111,7 @@ struct option long_options[] = {
+ 	{"offroot", 0, 0, OffRootOpt},
+ 	{"udev", 0, 0, Udev},
+ 	{"examine-badblocks", 0, 0, ExamineBB},
++	{"sed-pin", 0, 0, SedPin},
+ 
+ 	{"dump", 1, 0, Dump},
+ 	{"restore", 1, 0, Restore},
+@@ -477,6 +478,7 @@ char Help_misc[] =
+ "  --examine     -E   : Examine superblock on an array component\n"
+ "  --examine-bitmap -X: Display contents of a bitmap file\n"
+ "  --examine-badblocks: Display list of known bad blocks on device\n"
++"  --sed-pin          : Print the Opal PIN mdadm derives for a member's drive\n"
+ "  --zero-superblock  : erase the MD superblock from a device.\n"
+ "  --run         -R   : start a partially built array\n"
+ "  --stop        -S   : deactivate array, releasing all resources\n"
 diff --git a/config.c b/config.c
 index 2556ce5a..db692418 100644
 --- a/config.c
@@ -228,11 +315,33 @@ index 2556ce5a..db692418 100644
  		default:
  			pr_err("Unknown keyword %s\n", line);
  		}
+diff --git a/man/mdadm.8.in b/man/mdadm.8.in
+index 4da1bf18..b6b553ea 100644
+--- a/man/mdadm.8.in
++++ b/man/mdadm.8.in
+@@ -1608,6 +1608,17 @@ and
+ .B IMSM
+ metadata support bad-blocks lists.
+ 
++.TP
++.B \-\-sed\-pin
++Print, on standard output, the Opal PIN
++.I mdadm
++derives for the drive of each listed member of an array that has a
++.B SED
++line in
++.BR mdadm.conf (5),
++for tools that revert or unlock a drive by its SID or Admin1 PIN.  The key
++file is read, or the key command run, as for assembly.
++
+ .TP
+ .BI \-\-dump= directory
+ .TP
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..2f547834 100644
+index a5b3f323..0c11c79c 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,92 @@ metadata.
+@@ -621,6 +621,124 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -277,37 +386,69 @@ index a5b3f323..2f547834 100644
 +for partition
 +.I N
 +(partitions 1 to 8).  A drive in its factory state is taken over and its
-+Locking SP activated with the key first; a drive already set up must use the
-+same key, as a drive has one Admin1 PIN for all its ranges.
++Locking SP activated first; a drive already set up must have been set up
++by
++.I mdadm
++with the same key, as a drive has one SID and one Admin1 PIN for all its
++ranges.
 +.IP
-+The key is not sent to the drives as it is.  Each drive is given its own
-+PIN, the HMAC-SHA256 of what the drive itself reports as its identity, keyed
-+with the configured key: the unit serial number and device identification
-+VPD pages (0x80 and 0x83) for SCSI and ATA disks, or the controller serial
-+number and namespace identifier for NVMe.  The name and UUID in the md
-+superblock are not used, as they are not locked and a disk carrying a copy
-+of a member's superblock would otherwise be sent the PIN of every member.
-+A drive that reports neither is not unlocked or set up.  Anyone who can
-+read the key file or run the key command can still derive the PIN of every
-+drive whose identity they know, so the key must be kept as safe as the PINs
-+themselves.
++The key is not sent to the drives as it is.  Each drive gets its own PIN,
++the HMAC-SHA256 of the identity the drive reports, keyed with the
++configured key, written as the 32 hex digits of its first 16 bytes; this
++is both its SID and its Admin1 PIN.  For SCSI, SAS and SATA disks the
++identity is the unit serial number (VPD page 0x80) and the NAA and EUI-64
++designators of the logical unit from VPD page 0x83, leaving out the
++descriptors of target ports and devices, which differ between paths and
++between libata and a SAS HBA.  For NVMe it is the controller's serial
++number and model and the namespace ID; the namespace's EUI-64, NGUID and
++UUID are not used, as the kernel replaces them for some drives.  A drive
++that reports no serial number is refused.
++.B mdadm \-\-sed\-pin
++.I device
++prints the PIN of a member's drive on standard output, for tools that
++revert or unlock a drive by its PIN.
 +.IP
-+The range is set up
-+before the member is zeroed or written, and is refused with
++The name and UUID in the md superblock play no part in the PIN: they are
++not locked, and a disk carrying a copy of a member's superblock would
++otherwise be sent the PIN of every member.  The identity a drive reports
++can be read without the key, though, so a device made to report a stolen
++drive's identity as well as carry its superblock would be sent that
++drive's PIN.  Whoever can read the key file or run the key command can
++derive the PIN of every drive whose identity they know.
++.IP
++The range is set up before the member is zeroed or written, and is
++refused with
 +.B \-\-assume\-clean
-+when it would create or move a range, because that changes what the data area
-+reads as.  If the create or add fails afterwards, the drives are put back:
-+a whole disk that was taken over is reverted to its factory state, a
-+partition's Locking SP is reverted keeping the global range key (its SID PIN
-+stays the array key), and a range that was moved is moved back; when that is
-+not possible,
++when it would create or move a range, because that changes what the data
++area reads as.  If the create or add fails before it is complete, the
++drives are put back: a whole disk that was taken over is reverted to its
++factory state, a partition's Locking SP is reverted keeping the global
++range key (its SID PIN stays the derived PIN, and a later create or add
++uses it), and a range that was moved is moved back; when that is not
++possible,
 +.I mdadm
 +says what state the drive was left in.
++.B \-\-grow \-\-add
++to a linear array is refused, as it does not set up a range.
++.B \-\-remove
++leaves the drive's range and PINs as they are; to give the drive up,
++revert it with its PIN or with the PSID on its label.
 +.IP
-+When the array is assembled, or a member is re\-added or arrives through
-+incremental assembly, its range is unlocked and the key handed to the kernel
-+so that the range is unlocked again on resume.  A member that cannot be
-+unlocked is not assembled.
++When the array is assembled, or a member is re\-added, its range is
++unlocked and the PIN handed to the kernel so that the range is unlocked
++again on resume.  Incremental assembly does this only for an array named
++by an
++.B ARRAY
++line or of this homehost.  A member that cannot be unlocked is left out of
++the array, as a missing device would be, and
++.B \-\-run
++and
++.B \-\-force
++decide as usual whether the array starts without it.  A member whose
++drive has Locking off is left as it is; this is how members added before
++the array had a
++.B SED
++line are found, and they are set up when they are added again.
 +.IP
 +Only metadata 1.1 and 1.2 can be used.  The superblock, bad block log,
 +bitmap and partial parity log stay before the data offset in the unlocked
@@ -325,7 +466,7 @@ index a5b3f323..2f547834 100644
  .TP
  .B PROBING
  The
-@@ -766,6 +852,8 @@ sync_speed_max=1000000
+@@ -766,6 +884,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -334,23 +475,64 @@ index a5b3f323..2f547834 100644
  
  .SH SEE ALSO
  .BR mdadm (8),
+diff --git a/mdadm.c b/mdadm.c
+index e556637a..777aab46 100644
+--- a/mdadm.c
++++ b/mdadm.c
+@@ -320,6 +320,7 @@ int main(int argc, char *argv[])
+ 		case 'X':
+ 		case 'Q':
+ 		case ExamineBB:
++		case SedPin:
+ 		case Dump:
+ 		case Restore:
+ 		case Action:
+@@ -1045,6 +1046,7 @@ int main(int argc, char *argv[])
+ 		case O(MISC,'S'):
+ 		case O(MISC,'X'):
+ 		case O(MISC, ExamineBB):
++		case O(MISC, SedPin):
+ 		case O(MISC,'o'):
+ 		case O(MISC,'w'):
+ 		case O(MISC,'W'):
+@@ -1970,6 +1972,9 @@ static int misc_list(struct mddev_dev *devlist,
+ 		case ExamineBB:
+ 			rv |= ExamineBadblocks(dv->devname, c->brief, ss);
+ 			continue;
++		case SedPin:
++			rv |= sed_print_pin(dv->devname) ? 1 : 0;
++			continue;
+ 		case 'W':
+ 		case WaitOpt:
+ 			rv |= Wait(dv->devname);
 diff --git a/mdadm.h b/mdadm.h
-index baffb2bf..b6684b7b 100644
+index baffb2bf..61b9b748 100644
 --- a/mdadm.h
 +++ b/mdadm.h
-@@ -1427,6 +1427,11 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
+@@ -481,6 +481,7 @@ enum special_options {
+ 	KillOpt,
+ 	DataOffset,
+ 	ExamineBB,
++	SedPin,
+ 	Dump,
+ 	Restore,
+ 	Action,
+@@ -1427,6 +1428,14 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
  
  extern void sysfs_rules_apply(char *devnm, struct mdinfo *dev, const struct supertype *st);
  extern void sysfsline(char *line);
 +extern void sedline(char *line);
 +extern int sed_member(char *devname, bool provision);
++extern int sed_print_pin(char *devname);
++extern int sed_forbid(struct supertype *st, struct mdinfo *info, char *devname,
++		      const char *why);
 +extern int sed_create_member(int fd, struct supertype *st, struct mdinfo *info,
 +			     struct mddev_dev *dv, bool assume_clean);
 +extern void sed_done(bool failed);
  
  #if __GNUC__ < 3
  struct stat64;
-@@ -1577,6 +1582,7 @@ extern int conf_test_dev(char *devname);
+@@ -1577,6 +1586,7 @@ extern int conf_test_dev(char *devname);
  extern int conf_test_metadata(const char *version, struct dev_policy *pol, int is_homehost);
  extern struct createinfo *conf_get_create_info(void);
  extern void set_conffile(char *file);
@@ -360,10 +542,10 @@ index baffb2bf..b6684b7b 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..688544d1
+index 00000000..88f04fa5
 --- /dev/null
 +++ b/sed.c
-@@ -0,0 +1,1035 @@
+@@ -0,0 +1,1269 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Self-encrypting drive (TCG Opal) locking for md members.
@@ -399,13 +581,14 @@ index 00000000..688544d1
 +#include <linux/sed-opal.h>
 +
 +/*
-+ * A configured key is 1 to 32 bytes.  The PIN derived from it is the
-+ * 32 bytes of HMAC-SHA256, which is what the PIN column of C_PIN holds
-+ * (max_bytes_32 in the TCG Storage Architecture Core Specification, C_PIN
-+ * table; the section number is not recorded here because the
-+ * specification was not at hand when this was written).
++ * A configured key is 1 to 32 bytes.  The PIN derived from it is 32
++ * characters, which is what the PIN column of C_PIN holds (max_bytes_32 in
++ * the TCG Storage Architecture Core Specification, C_PIN table; the
++ * section number is not recorded here because the specification was not
++ * at hand when this was written).
 + */
 +#define SED_KEY_MAX 32
++#define SED_PIN_LEN 32
 +
 +_Static_assert(SED_KEY_MAX <= OPAL_KEY_MAX, "key must fit struct opal_key");
 +
@@ -434,8 +617,8 @@ index 00000000..688544d1
 +	struct opal_key key;
 +	unsigned int lr;
 +	bool partition;
-+	bool owned;		/* took ownership: SID PIN is the key */
-+	bool activated;		/* activated the Locking SP: Admin1 PIN is the key */
++	bool owned;		/* took ownership: SID PIN is the derived PIN */
++	bool activated;		/* activated the Locking SP: so is Admin1's */
 +	bool range_set;		/* changed a range that was there before */
 +	__u64 old_start, old_len;
 +	__u32 old_rle, old_wle;
@@ -443,7 +626,31 @@ index 00000000..688544d1
 +
 +static struct sed_undo *sed_undo_list;
 +
-+enum sed_mode { SED_UNLOCK, SED_PROVISION, SED_PROVISION_CLEAN };
++/*
++ * PR_GET_DUMPABLE from before the first key was read; -1 while no key is
++ * held.  Core dumps stay off until sed_undo_list, which keeps PINs for
++ * undoing, is wiped.
++ */
++static int sed_dumpable = -1;
++
++static void sed_hold_keys(void)
++{
++	if (sed_dumpable < 0) {
++		sed_dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
++		prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
++	}
++}
++
++static void sed_release_keys(void)
++{
++	if (sed_undo_list || sed_dumpable < 0)
++		return;
++	if (sed_dumpable > 0)
++		prctl(PR_SET_DUMPABLE, sed_dumpable, 0, 0, 0);
++	sed_dumpable = -1;
++}
++
++enum sed_mode { SED_UNLOCK, SED_PROVISION, SED_PROVISION_CLEAN, SED_PRINT_PIN };
 +
 +/* Clear a buffer that held a key; a plain memset may be dropped at -O2. */
 +static void sed_wipe(void *p, size_t n)
@@ -807,6 +1014,15 @@ index 00000000..688544d1
 +	}
 +	if (pid == 0) {
 +		int null = open("/dev/null", O_RDONLY);
++		sigset_t none;
++		int sig;
++
++		/* mdadm blocks and ignores signals; the command starts clean */
++		sigemptyset(&none);
++		sigprocmask(SIG_SETMASK, &none, NULL);
++		for (sig = 1; sig < NSIG; sig++)
++			if (sig != SIGKILL && sig != SIGSTOP)
++				signal(sig, SIG_DFL);
 +
 +		if (dup2(p[1], STDOUT_FILENO) < 0 || null < 0 ||
 +		    dup2(null, STDIN_FILENO) < 0)
@@ -897,13 +1113,10 @@ index 00000000..688544d1
 + * sed_ioctl() in the kernel returns -1 with errno for its own errors, and
 + * the drive's method status, a positive number, when the drive refused.
 + */
-+static int sed_ioctl(int fd, unsigned long cmd, void *arg, const char *what,
-+		     const char *devname)
-+{
-+	int rv = ioctl(fd, cmd, arg);
++#define SED_NOT_AUTHORIZED 1
 +
-+	if (rv == 0)
-+		return 0;
++static void sed_report(int rv, const char *what, const char *devname)
++{
 +	if (rv > 0)
 +		pr_err("SED: %s failed on %s: TCG status %d (%s)\n", what, devname, rv,
 +		       rv == 0x3f ? "Failed" :
@@ -911,6 +1124,16 @@ index 00000000..688544d1
 +		       "unknown");
 +	else
 +		pr_err("SED: %s failed on %s: %s\n", what, devname, strerror(errno));
++}
++
++static int sed_ioctl(int fd, unsigned long cmd, void *arg, const char *what,
++		     const char *devname)
++{
++	int rv = ioctl(fd, cmd, arg);
++
++	if (rv == 0)
++		return 0;
++	sed_report(rv, what, devname);
 +	return -1;
 +}
 +
@@ -987,35 +1210,130 @@ index 00000000..688544d1
 +	return *len ? 0 : -1;
 +}
 +
++/* Drop the blanks and line ends drives and sysfs pad identity strings with. */
++static size_t sed_trim(unsigned char *buf, size_t len)
++{
++	size_t i = 0;
++
++	while (len && (buf[len - 1] == ' ' || buf[len - 1] == '\n' || buf[len - 1] == 0))
++		len--;
++	while (i < len && buf[i] == ' ')
++		i++;
++	memmove(buf, buf + i, len - i);
++	return len - i;
++}
++
 +/*
-+ * Give every drive its own PIN, HMAC-SHA256 of what the drive reports
-+ * about itself, keyed with the configured key.  The superblock, which is
-+ * in the unlocked global range and can be copied to any disk, plays no
-+ * part, so a disk that only claims to be a member gets a PIN that opens
-+ * nothing.  SCSI and ATA (through libata's SAT) report the Unit Serial
-+ * Number and Device Identification VPD pages, 0x80 and 0x83; NVMe the
-+ * controller serial number and the namespace's EUI-64, NGUID or UUID.
-+ * The output is 32 bytes, the most a C_PIN holds.
++ * The unit serial number (VPD page 0x80, SPC-4 7.8.6) and the logical
++ * unit's NAA and EUI-64 designators from the device identification page
++ * (0x83, SPC-4 7.8.5).  Descriptors whose association is the target port
++ * or target device are left out: they name the path, not the drive, and a
++ * SATA drive reports different ones through libata's SAT than through a
++ * SAS HBA's.  So are the T10 vendor ID, SCSI name string and other types,
++ * which a SAT makes up itself.
++ */
++static int sed_scsi_id(const char *disk, unsigned char *serial, size_t *slen,
++		       unsigned char *ids, size_t *ilen)
++{
++	unsigned char page[1024];
++	size_t len, plen, i;
++
++	if (sed_read_id(disk, "device/vpd_pg80", page, sizeof(page), &len) || len < 4)
++		return -1;
++	plen = (size_t)page[2] << 8 | page[3];
++	if (plen > len - 4)
++		plen = len - 4;
++	memcpy(serial, page + 4, plen);
++	*slen = sed_trim(serial, plen);
++	if (!*slen)
++		return -1;
++
++	*ilen = 0;
++	if (sed_read_id(disk, "device/vpd_pg83", page, sizeof(page), &len) || len < 4)
++		return 0;
++	plen = (size_t)page[2] << 8 | page[3];
++	if (plen > len - 4)
++		plen = len - 4;
++	for (i = 4; i + 4 <= plen + 4; ) {
++		unsigned int assoc = (page[i + 1] >> 4) & 3, type = page[i + 1] & 0xf;
++		size_t dlen = page[i + 3];
++
++		if (i + 4 + dlen > plen + 4)
++			break;
++		/* association 0 is the logical unit; type 2 EUI-64, 3 NAA */
++		if (assoc == 0 && (type == 2 || type == 3)) {
++			ids[(*ilen)++] = (unsigned char)type;
++			ids[(*ilen)++] = (unsigned char)dlen;
++			memcpy(ids + *ilen, page + i + 4, dlen);
++			*ilen += dlen;
++		}
++		i += 4 + dlen;
++	}
++	return 0;
++}
++
++/*
++ * The controller's serial number and model, and the namespace ID.  The
++ * namespace's EUI-64, NGUID and UUID are not used: the kernel replaces
++ * them for drives with the bogus or duplicate identifier quirks, so the
++ * wwid a namespace shows can change with the kernel.
++ */
++static int sed_nvme_id(const char *disk, unsigned char *serial, size_t *slen,
++		       unsigned char *ids, size_t *ilen)
++{
++	unsigned char model[256], nsid[32];
++	size_t mlen, nlen;
++
++	if (sed_read_id(disk, "nsid", nsid, sizeof(nsid), &nlen) ||
++	    sed_read_id(disk, "device/serial", serial, 1024, slen) ||
++	    sed_read_id(disk, "device/model", model, sizeof(model) - 1, &mlen))
++		return -1;
++	*slen = sed_trim(serial, *slen);
++	mlen = sed_trim(model, mlen);
++	nlen = sed_trim(nsid, nlen);
++	if (!*slen || !nlen)
++		return -1;
++	ids[0] = (unsigned char)mlen;
++	memcpy(ids + 1, model, mlen);
++	ids[1 + mlen] = (unsigned char)nlen;
++	memcpy(ids + 2 + mlen, nsid, nlen);
++	*ilen = 2 + mlen + nlen;
++	return 0;
++}
++
++/*
++ * Give every drive its own PIN, from what the drive reports about itself,
++ * keyed with the configured key: HMAC-SHA256 over
++ * "mdadm-sed-pin-1" | kind | serial | ids, each of the last three preceded
++ * by its length as 4 bytes big-endian.  The PIN is the first 16 bytes of
++ * that as 32 lowercase hex digits, so that it can be typed into a tool
++ * that takes a password (mdadm --sed-pin prints it).
++ *
++ * The superblock, which is in the unlocked global range and can be copied
++ * to any disk, plays no part, so a disk that only claims to be a member
++ * gets a PIN that opens nothing.  What the drive reports can be read
++ * without the key, though, so a device made to report a stolen drive's
++ * identity as well as carry its superblock would be given that drive's
++ * PIN; this keeps a PIN from working on any other drive, not from a
++ * device that lies about which drive it is.
 + */
 +static int sed_derive_pin(const struct sed_where *w, const char *devname,
 +			  struct opal_key *key)
 +{
 +	static const char tag[] = "mdadm-sed-pin-1";
-+	unsigned char serial[1024], wwn[1024], msg[sizeof(tag) + 3 * 4 + 4 +
-+						   sizeof(serial) + sizeof(wwn)];
-+	unsigned char pin[32];
-+	size_t slen, wlen, mlen = 0;
++	unsigned char serial[1024], ids[1024];
++	unsigned char msg[sizeof(tag) + 3 * 4 + 4 + sizeof(serial) + sizeof(ids)];
++	unsigned char mac[32];
++	size_t slen, ilen, mlen;
 +	const char *kind;
 +	int i;
 +
-+	if (sed_read_id(w->disk, "device/vpd_pg80", serial, sizeof(serial), &slen) == 0 &&
-+	    sed_read_id(w->disk, "device/vpd_pg83", wwn, sizeof(wwn), &wlen) == 0)
++	if (sed_scsi_id(w->disk, serial, &slen, ids, &ilen) == 0)
 +		kind = "scsi";
-+	else if (sed_read_id(w->disk, "device/serial", serial, sizeof(serial), &slen) == 0 &&
-+		 sed_read_id(w->disk, "wwid", wwn, sizeof(wwn), &wlen) == 0)
++	else if (sed_nvme_id(w->disk, serial, &slen, ids, &ilen) == 0)
 +		kind = "nvme";
 +	else {
-+		pr_err("SED: %s reports no serial number and world wide name to derive its PIN from\n",
++		pr_err("SED: %s reports no serial number to derive its PIN from\n",
 +		       devname);
 +		return -1;
 +	}
@@ -1023,8 +1341,8 @@ index 00000000..688544d1
 +	memcpy(msg, tag, sizeof(tag) - 1);
 +	mlen = sizeof(tag) - 1;
 +	{
-+		const unsigned char *f[3] = { (const unsigned char *)kind, serial, wwn };
-+		size_t l[3] = { strlen(kind), slen, wlen };
++		const unsigned char *f[3] = { (const unsigned char *)kind, serial, ids };
++		size_t l[3] = { strlen(kind), slen, ilen };
 +
 +		for (i = 0; i < 3; i++) {
 +			msg[mlen++] = (unsigned char)(l[i] >> 24);
@@ -1035,10 +1353,14 @@ index 00000000..688544d1
 +			mlen += l[i];
 +		}
 +	}
-+	sed_hmac_sha256(key->key, key->key_len, msg, mlen, pin);
-+	memcpy(key->key, pin, sizeof(pin));
-+	key->key_len = sizeof(pin);
-+	sed_wipe(pin, sizeof(pin));
++	sed_hmac_sha256(key->key, key->key_len, msg, mlen, mac);
++	for (i = 0; i < SED_PIN_LEN / 2; i++) {
++		key->key[2 * i] = (__u8)"0123456789abcdef"[mac[i] >> 4];
++		key->key[2 * i + 1] = (__u8)"0123456789abcdef"[mac[i] & 0xf];
++	}
++	key->key_len = SED_PIN_LEN;
++	sed_wipe(mac, sizeof(mac));
++	sed_wipe(msg, sizeof(msg));
 +	return 0;
 +}
 +
@@ -1080,7 +1402,7 @@ index 00000000..688544d1
 +		if (sed_ioctl(fd, IOC_OPAL_REVERT_TPR, &key, "revert", u->devname))
 +			goto stuck;
 +		pr_err("SED: %s was returned to its factory state\n", u->devname);
-+	} else if (u->owned) {
++	} else if (u->owned || u->activated) {
 +		/* other partitions hold data in the global range: keep its key */
 +		if (u->activated) {
 +			rev.key = u->key;
@@ -1089,7 +1411,7 @@ index 00000000..688544d1
 +				      u->devname))
 +				goto stuck;
 +		}
-+		pr_err("SED: locking on %s was undone, but the drive's SID PIN is still the key of its array\n",
++		pr_err("SED: locking on %s was undone; the drive's SID PIN stays the one mdadm derived for it, which mdadm --sed-pin prints\n",
 +		       u->devname);
 +	} else if (u->range_set) {
 +		lr.range_start = u->old_start;
@@ -1107,8 +1429,8 @@ index 00000000..688544d1
 +	close(fd);
 +	return;
 +stuck:
-+	if (u->owned)
-+		pr_err("SED: %s stays owned: its SID%s PIN is the key of its array%s; revert it with that key, or with the PSID on its label\n",
++	if (u->owned || u->activated)
++		pr_err("SED: %s stays owned: its SID%s PIN is the one mdadm derived for it%s; mdadm --sed-pin prints it, or revert with the PSID on its label\n",
 +		       u->devname, u->activated ? " and Admin1" : "",
 +		       u->activated ? ", and its Locking SP is active" : "");
 +	else if (u->range_set)
@@ -1141,6 +1463,7 @@ index 00000000..688544d1
 +		free(u->devname);
 +		free(u);
 +	}
++	sed_release_keys();
 +}
 +
 +/*
@@ -1165,7 +1488,7 @@ index 00000000..688544d1
 +	struct sed_where w = *wp;
 +	struct sed_undo *u;
 +	unsigned int lbs;
-+	int rv = -1;
++	int rv = -1, ret;
 +
 +	if (st->ss != &super1 || st->minor_version < 1) {
 +		pr_err("SED: %s: a locking range needs metadata 1.1 or 1.2, which keep the superblock before the data\n",
@@ -1188,7 +1511,17 @@ index 00000000..688544d1
 +		pr_err("SED: %s has no data area\n", devname);
 +		return -1;
 +	}
-+	lbs = geo.logical_block_size ? geo.logical_block_size : 512;
++	/* without the Geometry feature the drive's logical block is the disk's */
++	lbs = geo.logical_block_size;
++	if (!lbs) {
++		int ss;
++
++		if (ioctl(fd, BLKSSZGET, &ss) || ss <= 0) {
++			pr_err("SED: cannot get the logical block size of %s\n", devname);
++			return -1;
++		}
++		lbs = (unsigned int)ss;
++	}
 +	if ((start_s * 512) % lbs) {
 +		pr_err("SED: data area of %s is not on a logical block boundary\n", devname);
 +		return -1;
@@ -1238,9 +1571,20 @@ index 00000000..688544d1
 +		/* Factory state: SID takes the key from MSID, then activating the
 +		 * Locking SP gives Admin1 the same PIN.
 +		 */
-+		if (sed_ioctl(fd, IOC_OPAL_TAKE_OWNERSHIP, key, "take ownership", devname))
++		/*
++		 * A partition put back after a failed create or add keeps SID
++		 * at this drive's PIN (sed_undo_one()), and the drive is then
++		 * not in factory state though Locking is off.  Taking
++		 * ownership there would fail authenticating with the MSID, so
++		 * a Not Authorized is followed by activating with the PIN.
++		 */
++		ret = ioctl(fd, IOC_OPAL_TAKE_OWNERSHIP, key);
++		if (ret == 0) {
++			u->owned = true;
++		} else if (ret != SED_NOT_AUTHORIZED) {
++			sed_report(ret, "take ownership", devname);
 +			goto out;
-+		u->owned = true;
++		}
 +		act.key = *key;
 +		if (sed_ioctl(fd, IOC_OPAL_ACTIVATE_LSP, &act, "activate locking SP", devname))
 +			goto out;
@@ -1283,22 +1627,43 @@ index 00000000..688544d1
 +#endif
 +}
 +
++/*
++ * A member whose drive has Locking off has nothing to unlock: it was put
++ * in an array before the array got a SED line, and is not set up until it
++ * is added again.
++ */
++static bool sed_locking_off(int fd)
++{
++#ifdef IOC_OPAL_GET_STATUS
++	struct opal_status status = {0};
++
++	return ioctl(fd, IOC_OPAL_GET_STATUS, &status) == 0 &&
++	       !(status.flags & OPAL_FL_LOCKING_ENABLED);
++#else
++	(void)fd;
++	return false;
++#endif
++}
++
 +static int sed_run(int fd, struct supertype *st, struct mdinfo *info,
 +		   const char *devname, enum sed_mode mode)
 +{
 +	struct sed_rule *r = sed_find(st, info);
 +	struct opal_key key;
 +	struct sed_where w;
-+	int dumpable, rv;
++	int rv;
 +
 +	if (!r)
 +		return 0;
-+	/* no core dump with the key in it */
-+	dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
-+	prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
++	if (mode == SED_UNLOCK && sed_locking_off(fd))
++		return 0;
++	/* no core dump with a key or PIN in it */
++	sed_hold_keys();
 +	if (sed_locate(fd, devname, &w) || sed_get_key(r, st, info, &key) ||
 +	    sed_derive_pin(&w, devname, &key))
 +		rv = -1;
++	else if (mode == SED_PRINT_PIN)
++		rv = printf("%.*s\n", (int)key.key_len, (char *)key.key) < 0 ? -1 : 0;
 +	else if (mode != SED_UNLOCK)
 +		rv = sed_provision(fd, st, info, &key, &w, devname,
 +				   mode == SED_PROVISION_CLEAN);
@@ -1307,8 +1672,7 @@ index 00000000..688544d1
 +		rv = sed_unlock(fd, &key, devname);
 +	}
 +	sed_wipe(&key, sizeof(key));
-+	if (dumpable > 0)
-+		prctl(PR_SET_DUMPABLE, dumpable, 0, 0, 0);
++	sed_release_keys();
 +	return rv;
 +}
 +
@@ -1349,25 +1713,19 @@ index 00000000..688544d1
 +		       assume_clean ? SED_PROVISION_CLEAN : SED_PROVISION);
 +}
 +
-+/**
-+ * sed_member() - unlock, or set up and unlock, one md member.
-+ * @devname: the member device.
-+ * @provision: set up the locking range (add); otherwise only unlock.
-+ *
-+ * Does nothing when the member's array has no SED line, or for external
-+ * metadata, which keeps its own encryption policy (IMSM).
-+ *
-+ * Return: 0 on success or nothing to do, -1 on failure.
-+ */
-+int sed_member(char *devname, bool provision)
++static int sed_member_mode(char *devname, enum sed_mode mode)
 +{
++	bool provision = mode != SED_UNLOCK;
 +	struct supertype *st;
 +	struct mdinfo info;
 +	int fd, rv = -1;
 +
 +	load_conffile();
-+	if (!sed_rules)
-+		return 0;
++	if (!sed_rules) {
++		if (mode == SED_PRINT_PIN)
++			pr_err("SED: no SED line in the configuration\n");
++		return mode == SED_PRINT_PIN ? -1 : 0;
++	}
 +	fd = dev_open(devname, O_RDONLY);
 +	if (!is_fd_valid(fd)) {
 +		pr_err("SED: cannot open %s: %s\n", devname, strerror(errno));
@@ -1376,12 +1734,16 @@ index 00000000..688544d1
 +	st = guess_super(fd);
 +	if (!st) {
 +		if (provision)
-+			pr_err("SED: no superblock on %s to set it up from\n", devname);
++			pr_err("SED: no superblock on %s to %s from\n", devname,
++			       mode == SED_PRINT_PIN ? "find its array" : "set it up");
 +		rv = provision ? -1 : 0;
 +		goto out;
 +	}
 +	if (st->ss->external) {
-+		rv = 0;
++		if (mode == SED_PRINT_PIN)
++			pr_err("SED: %s has external metadata, which mdadm does not lock\n",
++			       devname);
++		rv = mode == SED_PRINT_PIN ? -1 : 0;
 +		goto out;
 +	}
 +	if (st->ss->load_super(st, fd, NULL)) {
@@ -1392,19 +1754,73 @@ index 00000000..688544d1
 +	}
 +	memset(&info, 0, sizeof(info));
 +	st->ss->getinfo_super(st, &info, NULL);
-+	rv = sed_run(fd, st, &info, devname, provision ? SED_PROVISION : SED_UNLOCK);
++	if (mode == SED_PRINT_PIN && !sed_find(st, &info)) {
++		pr_err("SED: the array %s belongs to has no SED line\n", devname);
++		rv = -1;
++	} else {
++		rv = sed_run(fd, st, &info, devname, mode);
++	}
 +	st->ss->free_super(st);
 +out:
 +	free(st);
 +	close(fd);
 +	return rv;
 +}
++
++/**
++ * sed_member() - unlock, or set up and unlock, one md member.
++ * @devname: the member device.
++ * @provision: set up the locking range (add); otherwise only unlock.
++ *
++ * Does nothing when the member's array has no SED line, or for external
++ * metadata, which keeps its own encryption policy (IMSM).  Unlocking also
++ * does nothing on a drive whose Locking is off.
++ *
++ * Return: 0 on success or nothing to do, -1 on failure.
++ */
++int sed_member(char *devname, bool provision)
++{
++	return sed_member_mode(devname, provision ? SED_PROVISION : SED_UNLOCK);
++}
++
++/**
++ * sed_print_pin() - print the PIN mdadm derives for a member's drive.
++ * @devname: the member device.
++ *
++ * For recovery tools that take a drive's SID or Admin1 PIN.  Printed on
++ * stdout only, and only when asked for.
++ *
++ * Return: 0 on success, -1 on failure.
++ */
++int sed_print_pin(char *devname)
++{
++	return sed_member_mode(devname, SED_PRINT_PIN);
++}
++
++/**
++ * sed_forbid() - refuse to use a member of an array that has a SED line.
++ * @st: the member's metadata, loaded.
++ * @info: from getinfo_super() on @st.
++ * @devname: the member device.
++ * @why: what is refused and why, for the message.
++ *
++ * Return: 0 when the array has no SED line, -1 (with a message) when it has.
++ */
++int sed_forbid(struct supertype *st, struct mdinfo *info, char *devname,
++	       const char *why)
++{
++	load_conffile();
++	if (!sed_rules || st->ss->external || !sed_find(st, info))
++		return 0;
++	pr_err("SED: %s: %s\n", devname, why);
++	return -1;
++}
 diff --git a/tests/06sed b/tests/06sed
 new file mode 100644
-index 00000000..a65a2d6c
+index 00000000..3a802413
 --- /dev/null
 +++ b/tests/06sed
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,361 @@
 +set -x -e
 +
 +# SED line: Opal locking range per member, through a stand-in for the
@@ -1432,16 +1848,25 @@ index 00000000..a65a2d6c
 +		readlink -f /sys/class/block/$b
 +	fi
 +}
-+# the PIN mdadm should send to a device: HMAC-SHA256 keyed with the
-+# configured key over the identity the shim gives the disk
-+pin_of() {
++# the PIN mdadm derives for a device, as text: HMAC-SHA256 keyed with the
++# configured key over the identity the shim gives the disk (the serial
++# number and the logical unit's NAA designator only; for NVMe the serial,
++# model and namespace ID), the first 16 bytes in hex
++pin_text() {
 +	local k=${2:-$secret} id=${3:-$SED_SHIM_ID} dir=$(diskdir $1)
 +
 +	perl -MDigest::SHA=hmac_sha256_hex -e '
-+		my ($k, $s, $w) = @ARGV;
-+		print hmac_sha256_hex("mdadm-sed-pin-1" .
-+			pack("N/a* N/a* N/a*", "scsi", $s, $w), $k);
-+	' "$k" "serial:$id:$dir" "wwn:$id:$dir"
++		my ($k, $kind, $id, $dir) = @ARGV;
++		my ($s, $i) = $kind eq "nvme" ?
++			("$id:$dir", pack("C/a* C/a*", "shim model", "1")) :
++			("serial:$id:$dir", pack("C C/a*", 3, "wwn:$id:$dir"));
++		print substr(hmac_sha256_hex("mdadm-sed-pin-1" .
++			pack("N/a* N/a* N/a*", $kind, $s, $i), $k), 0, 32);
++	' "$k" "$([ -n "$SED_SHIM_NVME" ] && echo nvme || echo scsi)" "$id" "$dir"
++}
++# the same as the shim logs it, in hex
++pin_of() {
++	pin_text "$@" | perl -ne 'print unpack("H*", $_)'
 +}
 +# "key=ok" in a pattern stands for the PIN of the device the line is for
 +expect() {
@@ -1496,30 +1921,46 @@ index 00000000..a65a2d6c
 +
 +# 2. assemble: only unlock, never set up again
 +rm -f $log
-+LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev1
++SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev1
 +for d in $dev0 $dev1; do
 +	expect "^$d lock-unlock lr=1 state=2 key=ok"
 +	expect "^$d save lr=1"
 +done
 +reject "take-ownership\|lr-setup"
 +mdadm -S /dev/md/sedt
++# a drive with Locking off, as before the SED line was added, is left alone
++rm -f $log
++LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev1
++expect "^$dev0 get-status"
++reject "lock-unlock"
++mdadm -S /dev/md/sedt
++# --sed-pin prints the PIN for recovery tools, and only on stdout
++pin=$(LD_PRELOAD=$shim $mdadm --sed-pin --config=$conf $dev0 2>$targetdir/stderr)
++[ "$pin" = "$(pin_text $dev0)" ] || die "--sed-pin printed $pin"
++! grep -q -- "$pin" $targetdir/stderr || die "PIN on stderr"
 +
 +# 2a. a disk that only carries a member's superblock is a different drive,
 +#     and is sent a different PIN; a disk that reports no identity none
 +rm -f $log
-+SED_SHIM_ID=disk-b LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev1
++SED_SHIM_ID=disk-b SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev1
 +grep -q "^$dev0 lock-unlock lr=1 state=2 key=$(pin_of $dev0 $secret disk-b)" $log ||
 +	{ cat $log; die "PIN not derived from the drive"; }
 +reject "key=$(pin_of $dev0)"
 +mdadm -S /dev/md/sedt
 +rm -f $log
-+if SED_SHIM_ID= LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev1; then
++if SED_SHIM_ID= SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev1; then
 +	die "assembled without a drive identity"
 +fi
-+said "no serial number and world wide name"
++said "no serial number"
 +[ ! -s $log ] || { cat $log; die "PIN sent without a drive identity"; }
 +not_running $dev0
-+LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev1
++# NVMe: the controller's serial and model and the namespace ID; the wwid,
++# which the shim changes on every read, plays no part
++rm -f $log
++SED_SHIM_NVME=1 SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev1
++SED_SHIM_NVME=1 expect "^$dev0 lock-unlock lr=1 state=2 key=ok"
++mdadm -S /dev/md/sedt
++SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev1 $dev0
 +check wait
 +
 +# 3. re-add: the returning member is unlocked, not set up
@@ -1549,22 +1990,22 @@ index 00000000..a65a2d6c
 +check wait
 +mdadm -S /dev/md/sedt
 +
-+# 5. a member that cannot be unlocked is not assembled
++# 5. a member that cannot be unlocked is left out, as a missing one would be
 +rm -f $log
-+if SED_SHIM_FAIL=lock-unlock@$dev2 LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2; then
-+	die "assembled with a member left locked"
-+fi
-+said "could not be unlocked"
-+not_running $dev0
++SED_SHIM_FAIL=lock-unlock@$dev2 SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -A --run /dev/md/sedt --config=$conf $dev0 $dev2
++said "could not be unlocked - leaving it out"
++grep -q "$(basename $dev0)" /proc/mdstat || die "array not started without the locked member"
++! grep -q "$(basename $dev2)" /proc/mdstat || die "locked member assembled"
++mdadm -S /dev/md/sedt
 +
 +# 6. incremental: each member is unlocked as it arrives, or not taken
 +rm -f $log
-+if SED_SHIM_FAIL=lock-unlock LD_PRELOAD=$shim mdadm -I --config=$conf $dev0; then
++if SED_SHIM_FLAGS=7 SED_SHIM_FAIL=lock-unlock LD_PRELOAD=$shim mdadm -I --config=$conf $dev0; then
 +	die "incremental took a member left locked"
 +fi
 +not_running $dev0
-+LD_PRELOAD=$shim mdadm -I --config=$conf $dev0
-+LD_PRELOAD=$shim mdadm -I --config=$conf $dev2
++SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -I --config=$conf $dev0
++SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -I --config=$conf $dev2
 +expect "^$dev0 lock-unlock lr=1 state=2 key=ok"
 +expect "^$dev2 lock-unlock lr=1 state=2 key=ok"
 +mdadm -S /dev/md/sedt || mdadm -S /dev/md127
@@ -1582,14 +2023,14 @@ index 00000000..a65a2d6c
 +chmod 700 $cmd
 +echo "SED name=/dev/md/sedt keycommand=$cmd" > $conf
 +rm -f $log
-+LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2
++SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2
 +expect "^$dev0 lock-unlock lr=1 state=2 key=ok"
 +mdadm -S /dev/md/sedt
 +printf '#!/bin/sh\nexit 3\n' > $cmd
-+! LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2 || die "key command failed, assembled"
++! SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2 || die "key command failed, assembled"
 +said "exited with status 3"
 +printf '#!/bin/sh\nexec sleep 100\n' > $cmd
-+! LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2 || die "key command hung, assembled"
++! SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2 || die "key command hung, assembled"
 +said "did not finish within 30 seconds"
 +not_running $dev0
 +
@@ -1642,6 +2083,18 @@ index 00000000..a65a2d6c
 +expect "^$dev4 lr-setup lr=1 start=100 len=200 rle=1 wle=1 key=ok"
 +reject "revert"
 +
++# 9a. a drive whose SID PIN is already this drive's PIN, as a partition put
++#     back after a failed create leaves it, is activated with that PIN
++rm -f $log
++SED_SHIM_OWNED=1 LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4
++for d in $dev3 $dev4; do
++	expect "^$d take-ownership key=ok"
++	expect "^$d activate-lsp key=ok"
++	expect "^$d lr-setup lr=1 $(range_of $d) rle=1 wle=1 key=ok"
++done
++reject "revert"
++mdadm -S /dev/md/sedt2
++
 +# 10. --assume-clean: refused when a range would be made or moved, fine
 +#     when it is already in place
 +rm -f $log
@@ -1666,6 +2119,20 @@ index 00000000..a65a2d6c
 +for d in $dev3 $dev4; do
 +	expect "^$d lr-setup lr=1 $(range_of $d) rle=1 wle=1 key=ok"
 +done
++mdadm -S /dev/md/sedt2
++
++# 11a. --grow --add to linear sets up no range, so it is refused
++rm -f $log
++LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -llinear -n2 --config=$conf $dev3 $dev4
++# --grow takes no --config, so the SED line goes in the default file
++etc=/etc/mdadm.conf
++[ ! -e $etc ] || cp -p $etc $targetdir/mdadm.conf.saved
++cp $conf $etc
++LD_PRELOAD=$shim mdadm --grow /dev/md/sedt2 --add $dev5 && grew=yes || grew=no
++rm -f $etc
++[ ! -e $targetdir/mdadm.conf.saved ] || mv $targetdir/mdadm.conf.saved $etc
++[ $grew = no ] || die "--grow --add on a SED array succeeded"
++said "grow --add does not set up a locking range"
 +mdadm -S /dev/md/sedt2
 +
 +# 12. a journal device is covered to its end as well
@@ -1717,10 +2184,10 @@ index 00000000..a65a2d6c
 +exit 0
 diff --git a/tests/sed-shim.c b/tests/sed-shim.c
 new file mode 100644
-index 00000000..aae39cd8
+index 00000000..c48a0276
 --- /dev/null
 +++ b/tests/sed-shim.c
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,325 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * LD_PRELOAD stand-in for a TCG Opal drive, for tests/06sed.
@@ -1733,10 +2200,20 @@ index 00000000..aae39cd8
 + *
 + * key= is the PIN mdadm sent, which is derived from the configured key and
 + * the drive's identity; the test works out what it should be.  Loop
-+ * devices report no identity, so with $SED_SHIM_ID non-empty, reading a disk's
-+ * device/vpd_pg80 or device/vpd_pg83 in sysfs gives
-+ * "serial:<$SED_SHIM_ID>:<disk>" and "wwn:<$SED_SHIM_ID>:<disk>", where
-+ * <disk> is the disk's resolved sysfs directory.
++ * devices report no identity, so with $SED_SHIM_ID non-empty a disk's
++ * device/vpd_pg80 and device/vpd_pg83 in sysfs read as VPD pages: unit
++ * serial number "  serial:<$SED_SHIM_ID>:<disk>  ", padded as drives pad
++ * it, and a logical unit NAA designator "wwn:<$SED_SHIM_ID>:<disk>", where
++ * <disk> is the disk's resolved sysfs directory.  Page 0x83 also carries a
++ * relative target port and a SCSI name string that change from one call
++ * to the next, as port-dependent descriptors differ between paths; mdadm
++ * must not use them.  $SED_SHIM_OWNED makes take-ownership answer Not
++ * Authorized, as for a drive whose SID PIN is no longer its MSID.
++ * With $SED_SHIM_NVME set as well, the disk reads as an NVMe namespace
++ * instead: device/serial "<$SED_SHIM_ID>:<disk>", device/model
++ * "shim model", padded with blanks and a newline as sysfs gives them, and
++ * nsid "1"; its wwid changes from one read to the next, as it can with
++ * the kernel's quirks for bogus namespace identifiers.
 + * $SED_SHIM_FLAGS overrides the OPAL_FL_* returned by IOC_OPAL_GET_STATUS,
 + * $SED_SHIM_LR ("<start> <len>") the range IOC_OPAL_GET_LR_STATUS reports,
 + * $SED_SHIM_LOWEST the lowest aligned LBA.  $SED_SHIM_FAIL ("<op>" or
@@ -1773,25 +2250,93 @@ index 00000000..aae39cd8
 +static int fake_id(const char *path)
 +{
 +	const char *id = getenv("SED_SHIM_ID");
-+	const char *page = NULL;
-+	char dir[512], real[512], text[1200];
++	static unsigned int calls;
++	unsigned char page[1200];
++	char dir[512], real[512], text[1100];
 +	const char *p;
++	size_t n = 4, l;
 +	int fd;
 +
 +	if (!id || !*id || strncmp(path, "/sys/", 5) != 0)
 +		return -1;
++	memset(page, 0, sizeof(page));
++	if (getenv("SED_SHIM_NVME")) {
++		static const char * const files[] = {
++			"/device/serial", "/device/model", "/nsid", "/wwid",
++		};
++		unsigned int i;
++
++		for (i = 0; i < 4; i++) {
++			l = strlen(files[i]);
++			if (strlen(path) > l && !strcmp(path + strlen(path) - l, files[i]))
++				break;
++		}
++		if (i == 4)
++			return -1;
++		snprintf(dir, sizeof(dir), "%.*s", (int)(strlen(path) - l), path);
++		if (!realpath(dir, real))
++			return -1;
++		if (i == 0)
++			snprintf(text, sizeof(text), "%s:%s    \n", id, real);
++		else if (i == 1)
++			snprintf(text, sizeof(text), "shim model          \n");
++		else if (i == 2)
++			snprintf(text, sizeof(text), "1\n");
++		else
++			snprintf(text, sizeof(text), "nvme.%u\n", ++calls);
++		n = strlen(text);
++		memcpy(page, text, n);
++		goto out;
++	}
 +	p = strstr(path, "/device/vpd_pg8");
 +	if (!p || (strcmp(p, "/device/vpd_pg80") && strcmp(p, "/device/vpd_pg83")))
 +		return -1;
-+	page = p[15] == '0' ? "serial" : "wwn";
 +	snprintf(dir, sizeof(dir), "%.*s", (int)(p - path), path);
 +	if (!realpath(dir, real))
 +		return -1;
-+	snprintf(text, sizeof(text), "%s:%s:%s", page, id, real);
++	/* SPC-4 7.8.6 (0x80) and 7.8.5 (0x83) */
++	if (p[15] == '0') {
++		page[1] = 0x80;
++		snprintf(text, sizeof(text), "  serial:%s:%s  ", id, real);
++		l = strlen(text);
++		memcpy(page + n, text, l);
++		n += l;
++	} else {
++		page[1] = 0x83;
++		calls++;
++		/* relative target port, association 1 (target port) */
++		page[n++] = 0x01;
++		page[n++] = 0x10 | 0x04;
++		n++;
++		page[n++] = 4;
++		page[n + 3] = (unsigned char)calls;
++		n += 4;
++		/* NAA, association 0 (logical unit) */
++		snprintf(text, sizeof(text), "wwn:%s:%s", id, real);
++		l = strlen(text) > 255 ? 255 : strlen(text);
++		page[n++] = 0x01;
++		page[n++] = 0x03;
++		n++;
++		page[n++] = (unsigned char)l;
++		memcpy(page + n, text, l);
++		n += l;
++		/* SCSI name string, association 0, which mdadm also leaves out */
++		snprintf(text, sizeof(text), "name.%u", calls);
++		l = strlen(text);
++		page[n++] = 0x03;
++		page[n++] = 0x08;
++		n++;
++		page[n++] = (unsigned char)l;
++		memcpy(page + n, text, l);
++		n += l;
++	}
++	page[2] = (unsigned char)((n - 4) >> 8);
++	page[3] = (unsigned char)(n - 4);
++out:
 +	fd = memfd_create("sed-shim-id", 0);
 +	if (fd < 0)
 +		return -1;
-+	if (write(fd, text, strlen(text)) < 0 || lseek(fd, 0, SEEK_SET) < 0) {
++	if (write(fd, page, n) < 0 || lseek(fd, 0, SEEK_SET) < 0) {
 +		close(fd);
 +		return -1;
 +	}
@@ -1921,7 +2466,7 @@ index 00000000..aae39cd8
 +		logline(fd, "get-geometry");
 +	} else if (req == IOC_OPAL_TAKE_OWNERSHIP) {
 +		logline(fd, "take-ownership key=%s", keyok(arg));
-+		if (failing(fd, "take-ownership"))
++		if (failing(fd, "take-ownership") || getenv("SED_SHIM_OWNED"))
 +			return 1;
 +	} else if (req == IOC_OPAL_ACTIVATE_LSP) {
 +		logline(fd, "activate-lsp key=%s", keyok(&((struct opal_lr_act *)arg)->key));
