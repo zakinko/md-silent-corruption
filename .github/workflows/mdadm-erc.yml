@@ -1,0 +1,66 @@
+name: mdadm-erc
+on:
+  push:
+    branches: [mdadm-erc-ci]
+  workflow_dispatch:
+concurrency:
+  group: merc-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: deps
+        run: |
+          sudo apt-get update -q
+          P="make gcc clang libudev-dev sparse cppcheck perl"
+          sudo apt-get install -y -q --no-install-recommends $P "linux-modules-extra-$(uname -r)" || sudo apt-get install -y -q --no-install-recommends $P
+      - name: trees
+        run: |
+          git clone -q https://github.com/md-raid-utilities/mdadm.git base
+          git -C base checkout -q 5848962
+          cp -a base fix
+          cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -3
+      - name: checkpatch
+        run: |
+          u=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts
+          for f in checkpatch.pl spelling.txt const_structs.checkpatch; do curl -sSfL -o $f "$u/$f?h=v6.12"; done
+          for p in ci/patches/*.patch; do echo "== $p"; perl checkpatch.pl --no-tree --strict --show-types $p || true; done
+      - name: strict-warnings
+        run: |
+          X="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wduplicated-cond -Wlogical-op -Wimplicit-fallthrough"
+          XC="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wimplicit-fallthrough -Wunreachable-code"
+          for t in base fix; do
+            for cc in gcc clang; do
+              if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
+              make -C $t clean >/dev/null 2>&1 || true
+              objs="config.o mdmonitor.o"; [ $t = fix ] && objs="$objs erc.o"
+              make -C $t -j4 CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|mdmonitor|erc)\.c:[0-9]+:[0-9]+: (warning|error)' | sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' | sort > w-$t-$cc.txt || true
+              wc -l w-$t-$cc.txt
+            done
+          done
+          for cc in gcc clang; do echo "== new $cc warnings (by message)"; comm -13 w-base-$cc.txt w-fix-$cc.txt; done
+      - name: sparse-cppcheck
+        run: |
+          cd fix
+          for f in erc.c mdmonitor.c config.c; do
+            sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | grep -E "^$f" || echo "sparse: $f clean"
+          done
+          cppcheck --enable=warning,style,portability --inline-suppr -q erc.c 2>&1 || true
+      - name: build
+        run: |
+          for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
+      - name: test-07monitor-erc
+        run: |
+          sudo modprobe scsi_debug num_tgts=1 && sudo rmmod scsi_debug && echo "scsi_debug ok"
+          d=$PWD/inst
+          sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
+          sudo mkdir -p /mnt/t
+          cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
+          set +e
+          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=07monitor-erc --save-logs --logdir=/mnt/t/logs; rc=$?
+          sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -80 "$1"' _ {} \; 2>/dev/null
+          exit $rc
