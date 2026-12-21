@@ -34,17 +34,17 @@ jobs:
           - name: with-fix
             patches: 'patches/*.patch'
             expect_fail: ''
-          # without the patch, a member holding the last copy that
-          # passes max_read_errors marks the array broken
+          # without the patch, a member that is the last copy when its
+          # read error is handled marks the array broken
           - name: without-fix
             patches: ''
             expect_fail: |
-              raid1-last-copy: array still takes writes
-              raid1-last-copy: every bad block is recorded
-              raid1-last-copy: log says the last copy is kept
-              raid10-last-copy: array still takes writes
-              raid10-last-copy: every bad block is recorded
-              raid10-last-copy: log says the last copy is kept
+              raid1-two-failing: array still takes writes
+              raid1-two-failing: log says the last copy is kept
+              raid1-two-failing: the kept member has bad blocks recorded
+              raid10-two-failing: array still takes writes
+              raid10-two-failing: log says the last copy is kept
+              raid10-two-failing: the kept member has bad blocks recorded
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

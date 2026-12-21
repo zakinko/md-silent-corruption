@@ -1,33 +1,26 @@
-# md-silent-corruption
+# md-silent-corruption: raid1/raid10, max_read_errors on the last copy
 
-Patches for Linux md so that a member which returns wrong data without
-reporting an error can be located, and a QEMU test that reproduces such a
-member with dm-flakey.
+Branch `raid1-10-max-read-errors`.  One kernel patch in `patches/`, in
+`git am` order against the commit in `ci/BASE` (mdraid md-7.5).
 
-This came out of a NAS whose four-way RAID1 system partition had one drive
-setting the same bit in every 64 bytes it wrote.  SMART reported the drive
-as healthy and no I/O error was ever logged.  `check` raised the array's
-`mismatch_cnt`, but md had no way to say which of the four copies was the
-odd one out, although three of them agreed.
+A raid1/raid10 read error on the last copy is returned upwards when the
+read completes.  If another member is failed before the error is
+handled, as when two members fail reads at once, the error reaches
+exceed_read_errors() on what is now the last copy, and md_error() then
+sets MD_BROKEN: the array stops taking writes.  The patch keeps such a
+member and records the range as a bad block, as raid5 does.
 
-## Layout
+## Test cases (`ci/guest-test.sh`)
 
-- `patches/` — kernel patches, in `git am` order, against the commit in
-  `ci/BASE`.
-- `ci/` — kernel config fragment, initramfs builder, and the test that runs
-  inside the guest.
-- `.github/workflows/test.yml` — builds the patched kernel and runs the test
-  under QEMU with KVM.
+- raid1-redundant, raid10-redundant: one dm-dust member fails reads at 8
+  places, max_read_errors is 4; the member is failed once past it, as
+  before.
+- raid1-two-failing, raid10-two-failing: both copies fail reads at the
+  same 32 places, max_read_errors is 0, 32 reads at once.  One member is
+  failed; the other is kept with bad blocks, and the array still takes
+  writes.
 
-## Test cases
-
-- four-way mirror, no corruption: every counter stays at zero.
-- four-way mirror, one member corrupting writes: only that member is
-  charged, and the log names it.
-- two-way mirror, one member corrupting writes: both members are charged,
-  since there is no majority.
-- raid5 and raid6, one member (dm-dust) failing reads at a few places
-  that a rewrite clears, with max_read_errors at 4: a check corrects
-  eight such places and the member stays, since only normal reads are
-  counted; normal reads over four keep it, over eight fail it; on a
-  read-only array nothing is rewritten and nothing is counted.
+The `without-fix` leg runs the base unpatched and expects the
+two-failing items about the kept member to fail.  The static job (W=123
+gcc/clang, sparse, smatch, checkpatch --strict --codespell) runs on
+`workflow_dispatch`.

@@ -1,32 +1,34 @@
-From cb6b3e2db32b49360190ddc54359c05be52932ab Mon Sep 17 00:00:00 2001
+From 2f138fdd6222503e9f5cae694c10f23a3c645e78 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 01:53:01 +0900
-Subject: [PATCH] md/raid1,raid10: do not fail the last copy for too many read
- errors
+Subject: [PATCH] md/raid1,raid10: keep the last copy on too many read errors
 
-When a member passes max_read_errors, exceed_read_errors() calls
-md_error() on it.  If the member holds the last copy of some of the
-data, raid1_error() and raid10_error() do not fail it but set
-MD_BROKEN, and from then on every write to the array returns an error,
-even though the array still has a copy of all of it.  The read that
-crossed the threshold is not corrected or recorded either: the member
-is only blocked for that request, which then fails.
+raid1_end_read_request() and raid10_end_read_request() return a read
+error straight up when the member holds the last copy, without retrying
+or counting it.  That is decided when the read completes, but the error
+is handled later by raid1d/raid10d, and another member can be failed in
+between.  When two members fail reads at the same time, the first error
+handled can fail its member for passing max_read_errors, while
+freeze_array() waits for the reads still in flight.  The errors of the
+second member are then handled on what is now the last copy, and
+exceed_read_errors() calls md_error() on it.  raid1_error() and
+raid10_error() do not fail it but set MD_BROKEN, and from then on every
+write to the array returns an error, though the array still has a copy
+of all its data.
 
-raid5 handles the same situation by keeping the member and recording
-the range as a bad block.  Do the same here.  Before failing the
-member, exceed_read_errors() asks, under device_lock, whether the
-error handler would set MD_BROKEN instead, using the same test the
-handler uses, now in raid1_last_in_sync() and raid10_last_in_sync().
-If so, and MD_FAILLAST_DEV is not set, the member is kept and the read
-goes on to fix_read_error(), which reads the range from any copy left
-and rewrites it, or, when there is none, records it as a bad block, as
-it does for read errors below the threshold.  The read then fails only
-for the bad range, and writes keep working.
+raid5 keeps the member in this situation and records the range as a bad
+block.  Do the same here.  Before failing the member,
+exceed_read_errors() asks, under device_lock, whether the error handler
+would set MD_BROKEN instead, using the same test the handler uses, now
+in raid1_last_in_sync() and raid10_last_in_sync().  If so, and
+MD_FAILLAST_DEV is not set, the member is kept and the read goes on to
+fix_read_error(), which reads the range from any copy left and rewrites
+it, or, when there is none, records it as a bad block.  The read then
+fails only for that range, and writes keep working.
 
 This only helps a member with a bad block log that has room.  When the
 block cannot be recorded, rdev_set_badblocks() calls md_error(), and
-the array is marked broken as before.  Members that are not the last
-copy are failed as before.
+the array is marked broken as before.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
