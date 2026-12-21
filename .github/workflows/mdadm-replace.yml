@@ -90,6 +90,8 @@ jobs:
         run: |
           gcc -O2 -static -I fix -o rpl-probe ci/rpl-probe.c -Wl,--unresolved-symbols=ignore-all
           file rpl-probe; sha256sum rpl-probe
+          curl -sSfL -o sm.tgz https://github.com/smartmontools/smartmontools/releases/download/RELEASE_7_4/smartmontools-7.4.tar.gz
+          tar xzf sm.tgz && cd smartmontools-7.4 && ./configure -q LDFLAGS=-static --without-libsystemd --without-libcap-ng >/dev/null && make -j4 smartctl >/dev/null && cp smartctl .. && cd .. && file smartctl
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: rpl-probe, path: rpl-probe, retention-days: 3 }
+        with: { name: rpl-probe, path: "rpl-probe\nsmartctl", retention-days: 3 }
