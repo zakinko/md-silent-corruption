@@ -22,8 +22,10 @@ jobs:
         run: |
           git clone -q https://github.com/md-raid-utilities/mdadm.git base
           git -C base checkout -q 5848962
-          cp -a base fix
-          cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -3
+          cp -a base fix1
+          (cd fix1 && git -c user.name=t -c user.email=t@t am -q ../ci/patches/0001-*.patch && git log --oneline -2)
+          cp -a fix1 fix
+          (cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/0002-*.patch && git log --oneline -3)
       - name: checkpatch
         run: |
           u=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts
@@ -33,37 +35,61 @@ jobs:
         run: |
           X="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wduplicated-cond -Wlogical-op -Wimplicit-fallthrough"
           XC="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wimplicit-fallthrough -Wunreachable-code"
-          for t in base fix; do
+          for t in base fix1 fix; do
             for cc in gcc clang; do
               if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
               make -C $t clean >/dev/null 2>&1 || true
-              objs="config.o mdmonitor.o policy.o"; [ $t = fix ] && objs="$objs replace.o"
+              objs="config.o mdmonitor.o policy.o"; [ $t != base ] && objs="$objs replace.o"
               make -C $t CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|mdmonitor|policy|replace)\.c:[0-9]+:[0-9]+: (warning|error)' | sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' | sort > w-$t-$cc.txt || true
               wc -l w-$t-$cc.txt
             done
           done
-          for cc in gcc clang; do echo "== new $cc warnings (by message)"; comm -13 w-base-$cc.txt w-fix-$cc.txt; done
+          for t in fix1 fix; do for cc in gcc clang; do echo "== new $cc warnings in $t (by message)"; comm -13 w-base-$cc.txt w-$t-$cc.txt; done; done
       - name: sparse-cppcheck
         run: |
-          cd fix
+          for t in fix1 fix; do cd $GITHUB_WORKSPACE/$t; echo "== $t"
           for f in replace.c mdmonitor.c config.c policy.c; do
             sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | grep -E "^$f" || echo "sparse: $f clean"
           done
           cppcheck --enable=warning,style,portability --inline-suppr -q replace.c 2>&1 || true
+          done
       - name: build
         run: |
-          for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
-      - name: test-07monitor-replace
+          for t in base fix1 fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
+      - name: test-07monitor-replace-fix1
         run: |
           sudo modprobe raid456; modinfo scsi_debug | head -3
           systemctl is-active multipathd udisks2 || true
           sudo systemctl stop multipathd.socket multipathd udisks2 2>/dev/null || true
-          d=$PWD/inst
+          d=$PWD/inst-fix1
+          sudo make -C fix1 BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
+          sudo mkdir -p /mnt/t
+          cd fix1 && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
+          set +e
+          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=07monitor-replace --save-logs --logdir=/mnt/t/logs-fix1; rc=$?
+          sudo find /mnt/t/logs-fix1 -type f -exec sh -c 'echo "--- $1"; tail -80 "$1"' _ {} \; 2>/dev/null
+          grep -q SKIPPING /mnt/t/logs-fix1/07monitor-replace.log && { echo "test was skipped"; exit 1; }
+          exit $rc
+      - name: test-07monitor-replace-fix
+        if: always()
+        run: |
+          sudo modprobe raid456; modinfo scsi_debug | head -3
+          systemctl is-active multipathd udisks2 || true
+          sudo systemctl stop multipathd.socket multipathd udisks2 2>/dev/null || true
+          d=$PWD/inst-fix
           sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
           sudo mkdir -p /mnt/t
           cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
           set +e
-          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=07monitor-replace --save-logs --logdir=/mnt/t/logs; rc=$?
-          sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -80 "$1"' _ {} \; 2>/dev/null
-          grep -q SKIPPING /mnt/t/logs/07monitor-replace.log && { echo "test was skipped"; exit 1; }
+          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=07monitor-replace --save-logs --logdir=/mnt/t/logs-fix; rc=$?
+          sudo find /mnt/t/logs-fix -type f -exec sh -c 'echo "--- $1"; tail -80 "$1"' _ {} \; 2>/dev/null
+          grep -q SKIPPING /mnt/t/logs-fix/07monitor-replace.log && { echo "test was skipped"; exit 1; }
           exit $rc
+      - name: probe
+        if: always()
+        run: |
+          gcc -O2 -static -I fix -o rpl-probe ci/rpl-probe.c -Wl,--unresolved-symbols=ignore-all
+          file rpl-probe; sha256sum rpl-probe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: rpl-probe, path: rpl-probe, retention-days: 3 }
