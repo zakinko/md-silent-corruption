@@ -1,0 +1,51 @@
+/* Unit checks of replace.c's decoders on hand-made buffers. */
+#include "replace.c"
+
+static int fails;
+
+static void expect(const char *what, int got, int want)
+{
+	printf("%-40s %2d %s\n", what, got, got == want ? "ok" : "FAIL");
+	if (got != want)
+		fails++;
+}
+
+static int ie(unsigned char asc, unsigned char ascq)
+{
+	unsigned char b[LOG_BUF_LEN] = { LOG_PAGE_IE, 0, 0, 8, 0, 0, 3, 4, asc, ascq };
+
+	return ie_page_failing(b);
+}
+
+static int desc(unsigned char mid, unsigned char high)
+{
+	unsigned char s[RPL_SENSE_LEN] = { 0x72 };
+
+	s[8] = 0x09; s[9] = 12;
+	s[8 + 9] = mid; s[8 + 11] = high;
+	return ata_status_from_sense(s);
+}
+
+static int fixed(unsigned char mid, unsigned char high, unsigned char ascq)
+{
+	unsigned char s[RPL_SENSE_LEN] = { 0x70 };
+
+	s[12] = 0; s[13] = ascq;
+	s[10] = mid; s[11] = high;
+	return ata_status_from_sense(s);
+}
+
+int main(void)
+{
+	expect("IE 00/00 none", ie(0x00, 0x00), 0);
+	expect("IE 0B/01 temperature warning", ie(0x0b, 0x01), 0);
+	expect("IE 5D/FF failure prediction (test)", ie(0x5d, 0xff), 1);
+	expect("IE 5D/10 failure prediction", ie(0x5d, 0x10), 1);
+	expect("desc 4F/C2 good", desc(0x4f, 0xc2), 0);
+	expect("desc F4/2C failing", desc(0xf4, 0x2c), 1);
+	expect("desc other", desc(0x00, 0x00), -1);
+	expect("fixed 4F/C2 good", fixed(0x4f, 0xc2, 0x1d), 0);
+	expect("fixed F4/2C failing", fixed(0xf4, 0x2c, 0x1d), 1);
+	expect("fixed without 00/1D", fixed(0xf4, 0x2c, 0x00), -1);
+	return fails != 0;
+}

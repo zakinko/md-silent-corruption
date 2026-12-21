@@ -85,13 +85,8 @@ jobs:
           sudo find /mnt/t/logs-fix -type f -exec sh -c 'echo "--- $1"; tail -80 "$1"' _ {} \; 2>/dev/null
           grep -q SKIPPING /mnt/t/logs-fix/07monitor-replace.log && { echo "test was skipped"; exit 1; }
           exit $rc
-      - name: probe
+      - name: unit
         if: always()
         run: |
-          gcc -O2 -static -DNO_COROSYNC -DNO_DLM -I fix -o rpl-probe ci/rpl-probe.c -Wl,--unresolved-symbols=ignore-all
-          file rpl-probe; sha256sum rpl-probe
-          curl -sSfL -o sm.tgz https://github.com/smartmontools/smartmontools/releases/download/RELEASE_7_4/smartmontools-7.4.tar.gz
-          tar xzf sm.tgz && cd smartmontools-7.4 && ./configure -q LDFLAGS=-static --without-libsystemd --without-libcap-ng >/dev/null && make -j4 smartctl >/dev/null && cp smartctl .. && cd .. && file smartctl
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: rpl-probe, path: "rpl-probe\nsmartctl", retention-days: 3 }
+          gcc -O2 -DNO_COROSYNC -DNO_DLM -I fix -o rpl-unit ci/rpl-unit.c -Wl,--unresolved-symbols=ignore-all
+          ./rpl-unit
