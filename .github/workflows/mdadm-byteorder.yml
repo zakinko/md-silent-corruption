@@ -1,0 +1,68 @@
+name: mdadm-byteorder
+on:
+  push:
+    branches: [mdadm-byteorder-ci]
+concurrency:
+  group: mbo-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: deps
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends make gcc clang libudev-dev sparse cppcheck perl
+      - name: trees
+        run: |
+          git clone -q https://github.com/md-raid-utilities/mdadm.git base
+          git -C base checkout -q 5848962
+          git -C base log -1 --oneline
+          cp -a base fix
+          cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -4
+      - name: checkpatch
+        run: |
+          curl -sSfL -o checkpatch.pl https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/checkpatch.pl
+          curl -sSfL -o spelling.txt https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/spelling.txt
+          curl -sSfL -o const_structs.checkpatch https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/const_structs.checkpatch
+          cat fix/.github/tools/.checkpatch.conf || true
+          for p in ci/patches/*.patch; do echo "== $p"; perl checkpatch.pl --no-tree --strict --show-types $p || true; done
+      - name: strict-warnings
+        run: |
+          X="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wduplicated-cond -Wlogical-op -Wimplicit-fallthrough"
+          XC="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wimplicit-fallthrough -Wunreachable-code"
+          for t in base fix; do
+            for cc in gcc clang; do
+              if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
+              make -C $t clean >/dev/null 2>&1 || true
+              make -C $t -j4 CC=$cc CWFLAGS="$f" mdadm.o 2>&1 | grep -E 'mdadm\.c:[0-9]+:[0-9]+: (warning|error)' | sed -E 's/mdadm\.c:[0-9]+:[0-9]+:/mdadm.c:/' | sort > w-$t-$cc.txt || true
+              wc -l w-$t-$cc.txt
+            done
+          done
+          for cc in gcc clang; do echo "== new $cc warnings in mdadm.c (by message)"; comm -13 w-base-$cc.txt w-fix-$cc.txt; done
+          make -C fix clean >/dev/null; make -C fix -j4 CC=clang CWFLAGS="$XC" mdadm.o 2>&1 | grep -A3 -E 'mdadm\.c:8(4[0-9]|5[0-9]):' || echo "no warnings on lines 840-859 (clang)"
+          make -C fix clean >/dev/null; make -C fix -j4 CC=gcc CWFLAGS="$X" mdadm.o 2>&1 | grep -A3 -E 'mdadm\.c:8(4[0-9]|5[0-9]):' || echo "no warnings on lines 840-859 (gcc)"
+      - name: sparse-cppcheck
+        run: |
+          cd fix
+          sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS mdadm.c 2>&1 | grep -E 'mdadm\.c:8(4[0-9]|5[0-9]):' || echo "sparse: nothing on lines 840-859"
+          cppcheck --enable=warning,style,portability --inline-suppr -q mdadm.c 2>&1 | grep -E 'mdadm\.c:8(4[0-9]|5[0-9]):' || echo "cppcheck: nothing on lines 840-859"
+      - name: default-build
+        run: |
+          for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all swap_super; done
+      - name: test-04r5swap
+        run: |
+          sudo modprobe raid456 || true
+          run() {
+            t=$1; d=$PWD/inst-$t
+            sudo make -C $t BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
+            sudo install -D -m 755 $t/swap_super $d/usr/sbin/swap_super
+            sudo mkdir -p /mnt/tmp-$t
+            ( cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/tmp-'$t',' test && sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=04r5swap --save-logs --logdir=/mnt/tmp-$t/logs ) && echo "RESULT $t succeeded" || echo "RESULT $t FAILED"
+            sudo sh -c "tail -30 /mnt/tmp-$t/logs/* 2>/dev/null" | tail -40
+          }
+          run fix
+          run base

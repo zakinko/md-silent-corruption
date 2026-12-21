@@ -1,0 +1,60 @@
+From 85e5815dddb05d15450acc5ec0ecf1e7095d8e5d Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 15 Dec 2026 22:20:12 +0900
+Subject: [PATCH 2/3] tests/04r5swap: check more of what --update=byteorder
+ does
+
+The test only checked that a recovery started after assembling with
+--update=byteorder.  When swap_super is not found next to mdadm
+nothing is swapped and the test still passes, with or without a
+working --update=byteorder.
+
+Fail if swap_super is missing, as 19raid6auto-repair does for
+raid6check.  Also check that the swapped superblocks are not assembled
+without the option, that the data on the array is unchanged, and that
+the array assembles again without the option afterwards, which shows
+the superblocks were written back in host byte order.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ tests/04r5swap | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/tests/04r5swap b/tests/04r5swap
+index e5f76ea8..41f90ff7 100644
+--- a/tests/04r5swap
++++ b/tests/04r5swap
+@@ -1,7 +1,12 @@
+ 
+ # make a raid5 array, byte swap the superblocks, then assemble...
+ 
++[[ -x "$dir/swap_super" ]] ||
++    die "swap_super is missing or not executable: $dir/swap_super"
++
+ mdadm -CR $md0 -e 0.90 -l5 -n4 $dev0 $dev1 $dev2 $dev3
++dd if=/dev/urandom of=$md0 bs=1M count=4
++sum=$(dd if=$md0 bs=1M count=4 | sha1sum)
+ sleep 6
+ mdadm -S $md0
+ 
+@@ -12,7 +17,17 @@ done
+ mdadm -E --metadata=0.swap  $dev1  > $targetdir/d1s
+ diff -u $targetdir/d1 $targetdir/d1s
+ 
++mdadm --assemble $md0 $dev0 $dev1 $dev2 $dev3 &&
++	die "byte-swapped superblocks assembled without --update=byteorder"
++
+ mdadm --assemble --update=byteorder $md0 $dev0 $dev1 $dev2 $dev3
+ sleep 3
+ check recovery
++[ "$(dd if=$md0 bs=1M count=4 | sha1sum)" = "$sum" ] ||
++	die "data changed after --update=byteorder"
++mdadm -S $md0
++
++# the superblocks are now in host byte order
++mdadm --assemble $md0 $dev0 $dev1 $dev2 $dev3
++check raid5
+ mdadm -S $md0
+-- 
+2.54.0 (Apple Git-157)
+
