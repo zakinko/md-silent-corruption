@@ -1,0 +1,79 @@
+From e5dd6d13e946bc49ea644e266e06085ae8f99732 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 04:12:33 +0900
+Subject: [PATCH] md/raid5: name the array blocks lost when recovery cannot
+ rebuild a stripe
+
+When a member fails while the array is already degraded as far as it
+can be, or a read error hits a member during recovery, recovery cannot
+rebuild that stripe.  handle_failed_sync() then records a bad block on
+the member being rebuilt and carries on, and the member that could not
+be read keeps the bad block raid5_end_read_request() gave it.  Reads of
+the stripe's lost data blocks fail from then on, which is what a
+hardware RAID controller calls a puncture.
+
+Nothing says which part of the array was lost.  The only message is
+"read error not correctable" with the sector on the member that failed
+to read, and the bad block lists in sysfs are per member too; turning
+either into a file system block needs the array geometry.  raid1 logs
+"unrecoverable I/O read error for block" with the array sector when
+recovery finds a block it cannot read from any mirror, and raid10 logs
+"cannot recovery sector".
+
+Log the array sector of each data block in the stripe that recovery
+could not rebuild, with the same text as raid1, once the bad blocks are
+recorded.  Parity blocks are not named, as nothing above the array
+reads them.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid5.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 29d4f57e4b54..55e0587179bf 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -3734,6 +3734,28 @@ handle_failed_stripe(struct r5conf *conf, struct stripe_head *sh,
+ 			md_wakeup_thread(conf->mddev->thread);
+ }
+ 
++/*
++ * Recovery could not rebuild this stripe: the data blocks of the members
++ * that are not in sync can no longer be read, and have been recorded as
++ * bad blocks so that reads of them fail.  Name them by array sector, as
++ * raid1 does for a block it cannot read from any mirror, so that what
++ * was lost can be found.
++ */
++static void raid5_report_lost_blocks(struct r5conf *conf,
++				     struct stripe_head *sh)
++{
++	int i;
++
++	for (i = 0; i < sh->disks; i++) {
++		if (i == sh->pd_idx || i == sh->qd_idx ||
++		    test_bit(R5_Insync, &sh->dev[i].flags))
++			continue;
++		pr_crit_ratelimited("md/raid:%s: unrecoverable I/O read error for block %llu\n",
++				    mdname(conf->mddev),
++				    (unsigned long long)sh->dev[i].sector);
++	}
++}
++
+ static void
+ handle_failed_sync(struct r5conf *conf, struct stripe_head *sh,
+ 		   struct stripe_head_state *s)
+@@ -3776,6 +3798,8 @@ handle_failed_sync(struct r5conf *conf, struct stripe_head *sh,
+ 						   RAID5_STRIPE_SECTORS(conf), 0))
+ 				abort = 1;
+ 		}
++		if (!abort)
++			raid5_report_lost_blocks(conf, sh);
+ 	}
+ 	md_done_sync(conf->mddev, RAID5_STRIPE_SECTORS(conf));
+ 
+
+base-commit: e6a5c9f5756f762a884d847f8a38ca8dd7ed7ab4
+-- 
+2.54.0 (Apple Git-157)
+

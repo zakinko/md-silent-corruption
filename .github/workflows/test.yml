@@ -31,15 +31,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: all-patches
+          - name: with-patch
             patches: '*'
             expect_fail: ''
-          # without the repair patches, repair copies from the bad first
-          # member and writes stale pages over a known bad block; the
-          # test has to catch both
-          - name: without-repair-fix
-            patches: '0001-*'
-            expect_fail: four-way-first-bad-repair three-way-first-bad-repair two-way-badblock-repair
+          # without the patch nothing names the lost blocks; the test
+          # has to catch that
+          - name: without-patch
+            patches: ''
+            expect_fail: raid5-recovery-puncture
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -74,6 +73,7 @@ jobs:
       - name: Apply patches
         run: |
           cd linux
+          [ -n "${{ matrix.patches }}" ] || { echo "no patches"; exit 0; }
           set -- ../patches/${{ matrix.patches }}.patch
           git -c user.name=ci -c user.email=ci@localhost am -q "$@"
           git log --oneline -n $#

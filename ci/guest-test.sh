@@ -2,55 +2,14 @@
 # Runs inside the QEMU guest as part of /init.  Four virtio disks,
 # /dev/vda../dev/vdd, each starting out zeroed.
 #
-# A dm-flakey device stands in for a drive that writes wrong data without
-# reporting an error: while "bad" it replaces byte 22 of every write with
-# 0x40, which on zeroed data sets bit 6, much like the drive this was
-# found on.  The array is created and the check is run with the device
-# passing writes through unchanged, so that only data, not the md
-# superblock, is corrupted.
+# A degraded raid5 (three of four members) is rebuilt onto a fourth disk
+# while one of the three cannot read a few sectors: dm-dust stands in for
+# a drive with unreadable sectors.  Recovery cannot rebuild those stripes;
+# md records bad blocks and carries on.  The test checks that recovery
+# finishes, that reads of the lost blocks fail, that other reads succeed,
+# and that the log names the lost blocks by array sector.
 
 fails=0
-SECTORS=$(cat /sys/block/vdd/size)
-
-dm_table() {	# name dev mode
-	if [ "$3" = bad ]; then
-		echo "0 $SECTORS flakey $2 0 0 86400 5 corrupt_bio_byte 22 w 64 0"
-	else
-		echo "0 $SECTORS linear $2 0"
-	fi
-}
-
-# There is no udev in the guest: do not wait for it, and find the node
-# through sysfs instead of /dev/mapper.
-dm_set() {	# name dev mode
-	dm_table "$1" "$2" "$3" | dmsetup reload --noudevsync "$1" &&
-		dmsetup resume --noudevsync "$1"
-}
-
-dm_node() {	# name -> dm-N
-	for d in /sys/block/dm-*; do
-		[ "$(cat $d/dm/name)" = "$1" ] && { echo "${d##*/}"; return; }
-	done
-}
-
-check_array() {	# md [action]
-	action=${2:-check}
-	echo $action > /sys/block/$1/md/sync_action
-	sleep 1
-	n=0
-	while [ "$(cat /sys/block/$1/md/sync_action)" != idle ]; do
-		n=$((n + 1))
-		[ $n -gt 300 ] && { echo "TIMEOUT waiting for check on $1"; return 1; }
-		sleep 1
-	done
-	# it ran: last_sync_action says so, not just "idle"
-	[ "$(cat /sys/block/$1/md/last_sync_action)" = $action ] ||
-		{ echo "$action did not run on $1"; return 1; }
-}
-
-dev_cnt() {	# md member-name
-	cat /sys/block/$1/md/dev-$2/mismatch_cnt
-}
 
 expect() {	# description condition-result
 	if [ "$2" = 0 ]; then
@@ -61,179 +20,90 @@ expect() {	# description condition-result
 	fi
 }
 
-member_sum() {	# md member-name: md5 of the 16 MiB written, read from the member
-	off=$(cat /sys/block/$1/md/dev-$2/offset)
-	dd if=/dev/$2 bs=512 skip=$off count=32768 2>/dev/null | md5sum | cut -d" " -f1
+dm_node() {	# name -> dm-N
+	for d in /sys/block/dm-*; do
+		[ "$(cat $d/dm/name)" = "$1" ] && { echo "${d##*/}"; return; }
+	done
 }
 
-poke() {	# md member-name disk byte: set byte 22 of each 64 KiB to <byte>
-	off=$(cat /sys/block/$1/md/dev-$2/offset)
-	i=0
-	while [ $i -lt 256 ]; do
-		printf "\\$4" | dd of=$3 bs=1 count=1 conv=notrunc \
-			seek=$((off * 512 + i * 65536 + 22)) 2>/dev/null
-		i=$((i + 1))
+wait_idle() {	# md
+	n=0
+	while [ "$(cat /sys/block/$1/md/sync_action)" != idle ]; do
+		n=$((n + 1))
+		[ $n -gt 300 ] && { echo "TIMEOUT waiting for $1"; return 1; }
+		sleep 1
 	done
+}
+
+puncture_case() {
+	name=raid5-recovery-puncture
+	echo "=== $name"
+	size=$(cat /sys/block/vda/size)
+	dmsetup create --noudevsync dust --table "0 $size dust /dev/vda 0 512"
+	dust=$(dm_node dust)
+	mdadm --create /dev/md0 --run --quiet --level=5 --raid-devices=4 \
+		--metadata=1.2 --bitmap=none --chunk=64 \
+		/dev/$dust /dev/vdb /dev/vdc missing || {
+		expect "$name: create array" 1; return; }
+	# 16 MiB of a non-zero pattern, so that a block read back as zeroes
+	# would not pass for the data
+	yes md-raid5-puncture | head -c 16777216 | dd of=/dev/md0 bs=64k oflag=direct 2>/dev/null
 	sync
 	echo 3 > /proc/sys/vm/drop_caches
-}
 
-log_lines() {	# md [member-name]: per-device mismatch lines logged
-	dmesg | grep -c "md/raid1:$1: ${2:-[^ ]*}: mismatch at sector"
-}
-
-wipe() {
-	for d in "$@"; do
-		dd if=/dev/zero of=$d bs=1M count=8 2>/dev/null
-		mdadm --zero-superblock $d 2>/dev/null
+	# three unreadable sectors, 1, 2 and 3 MiB into the member's data
+	off=$(cat /sys/block/md0/md/dev-$dust/offset)
+	for m in 1 2 3; do
+		dmsetup message --noudevsync dust 0 addbadblock $((off + m * 2048))
 	done
-}
-
-run_case() {	# name ndisks corrupt(yes|no|abc)
-	name=$1 ndisks=$2 corrupt=$3
-	echo "=== $name"
-	dmsetup create --noudevsync bad --table "$(dm_table bad /dev/vdd good)"
-	bad=$(dm_node bad)
-	case $ndisks in
-	4f) members="/dev/$bad /dev/vda /dev/vdb /dev/vdc"; ndisks=4 ;;
-	3f) members="/dev/$bad /dev/vda /dev/vdb"; ndisks=3 ;;
-	4) members="/dev/vda /dev/vdb /dev/vdc /dev/$bad" ;;
-	2) members="/dev/vda /dev/$bad" ;;
-	esac
-	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=$ndisks \
-		--metadata=1.2 --bitmap=none --assume-clean $members || {
-		expect "$name: create array" 1; dmsetup remove --noudevsync bad; return; }
-
-	[ "$corrupt" = yes ] && dm_set bad /dev/vdd bad
-	dd if=/dev/zero of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
-	sync
-	[ "$corrupt" = yes ] && dm_set bad /dev/vdd good
-	if [ "$corrupt" = abc ]; then
-		# copies B A A C: the largest group is two of four, not more
-		# than half, so repair has to keep the first copy as it is
-		poke md0 vda /dev/vda 102
-		poke md0 $bad /dev/vdd 103
-	fi
-
-	case "$name" in
-	*-repair)
-		want=$(dd if=/dev/zero bs=512 count=32768 2>/dev/null | md5sum | cut -d" " -f1)
-		[ "$corrupt" = abc ] && want=$(member_sum md0 vda)
-		if check_array md0 repair && check_array md0 check; then
-			after=$(cat /sys/block/md0/md/mismatch_cnt)
-			echo "mismatch_cnt after repair=$after"
-			same=0
-			for m in /sys/block/md0/md/dev-*; do
-				d=${m##*/dev-}
-				sum=$(member_sum md0 $d)
-				echo "  $d data md5=$sum"
-				[ "$sum" = "$want" ] || same=1
-			done
-			expect "$name: check after repair finds nothing" $([ "$after" -eq 0 ]; echo $?)
-			if [ "$corrupt" = abc ]; then
-				expect "$name: every member holds the first copy" $same
-			else
-				expect "$name: every member holds the correct data" $same
-			fi
-		else
-			expect "$name: repair and check complete" 1
-		fi
-		;;
-	*)
-		if check_array md0; then
-			total=$(cat /sys/block/md0/md/mismatch_cnt)
-			echo "array mismatch_cnt=$total"
-			for m in /sys/block/md0/md/dev-*; do
-				echo "  ${m##*/} mismatch_cnt=$(cat $m/mismatch_cnt)"
-			done
-			badcnt=$(dev_cnt md0 $bad)
-			others=0
-			for m in /sys/block/md0/md/dev-*; do
-				[ "${m##*/}" = "dev-$bad" ] && continue
-				others=$((others + $(cat $m/mismatch_cnt)))
-			done
-			case "$name" in
-			four-way-one-bad)
-				expect "$name: array count is non-zero" $([ "$total" -gt 0 ]; echo $?)
-				expect "$name: bad member is charged" $([ "$badcnt" -gt 0 ]; echo $?)
-				expect "$name: good members are not charged" $([ "$others" -eq 0 ]; echo $?)
-				expect "$name: log names the bad member once" \
-					$([ "$(log_lines md0 $bad)" -eq 1 ]; echo $?)
-				expect "$name: log names no other member" \
-					$([ "$(log_lines md0)" -eq 1 ]; echo $?)
-				expect "$name: log points at mismatch_cnt" \
-					$(dmesg | grep -q "counted in dev-$bad/mismatch_cnt"; echo $?)
-				;;
-			two-way-one-bad)
-				expect "$name: bad member is charged" $([ "$badcnt" -gt 0 ]; echo $?)
-				expect "$name: the other member is charged too" $([ "$others" -gt 0 ]; echo $?)
-				expect "$name: log says it cannot tell" \
-					$(dmesg | grep -q "cannot tell which copy is correct"; echo $?)
-				expect "$name: log has one line for each member" \
-					$([ "$(log_lines md0 $bad)" -eq 1 ] &&
-					 [ "$(log_lines md0)" -eq 2 ]; echo $?)
-				;;
-			four-way-clean)
-				expect "$name: array count is zero" $([ "$total" -eq 0 ]; echo $?)
-				expect "$name: no member is charged" $([ "$((badcnt + others))" -eq 0 ]; echo $?)
-				;;
-			esac
-		else
-			expect "$name: check completes" 1
-		fi
-		;;
-	esac
-	echo "--- md/raid1 log (last 3)"
-	dmesg | grep "md/raid1:md0" | tail -3
-	mdadm --stop /dev/md0 >/dev/null 2>&1
-	dmsetup remove --noudevsync bad
-	wipe /dev/vda /dev/vdb /dev/vdc /dev/vdd
+	dmsetup message --noudevsync dust 0 enable
 	dmesg -c >/dev/null
-}
 
-badblock_case() {	# name
-	# An In_sync member with a known bad block is not read by repair
-	# but written, to clear the bad block.  The write has to carry the
-	# data of the range, not whatever the bio's pages last held.
-	name=$1
-	echo "=== $name"
-	mdadm --create /dev/md0 --run --quiet --level=1 --raid-devices=2 \
-		--metadata=1.2 --bitmap=none --assume-clean /dev/vda /dev/vdb || {
-		expect "$name: create array" 1; return; }
-	dd if=/dev/urandom of=/dev/md0 bs=64k count=256 oflag=direct 2>/dev/null
-	sync
-	want=$(dd if=/dev/md0 bs=512 count=32768 iflag=direct 2>/dev/null | md5sum | cut -d" " -f1)
-	# bad_blocks takes sectors of the member, data_offset included
-	off=$(cat /sys/block/md0/md/dev-vdb/offset)
-	echo "$((off + 8192)) 8" > /sys/block/md0/md/dev-vdb/bad_blocks
-	echo "bad_blocks vdb: $(cat /sys/block/md0/md/dev-vdb/bad_blocks)"
-	if check_array md0 repair; then
-		left=$(cat /sys/block/md0/md/dev-vdb/bad_blocks)
-		same=0
-		for d in vda vdb; do
-			sum=$(member_sum md0 $d)
-			echo "  $d data md5=$sum"
-			[ "$sum" = "$want" ] || same=1
-		done
-		expect "$name: bad block is cleared" $([ -z "$left" ]; echo $?)
-		expect "$name: every member holds the correct data" $same
-	else
-		expect "$name: repair completes" 1
-	fi
+	mdadm /dev/md0 --add /dev/vdd >/dev/null
+	sleep 1
+	wait_idle md0
+	cat /proc/mdstat
+	deg=$(cat /sys/block/md0/md/degraded)
+	expect "$name: recovery finishes and the array is not degraded" $([ "$deg" = 0 ]; echo $?)
+	bb=$(cat /sys/block/md0/md/dev-vdd/bad_blocks)
+	echo "  vdd bad_blocks: $bb"
+	expect "$name: bad blocks recorded on the rebuilt member" $([ -n "$bb" ]; echo $?)
+
+	dmesg | grep 'md/raid:md0' | head -20
+	blocks=$(dmesg | sed -n 's/.*md\/raid:md0: unrecoverable I\/O read error for block \([0-9]*\)$/\1/p' | sort -un)
+	echo "  named blocks: $(echo $blocks)"
+	expect "$name: the log names the lost blocks" $([ -n "$blocks" ]; echo $?)
+
+	# every named block must fail to read; a block named that reads
+	# back would be a wrong name
+	bad_read=0
+	for b in $blocks; do
+		dd if=/dev/md0 of=/dev/null bs=512 skip=$b count=8 iflag=direct 2>/dev/null &&
+			{ echo "  block $b reads back"; bad_read=1; }
+	done
+	expect "$name: every named block fails to read" $bad_read
+	# the start of the array was not touched and must read
+	dd if=/dev/md0 of=/dev/null bs=64k count=8 iflag=direct 2>/dev/null
+	expect "$name: other blocks still read" $?
+	# without names, find a lost block by reading: there has to be one
+	lost=0
+	i=0
+	while [ $i -lt 4096 ]; do
+		dd if=/dev/md0 of=/dev/null bs=4096 skip=$i count=1 iflag=direct 2>/dev/null || lost=$((lost + 1))
+		i=$((i + 1))
+	done
+	echo "  4 KiB blocks of the first 16 MiB that fail to read: $lost"
+	expect "$name: some blocks were lost" $([ $lost -gt 0 ]; echo $?)
+	# each lost 4 KiB block is named exactly once
+	expect "$name: as many blocks named as fail to read" \
+		$([ "$(echo $blocks | wc -w)" = $lost ]; echo $?)
+
 	mdadm --stop /dev/md0 >/dev/null 2>&1
-	wipe /dev/vda /dev/vdb
-	dmesg -c >/dev/null
+	dmsetup remove --noudevsync dust
 }
 
 dmesg -c >/dev/null
-# negative control first: a clean array must report nothing
-run_case four-way-clean 4 no
-run_case four-way-one-bad 4 yes
-run_case two-way-one-bad 2 yes
-run_case four-way-first-bad-repair 4f yes
-run_case three-way-first-bad-repair 3f yes
-run_case four-way-no-majority-repair 4 abc
-badblock_case two-way-badblock-repair
+puncture_case
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
