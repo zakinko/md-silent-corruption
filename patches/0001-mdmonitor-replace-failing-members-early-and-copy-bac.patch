@@ -1,4 +1,4 @@
-From 6b0d1def66f880be991dfaccf68b97c1ae9fd953 Mon Sep 17 00:00:00 2001
+From ef211416e446f1fed7df97907bfbb706d4002f3f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:05:58 +0900
 Subject: [PATCH] mdmonitor: replace failing members early and copy back
@@ -57,7 +57,7 @@ index df6ca60b..b0b70892 100644
         super-mbr.o super-gpt.o \
         restripe.o sysfs.o sha1.o mapfile.o crc32.o msg.o xmalloc.o \
 diff --git a/config.c b/config.c
-index 2556ce5a..3610ecd8 100644
+index 2556ce5a..033f9ebd 100644
 --- a/config.c
 +++ b/config.c
 @@ -85,7 +85,8 @@ char DefaultAltConfDir[] = CONFFILE2 ".d";
@@ -65,8 +65,8 @@ index 2556ce5a..3610ecd8 100644
  enum linetype { Devices, Array, Mailaddr, Mailfrom, Program, CreateDev,
  		Homehost, HomeCluster, AutoMode, Policy, PartPolicy, Sysfs,
 -		MonitorDelay, EncryptionNoVerify, Probing, ImsmDisableOrom, LTEnd };
-+		MonitorDelay, EncryptionNoVerify, Probing, ImsmDisableOrom, Replace,
-+		LTEnd };
++		MonitorDelay, EncryptionNoVerify, Probing, ImsmDisableOrom,
++		ReplaceLine, LTEnd };
  char *keywords[] = {
  	[Devices]  = "devices",
  	[Array]    = "array",
@@ -74,7 +74,7 @@ index 2556ce5a..3610ecd8 100644
  	[EncryptionNoVerify] = "ENCRYPTION_NO_VERIFY",
  	[Probing] = "probing",
  	[ImsmDisableOrom] = "IMSM_DISABLE_OROM",
-+	[Replace] = "replace",
++	[ReplaceLine] = "replace",
  	[LTEnd]    = NULL
  };
  
@@ -128,7 +128,7 @@ index 2556ce5a..3610ecd8 100644
  		case MonitorDelay:
  			monitordelayline(line);
  			break;
-+		case Replace:
++		case ReplaceLine:
 +			replaceline(line);
 +			break;
  		case EncryptionNoVerify:
