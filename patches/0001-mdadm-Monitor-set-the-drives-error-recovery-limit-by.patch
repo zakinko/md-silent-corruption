@@ -1,4 +1,4 @@
-From f0310a3014db0c63cff0bdf307b899815b79add5 Mon Sep 17 00:00:00 2001
+From 15c4ff6351480459b6a395d77ccab621faffa181 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -36,8 +36,8 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in |  44 ++++++
  mdadm.h             |  16 +++
  mdmonitor.c         |  48 ++++++-
- tests/07monitor-erc |  64 +++++++++
- 7 files changed, 565 insertions(+), 3 deletions(-)
+ tests/07monitor-erc |  65 +++++++++
+ 7 files changed, 566 insertions(+), 3 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -664,10 +664,10 @@ index 4a70986..1bccb4d 100644
  	if (fd >= 0)
 diff --git a/tests/07monitor-erc b/tests/07monitor-erc
 new file mode 100644
-index 0000000..f0272f3
+index 0000000..7a734f1
 --- /dev/null
 +++ b/tests/07monitor-erc
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,65 @@
 +# The ERC line: the monitor sets the member drives' command timer, and
 +# their recovery limit where the drive has one, according to whether the
 +# array still has redundancy.  scsi_debug gives SCSI disks whose timer can
@@ -705,7 +705,8 @@ index 0000000..f0272f3
 +echo "ERC optimal=70 degraded=0 optimal-timeout=40 degraded-timeout=180" > $conf
 +for d in $sd; do echo 45 > /sys/block/$d/device/timeout; done
 +
-+mdadm -CR $md0 -l5 -n4 --assume-clean $s0 $s1 $s2 $s3
++mdadm -CR $md0 -l5 -n4 --assume-clean $s0 $s1 $s2 $s3 ||
++	die "cannot create the array on scsi_debug disks"
 +skipdev=
 +mdadm --monitor --oneshot --scan --config=$conf
 +expect_timers 40

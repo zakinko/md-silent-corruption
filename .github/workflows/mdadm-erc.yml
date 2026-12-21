@@ -56,6 +56,8 @@ jobs:
       - name: test-07monitor-erc
         run: |
           sudo modprobe raid456; modinfo scsi_debug | head -3
+          systemctl is-active multipathd udisks2 || true
+          sudo systemctl stop multipathd.socket multipathd udisks2 2>/dev/null || true
           d=$PWD/inst
           sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
           sudo mkdir -p /mnt/t
