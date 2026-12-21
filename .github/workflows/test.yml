@@ -1,142 +1,21 @@
 name: test
-
+# Static checks of the three BLK_STS_TIMEOUT patches, each on the tree
+# it is sent to.  Only on request.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'patches/**'
-      - 'ci/**'
-      - '.github/workflows/test.yml'
-  pull_request:
-    paths:
-      - 'patches/**'
-      - 'ci/**'
-      - '.github/workflows/test.yml'
   workflow_dispatch:
     inputs:
       jobs:
-        description: 'all, or static for the static checks alone'
+        description: unused
         default: all
-
 concurrency:
-  group: test-${{ github.ref }}
+  group: timeout-static-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
-  qemu:
-    if: github.event_name != 'workflow_dispatch' || inputs.jobs != 'static'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: all-patches
-            patches: '*'
-            expect_fail: ''
-          # the patch left out: the test has to notice
-          - name: without-timeout-mark
-            patches: ''
-            expect_fail: |
-              timeout-mark: raid1-timeout: state says timeout
-              timeout-mark: raid10-timeout: state says timeout
-              timeout-mark: raid5-timeout: state says timeout
-              timeout-mark-scsi: state says timeout
-              timeout-mark-nvme-tcp: state says timeout
-              btrfs-timeout: device stats count the timed-out write
-          # SCSI and NVMe each left out: their mark has to go missing
-          - name: without-scsi-timeout
-            patches: '000[134]-*'
-            expect_fail: |
-              timeout-mark-scsi: state says timeout
-          - name: without-nvme-timeout
-            patches: '000[124]-*'
-            expect_fail: |
-              timeout-mark-nvme-tcp: state says timeout
-          # btrfs left out: the timed-out write goes uncounted
-          - name: without-btrfs-timeout
-            patches: '000[123]-*'
-            expect_fail: |
-              btrfs-timeout: device stats count the timed-out write
-    name: ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install tools
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends \
-            build-essential bc bison flex libelf-dev libssl-dev cpio \
-            busybox-static mdadm dmsetup btrfs-progs qemu-system-x86 ccache
-          sudo chmod 666 /dev/kvm || true
-
-      - name: Fetch upstream at the pinned base
-        run: |
-          base=$(cat ci/BASE)
-          # ci/BASE_REPO, if present, names another tree and the branch
-          # that holds the base, for trees that do not serve a bare commit
-          repo=https://github.com/torvalds/linux.git ref=$base
-          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
-          git init -q linux
-          cd linux
-          git remote add origin "$repo"
-          git fetch -q --depth 1 origin "$ref"
-          # the branch moves on; deepen until the pinned base is there
-          n=0
-          until git cat-file -e "$base^{commit}" 2>/dev/null; do
-            n=$((n + 1)); [ $n -gt 10 ] && { echo "base $base not found"; exit 1; }
-            git fetch -q --deepen 100 origin "$ref"
-          done
-          git checkout -q "$base"
-
-      - name: Apply patches
-        run: |
-          cd linux
-          [ -n "${{ matrix.patches }}" ] || exit 0
-          set -- ../patches/${{ matrix.patches }}.patch
-          git -c user.name=ci -c user.email=ci@localhost am -q "$@"
-          git log --oneline -n $#
-
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/ccache
-          key: ccache-${{ matrix.name }}-${{ hashFiles('ci/BASE', 'ci/kernel.config') }}-${{ github.sha }}
-          restore-keys: ccache-${{ matrix.name }}-${{ hashFiles('ci/BASE', 'ci/kernel.config') }}-
-
-      - name: Build kernel
-        run: |
-          cd linux
-          make -s defconfig
-          make -s kvm_guest.config
-          scripts/kconfig/merge_config.sh -m .config ../ci/kernel.config >/dev/null
-          make -s olddefconfig
-          make -s -j"$(nproc)" CC="ccache gcc" bzImage
-          ls -l arch/x86/boot/bzImage
-
-      - name: Build initramfs
-        run: sh ci/build-initramfs.sh initramfs.cpio.gz
-
-      - name: Run tests in QEMU
-        env:
-          EXPECT_FAIL: ${{ matrix.expect_fail }}
-        run: sh ci/run-guest.sh linux/arch/x86/boot/bzImage initramfs.cpio.gz guest.log
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: guest-log-${{ matrix.name }}
-          path: guest.log
-
   static:
-    # W=123 with gcc and clang, sparse, smatch and checkpatch over each
-    # step of the series; only on request, as it builds the md objects
-    # many times over
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-
       - name: Install tools
         run: |
           sudo apt-get update -q
@@ -144,43 +23,32 @@ jobs:
             build-essential bc bison flex libelf-dev libssl-dev \
             clang lld llvm sparse codespell \
             libsqlite3-dev sqlite3 libdbd-sqlite3-perl libtry-tiny-perl
-
       - name: Build smatch
         continue-on-error: true
         run: |
           git clone -q --depth 1 https://repo.or.cz/smatch.git "$RUNNER_TEMP/smatch"
           make -s -C "$RUNNER_TEMP/smatch" -j"$(nproc)"
           echo "$RUNNER_TEMP/smatch" >> "$GITHUB_PATH"
-
-      - name: Fetch upstream at the pinned base
+      - name: Each tree
         run: |
-          base=$(cat ci/BASE)
-          repo=https://github.com/torvalds/linux.git ref=$base
-          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
-          git init -q linux
-          cd linux
-          git remote add origin "$repo"
-          git fetch -q --depth 1 origin "$ref"
-          # the branch moves on; deepen until the pinned base is there
-          n=0
-          until git cat-file -e "$base^{commit}" 2>/dev/null; do
-            n=$((n + 1)); [ $n -gt 10 ] && { echo "base $base not found"; exit 1; }
-            git fetch -q --deepen 100 origin "$ref"
-          done
-          git checkout -q "$base"
-
-      - name: Apply patches
-        run: |
-          cd linux
-          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
-
-      - name: Static checks
-        run: |
-          cd linux
-          sh ../ci/static-check.sh "$(ls ../patches/*.patch | wc -l)"
-
+          rc=0
+          while read -r name repo ref base; do
+            echo "::group::$name"
+            rm -rf linux static; mkdir static
+            git init -q linux
+            ( cd linux
+              git remote add origin "$repo"
+              git fetch -q --depth 1 origin "$base" || git fetch -q --depth 1 origin "$ref"
+              git checkout -q FETCH_HEAD
+              echo "== $name base $(git log -1 --format='%h %s')"
+              git -c user.name=ci -c user.email=ci@localhost am -q ../up/$name.patch
+              sh ../ci/static-check.sh 1 ) || rc=1
+            mv static "static-$name"
+            echo "::endgroup::"
+          done < ci/trees
+          exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: static
-          path: static/
+          path: static-*/

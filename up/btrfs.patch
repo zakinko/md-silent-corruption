@@ -1,7 +1,7 @@
 From 57b47d79169aa366c8708872bd1b915bf63c6772 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Fri, 18 Dec 2026 10:00:08 +0900
-Subject: [PATCH 4/4] btrfs: count a bio that timed out as a device I/O error
+Subject: [PATCH 3/3] btrfs: count a bio that timed out as a device I/O error
 
 btrfs_log_dev_io_error() counts IOERR, TARGET, MEDIUM and PROTECTION
 in the device statistics and only warns about any other status, which

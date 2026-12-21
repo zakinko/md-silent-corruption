@@ -1,0 +1,3 @@
+scsi  https://git.kernel.org/pub/scm/linux/kernel/git/mkp/scsi.git for-next e9eeb9739955a406775a13bea042ef1c34a7815c
+nvme  git://git.infradead.org/nvme.git nvme-7.5 aa83af9da4f65d3b75e0c7c1012d1423918c45ce
+btrfs https://git.kernel.org/pub/scm/linux/kernel/git/kdave/linux.git for-next d175eb4783a29f9582e17f1a3031f1ac1dd3ccd7

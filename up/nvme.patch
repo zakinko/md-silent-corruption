@@ -1,7 +1,7 @@
 From 2f0a21b15ba03c4327d0bb37b9733f1f5782a793 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Fri, 18 Dec 2026 02:28:31 +0900
-Subject: [PATCH 3/4] nvme: complete a request that timed out with
+Subject: [PATCH 2/3] nvme: complete a request that timed out with
  BLK_STS_TIMEOUT
 
 A request that times out is ended in one of two ways.  On PCIe the
