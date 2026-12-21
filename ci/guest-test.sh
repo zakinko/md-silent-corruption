@@ -68,6 +68,8 @@ puncture_case() {
 	dmesg -c >/dev/null
 
 	mdadm /dev/md0 --add /dev/vdd >/dev/null
+	cat /proc/mdstat
+	echo "  degraded during recovery: $(cat /sys/block/md0/md/degraded)"
 	sleep 1
 	wait_idle md0
 	cat /proc/mdstat
@@ -120,6 +122,23 @@ puncture_case() {
 	nbb=$(cat /sys/block/md0/md/dev-vdd/bad_blocks /sys/block/md0/md/dev-vdd/unacknowledged_bad_blocks | wc -l)
 	expect "$name: rebuilt member has a bad block per lost stripe" \
 		$([ "$nbb" -ge $nbad ]; echo $?)
+	# A write to a lost block, and to a readable block of the same
+	# stripe (row 48: slot 0 lost at array sector 18432, slot 1 readable
+	# at 18432 + 128).  Recorded, not judged: does a write clear the
+	# puncture?
+	for s in 18432 18560; do
+		yes md-raid5-rewrite | head -c 4096 |
+			dd of=/dev/md0 bs=512 seek=$s count=8 iflag=fullblock oflag=direct 2>/dev/null
+		w=$?
+		dd if=/dev/md0 of=/dev/null bs=512 skip=$s count=8 iflag=direct 2>/dev/null
+		echo "  write to array sector $s: rc $w, read back rc $?"
+	done
+	for m in /sys/block/md0/md/dev-*; do
+		echo "  after the writes ${m##*/}: bad_blocks [$(cat $m/bad_blocks | tr '\n' ' ')]"
+	done
+	# leave out the 4 KiB block just written if it now reads
+	dd if=/dev/md0 of=/dev/null bs=4096 skip=2304 count=1 iflag=direct 2>/dev/null &&
+		lostlist=$(echo $lostlist | tr ' ' '\n' | grep -vx 2304)
 	mdadm /dev/md0 --fail /dev/$dust >/dev/null 2>&1
 	mdadm /dev/md0 --remove /dev/$dust >/dev/null 2>&1
 	echo 3 > /proc/sys/vm/drop_caches
@@ -155,6 +174,13 @@ raid6_case() {
 		--metadata=1.2 --bitmap=none --chunk=64 \
 		/dev/$d1 /dev/$d2 /dev/vdc missing || {
 		expect "$name: create array" 1; return; }
+	sleep 1
+	wait_idle md0
+	cat /proc/mdstat
+	echo "  degraded before adding: $(cat /sys/block/md0/md/degraded)"
+	for m in /sys/block/md0/md/dev-*; do
+		echo "  ${m##*/}: slot $(cat $m/slot) state $(cat $m/state)"
+	done
 	yes md-raid6-puncture | head -c 16777216 | dd of=/dev/md0 bs=64k oflag=direct 2>/dev/null
 	sync
 	echo 3 > /proc/sys/vm/drop_caches
@@ -170,6 +196,8 @@ raid6_case() {
 	done
 	dmesg -c >/dev/null
 	mdadm /dev/md0 --add /dev/vdd >/dev/null
+	cat /proc/mdstat
+	echo "  degraded during recovery: $(cat /sys/block/md0/md/degraded)"
 	sleep 1
 	wait_idle md0
 	cat /proc/mdstat
