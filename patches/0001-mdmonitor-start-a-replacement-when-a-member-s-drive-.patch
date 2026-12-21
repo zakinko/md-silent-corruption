@@ -1,6 +1,6 @@
-From 3742db0fa060f7d3ba49a83fb5bc2e16eb8e504e Mon Sep 17 00:00:00 2001
+From df67959d1e66f699ecaf4829ed8cba54949b0b15 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 08:40:00 +0900
+Date: Tue, 22 Dec 2026 08:42:53 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
  predicts failure
 
@@ -30,9 +30,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in     |  54 ++++
  mdadm.h                 |  25 ++
  mdmonitor.c             |  34 ++-
- replace.c               | 659 ++++++++++++++++++++++++++++++++++++++++
+ replace.c               | 658 ++++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace | 126 ++++++++
- 8 files changed, 979 insertions(+), 5 deletions(-)
+ 8 files changed, 978 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -408,10 +408,10 @@ index 4a709862..04f230c9 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..87666494
+index 00000000..b9e3aa83
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,659 @@
+@@ -0,0 +1,658 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -548,7 +548,6 @@ index 00000000..87666494
 +	char devnm[MD_NAME_MAX];
 +	dev_t marked[MAX_DISKS];
 +	int nr_marked;
-+	bool seen;
 +	struct rpl_array *next;
 +};
 +
