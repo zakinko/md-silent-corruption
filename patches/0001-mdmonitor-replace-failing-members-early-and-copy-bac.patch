@@ -1,4 +1,4 @@
-From 29d7432e90177128d460e96c19c463d30fdcc801 Mon Sep 17 00:00:00 2001
+From 1fada28a53809ee509c669071dfbd89402dce255 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:05:58 +0900
 Subject: [PATCH] mdmonitor: replace failing members early and copy back
@@ -38,8 +38,8 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdmonitor.c             |  22 +-
  policy.c                |  20 ++
  replace.c               | 464 ++++++++++++++++++++++++++++++++++++++++
- tests/07monitor-replace | 125 +++++++++++
- 9 files changed, 763 insertions(+), 4 deletions(-)
+ tests/07monitor-replace | 128 +++++++++++
+ 9 files changed, 766 insertions(+), 4 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -847,10 +847,10 @@ index 00000000..675f2d15
 +}
 diff --git a/tests/07monitor-replace b/tests/07monitor-replace
 new file mode 100644
-index 00000000..c7d0d964
+index 00000000..07a6e733
 --- /dev/null
 +++ b/tests/07monitor-replace
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,128 @@
 +# The REPLACE line: the monitor starts a replacement for a member whose
 +# drive predicts its failure, and copies a rebuilt slot back to the disk
 +# at the slot's original position.  scsi_debug reports a predicted
@@ -894,8 +894,11 @@ index 00000000..c7d0d964
 +
 +start_monitor() {
 +	: > $events
++	: > $targetdir/replace-monitor
 +	echo "$1" > $conf
-+	mdadm --monitor --scan --delay=1 --config=$conf --program=$prog &
++	# --no-sharing: a system mdmonitor may already hold the scan-mode lock
++	mdadm --monitor --no-sharing --delay=1 --config=$conf --program=$prog $md0 \
++		2>>$targetdir/replace-monitor &
 +	mpid=$!
 +}
 +
@@ -910,7 +913,7 @@ index 00000000..c7d0d964
 +		grep -q "^$1 " $events && return 0
 +		sleep 1
 +	done
-+	cat $events
++	cat $events $targetdir/replace-monitor
 +	die "no $1 event"
 +}
 +
