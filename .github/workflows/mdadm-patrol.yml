@@ -54,3 +54,16 @@ jobs:
           sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -60 "$1"' _ {} \; 2>/dev/null
           grep -q SKIPPING /mnt/t/logs/19mdcheck-speed.log 2>/dev/null && { echo skipped; exit 1; }
           exit $rc
+      - name: test-19mdcheck-speed (installed suite)
+        if: always()
+        run: |
+          sudo make -C fix BINDIR=/usr/sbin install-bin install-testsuite >/dev/null
+          ls -l /usr/lib*/mdadm/testsuite/mdcheck /usr/libexec/mdadm/testsuite/mdcheck 2>/dev/null || true
+          sudo mkdir -p /var/lib/mdcheck && echo keep | sudo tee /var/lib/mdcheck/sentinel
+          set +e
+          sudo mdadm-testsuite --first-free-loop --tests=19mdcheck-speed --save-logs --logdir=/mnt/t/logs2; rc=$?
+          sudo find /mnt/t/logs2 -type f -exec sh -c 'echo "--- $1"; tail -60 "$1"' _ {} \; 2>/dev/null
+          grep -q SKIPPING /mnt/t/logs2/19mdcheck-speed.log 2>/dev/null && { echo skipped; exit 1; }
+          sudo ls -la /var/lib/mdcheck
+          [ "$(sudo cat /var/lib/mdcheck/sentinel)" = keep ] || { echo "state dir not restored"; exit 1; }
+          exit $rc
