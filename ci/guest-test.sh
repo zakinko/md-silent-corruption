@@ -98,6 +98,34 @@ puncture_case() {
 	expect "$name: as many blocks named as fail to read" \
 		$([ "$(echo $blocks | wc -w)" = $lost ]; echo $?)
 
+	# the bad block lists of every member, acknowledged and not
+	sleep 3
+	for m in /sys/block/md0/md/dev-*; do
+		echo "  ${m##*/}: bad_blocks [$(cat $m/bad_blocks | tr '\n' ' ')]" \
+			"unack [$(cat $m/unacknowledged_bad_blocks | tr '\n' ' ')]"
+	done
+	# the rebuilt member must carry a bad block for every lost stripe:
+	# once the unreadable member is gone, the stripe would otherwise be
+	# rebuilt from whatever the rebuilt member holds there
+	nbb=$(cat /sys/block/md0/md/dev-vdd/bad_blocks /sys/block/md0/md/dev-vdd/unacknowledged_bad_blocks | wc -l)
+	expect "$name: rebuilt member has a bad block per lost stripe" \
+		$([ "$nbb" -ge "$(echo $blocks | wc -w)" ]; echo $?)
+	mdadm /dev/md0 --fail /dev/$dust >/dev/null 2>&1
+	mdadm /dev/md0 --remove /dev/$dust >/dev/null 2>&1
+	echo 3 > /proc/sys/vm/drop_caches
+	cat /proc/mdstat
+	silent=0
+	for b in $blocks; do
+		if got=$(dd if=/dev/md0 bs=512 skip=$b count=8 iflag=direct 2>/dev/null | od -c | head -1) &&
+		   [ -n "$got" ]; then
+			echo "  block $b after removing the unreadable member reads: $got"
+			silent=1
+		else
+			echo "  block $b after removing the unreadable member: no data"
+		fi
+	done
+	expect "$name: lost blocks still fail once the unreadable member is gone" $silent
+
 	mdadm --stop /dev/md0 >/dev/null 2>&1
 	dmsetup remove --noudevsync dust
 }
