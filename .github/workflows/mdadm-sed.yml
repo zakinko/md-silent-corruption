@@ -62,7 +62,7 @@ jobs:
       - name: build
         run: |
           for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
-          nm -D fix/mdadm | grep -w explicit_bzero
+          nm -D fix/mdadm | grep -E '(__)?explicit_bzero(_chk)?@'
       - name: test-06sed
         run: |
           sudo modprobe raid456; modinfo scsi_debug | head -3
