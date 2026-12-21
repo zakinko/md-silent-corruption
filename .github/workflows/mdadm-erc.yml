@@ -30,19 +30,36 @@ jobs:
           for f in checkpatch.pl spelling.txt const_structs.checkpatch; do curl -sSfL -o $f "$u/$f?h=v6.12"; done
           for p in ci/patches/*.patch; do echo "== $p"; perl checkpatch.pl --no-tree --strict --show-types $p || true; done
       - name: strict-warnings
+        # Fails when an object does not build.  Warnings are compared as
+        # multisets of "file: message" so that moved lines do not count;
+        # the full new set is printed with its line numbers.
         run: |
           X="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wduplicated-cond -Wlogical-op -Wimplicit-fallthrough"
           XC="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wimplicit-fallthrough -Wunreachable-code"
+          fail=0
           for t in base fix; do
             for cc in gcc clang; do
               if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
-              make -C $t clean >/dev/null 2>&1 || true
               objs="config.o mdmonitor.o"; [ $t = fix ] && objs="$objs erc.o"
-              make -C $t -j4 CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|mdmonitor|erc)\.c:[0-9]+:[0-9]+: (warning|error)' | sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' | sort > w-$t-$cc.txt || true
-              wc -l w-$t-$cc.txt
+              make -C $t clean >/dev/null 2>&1 || true
+              if ! make -C $t -j4 CC=$cc CWFLAGS="$f" $objs > log-$t-$cc.txt 2>&1; then
+                echo "BUILD FAILED: $t $cc"; tail -30 log-$t-$cc.txt; fail=1
+              fi
+              for o in $objs; do [ -f $t/$o ] || { echo "MISSING $t/$o ($cc)"; fail=1; }; done
+              grep -E '(config|mdmonitor|erc)\.c:[0-9]+:[0-9]+: (warning|error)' log-$t-$cc.txt > raw-$t-$cc.txt || true
+              sed -E 's/:[0-9]+:[0-9]+:/:/' raw-$t-$cc.txt | LC_ALL=C sort > w-$t-$cc.txt
+              echo "$t $cc: $(wc -l < w-$t-$cc.txt) warnings in the touched files"
             done
           done
-          for cc in gcc clang; do echo "== new $cc warnings (by message)"; comm -13 w-base-$cc.txt w-fix-$cc.txt; done
+          for cc in gcc clang; do
+            echo "== $cc: warnings in fix that base does not have"
+            LC_ALL=C comm -13 w-base-$cc.txt w-fix-$cc.txt | tee new-$cc.txt
+            echo "== $cc: every warning in erc.c, with lines"
+            grep '^erc\.c' raw-fix-$cc.txt || echo "(none)"
+            echo "== $cc: mdmonitor.c and config.c warnings near the new code"
+            grep -E '^(mdmonitor|config)\.c' raw-fix-$cc.txt || true
+          done
+          exit $fail
       - name: sparse-cppcheck
         run: |
           cd fix
