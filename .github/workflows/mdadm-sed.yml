@@ -1,10 +1,10 @@
-name: mdadm-cache
+name: mdadm-sed
 on:
   push:
-    branches: [mdadm-cache-ci]
+    branches: [mdadm-sed-ci]
   workflow_dispatch:
 concurrency:
-  group: mcache-${{ github.ref }}
+  group: msed-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   all:
@@ -21,7 +21,7 @@ jobs:
       - name: trees
         run: |
           git clone -q https://github.com/md-raid-utilities/mdadm.git base
-          git -C base checkout -q 5848962
+          git -C base checkout -q 58489627
           cp -a base fix
           cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -3
       - name: checkpatch
@@ -37,8 +37,8 @@ jobs:
             for cc in gcc clang; do
               if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
               make -C $t clean >/dev/null 2>&1 || true
-              objs="config.o mdmonitor.o sysfs.o Assemble.o Incremental.o"
-              make -C $t -j4 CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|mdmonitor|sysfs|Assemble|Incremental)\.c:[0-9]+:[0-9]+: (warning|error)' | sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' | sort > w-$t-$cc.txt || true
+              objs="config.o Assemble.o Incremental.o Create.o Manage.o mdadm.o"; [ -f $t/sed.c ] && objs="$objs sed.o"
+              make -C $t -j4 CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|sed|Assemble|Incremental|Create|Manage|mdadm)\.c:[0-9]+:[0-9]+: (warning|error)' | sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' | sort > w-$t-$cc.txt || true
               wc -l w-$t-$cc.txt
             done
           done
@@ -46,14 +46,15 @@ jobs:
       - name: sparse-cppcheck
         run: |
           cd fix
-          for f in sysfs.c mdmonitor.c config.c; do
+          for f in sed.c config.c Create.c Manage.c; do
             sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | grep -E "^$f" || echo "sparse: $f clean"
           done
-          cppcheck --enable=warning,style,portability --inline-suppr -q sysfs.c 2>&1 || true
+          cppcheck --enable=warning,style,portability --inline-suppr -q sed.c tests/sed-shim.c 2>&1 || true
+          gcc -Wall -Wextra -Wshadow -Wformat=2 -fsyntax-only tests/sed-shim.c
       - name: build
         run: |
           for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
-      - name: test-06cache
+      - name: test-06sed
         run: |
           sudo modprobe raid456; modinfo scsi_debug | head -3
           systemctl is-active multipathd udisks2 || true
@@ -63,7 +64,7 @@ jobs:
           sudo mkdir -p /mnt/t
           cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
           set +e
-          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=06cache,00confnames,03assem-incr --save-logs --logdir=/mnt/t/logs; rc=$?
+          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=06sed,00confnames,03assem-incr,02r1add,00raid1 --save-logs --logdir=/mnt/t/logs; rc=$?
           sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -80 "$1"' _ {} \; 2>/dev/null
-          grep -q SKIPPING /mnt/t/logs/06cache.log && { echo "test was skipped"; exit 1; }
+          grep -q SKIPPING /mnt/t/logs/06sed.log && { echo "test was skipped"; exit 1; }
           exit $rc

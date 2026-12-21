@@ -1,0 +1,30 @@
+From 1799bf9c55426bfa69f254b93a7d6529d87c99e5 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 04:15:09 +0900
+Subject: [PATCH 1/2] mdadm: accept --config in manage mode
+
+--add consults the config file for the domain policy of the new device,
+but manage mode only ever read the default file, as --config was not
+accepted there.  Accept the long form, as create mode does; -c is left
+alone because manage mode does not reserve it.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ mdadm.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/mdadm.c b/mdadm.c
+index 749dd9b9..e556637a 100644
+--- a/mdadm.c
++++ b/mdadm.c
+@@ -885,6 +885,7 @@ int main(int argc, char *argv[])
+ 		case O(MONITOR,'c'):
+ 		case O(MONITOR,ConfigFile):
+ 		case O(CREATE,ConfigFile):
++		case O(MANAGE,ConfigFile):
+ 			if (configfile) {
+ 				pr_err("configfile cannot be set twice.  Second value is %s.\n", optarg);
+ 				exit(2);
+-- 
+2.54.0 (Apple Git-157)
+
