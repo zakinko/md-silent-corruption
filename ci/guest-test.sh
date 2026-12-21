@@ -333,6 +333,28 @@ nilfs_timeout_case() {
 	dmesg -c >/dev/null
 }
 
+# A write that outlives its command timeout on an AHCI disk: libata EH
+# takes the command over, and the block layer has to report the error
+# as a timeout, not as a plain I/O error.
+sata_timeout_case() {
+	echo "=== libata-timeout"
+	sd=
+	for d in /sys/block/sd*; do
+		grep -q "QEMU HARDDISK" $d/device/model 2>/dev/null && sd=${d##*/}
+	done
+	[ -n "$sd" ] || { expect "libata-timeout: AHCI disk present" 1; return; }
+	echo 1 > /sys/block/$sd/device/timeout
+	dmesg -c >/dev/null
+	dd if=/dev/zero of=/dev/$sd bs=16k count=1 oflag=direct 2>&1
+	rc=$?
+	echo "dd rc=$rc"
+	dmesg | grep -E "ata[0-9]|$sd" | tail -40
+	expect "libata-timeout-control: libata EH saw the command time out" \
+		$(dmesg | grep -qE "ata[0-9.]+: .*(timeout|frozen)"; echo $?)
+	expect "libata-timeout: block layer reports a timeout" \
+		$(dmesg | grep -q "timeout error, dev $sd"; echo $?)
+}
+
 mount -t configfs none /sys/kernel/config 2>/dev/null
 mount -t debugfs none /sys/kernel/debug 2>/dev/null
 if [ -d $CFS ]; then
@@ -352,6 +374,8 @@ if [ -d $CFS ]; then
 	nilfs_timeout_case
 	# last: the scsi_debug disk may be left offline
 	scsi_timeout_case
+	# after everything: EH may leave the AHCI link reset or the disk disabled
+	sata_timeout_case
 else
 	expect "null_blk configfs present" 1
 fi

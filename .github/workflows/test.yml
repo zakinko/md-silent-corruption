@@ -45,25 +45,32 @@ jobs:
               timeout-mark-nvme-tcp: state says timeout
               btrfs-timeout: device stats count the timed-out write
               nilfs-timeout: fsync reports the timed-out flush
+              libata-timeout: block layer reports a timeout
           # SCSI and NVMe each left out: their mark has to go missing
           - name: without-scsi-timeout
-            patches: '000[1345]-*'
+            patches: '000[13456]-*'
             expect_fail: |
               timeout-mark-scsi: state says timeout
+              libata-timeout: block layer reports a timeout
           - name: without-nvme-timeout
-            patches: '000[1245]-*'
+            patches: '000[12456]-*'
             expect_fail: |
               timeout-mark-nvme-tcp: state says timeout
           # btrfs left out: the timed-out write goes uncounted
           - name: without-btrfs-timeout
-            patches: '000[1235]-*'
+            patches: '000[12356]-*'
             expect_fail: |
               btrfs-timeout: device stats count the timed-out write
           # nilfs2 left out: the timed-out flush reads as success
           - name: without-nilfs-timeout
-            patches: '000[1234]-*'
+            patches: '000[12346]-*'
             expect_fail: |
               nilfs-timeout: fsync reports the timed-out flush
+          # libata left out: the sense data drops DID_TIME_OUT
+          - name: without-libata-timeout
+            patches: '000[12345]-*'
+            expect_fail: |
+              libata-timeout: block layer reports a timeout
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

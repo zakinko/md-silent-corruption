@@ -10,7 +10,7 @@
 # every patch.
 set -u
 n=${1:?number of patches}
-objs="drivers/md/md.o drivers/md/raid1.o drivers/md/raid10.o drivers/md/raid5.o drivers/scsi/scsi_lib.o drivers/nvme/host/core.o drivers/nvme/host/pci.o drivers/nvme/host/tcp.o drivers/nvme/host/rdma.o drivers/nvme/host/fc.o drivers/nvme/host/apple.o fs/btrfs/bio.o"
+objs="drivers/md/md.o drivers/md/raid1.o drivers/md/raid10.o drivers/md/raid5.o drivers/scsi/scsi_lib.o drivers/nvme/host/core.o drivers/nvme/host/pci.o drivers/nvme/host/tcp.o drivers/nvme/host/rdma.o drivers/nvme/host/fc.o drivers/nvme/host/apple.o fs/btrfs/bio.o fs/nilfs2/file.o fs/nilfs2/super.o drivers/ata/libata-scsi.o"
 out=$PWD/../static
 mkdir -p "$out"
 rc=0
@@ -44,7 +44,7 @@ build() {	# tag make-args...
 	done
 	grep -E 'warning:|error:' "$out/$tag.log" |
 		sed -E 's|^(\./)+||' |
-		grep -E '^drivers/(md|scsi|nvme)/|^fs/btrfs/|^include/|^arch/' |
+		grep -E '^drivers/(md|scsi|nvme|ata)/|^fs/(btrfs|nilfs2)/|^include/|^arch/' |
 		sed -E 's/:[0-9]+:[0-9]+:/:/; s/:[0-9]+:/:/; s/^([^ :]+):[0-9]+ /\1: /' |
 		sed -E 's/__compiletime_assert_[0-9]+/__compiletime_assert_N/' |
 		sort >"$out/$tag.norm"
@@ -56,7 +56,7 @@ for cc in gcc clang; do
 	make -s $cfg defconfig
 	# W=2 and W=3 warn in common headers; with WERROR the build of
 	# every object stops at the first of them
-	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD -e BLK_DEV_NVME -e NVME_TCP -e INFINIBAND -e INFINIBAND_ADDR_TRANS -e NVME_RDMA -e NVME_FC -e COMPILE_TEST -e OF -e APPLE_RTKIT -e APPLE_SART -e NVME_APPLE -e BTRFS_FS -d WERROR
+	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD -e BLK_DEV_NVME -e NVME_TCP -e INFINIBAND -e INFINIBAND_ADDR_TRANS -e NVME_RDMA -e NVME_FC -e COMPILE_TEST -e OF -e APPLE_RTKIT -e APPLE_SART -e NVME_APPLE -e BTRFS_FS -e NILFS2_FS -e ATA -e SATA_AHCI -d WERROR
 	# shellcheck disable=SC2086
 	make -s $cfg olddefconfig
 	# shellcheck disable=SC2086
@@ -94,7 +94,7 @@ done
 
 if command -v smatch >/dev/null; then
 	make -s defconfig
-	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD -e BLK_DEV_NVME -e NVME_TCP -e INFINIBAND -e INFINIBAND_ADDR_TRANS -e NVME_RDMA -e NVME_FC -e COMPILE_TEST -e OF -e APPLE_RTKIT -e APPLE_SART -e NVME_APPLE -e BTRFS_FS -d WERROR
+	scripts/config -m MD_RAID1 -m MD_RAID10 -m MD_RAID456 -e BLK_DEV_MD -e MD -e BLK_DEV_NVME -e NVME_TCP -e INFINIBAND -e INFINIBAND_ADDR_TRANS -e NVME_RDMA -e NVME_FC -e COMPILE_TEST -e OF -e APPLE_RTKIT -e APPLE_SART -e NVME_APPLE -e BTRFS_FS -e NILFS2_FS -e ATA -e SATA_AHCI -d WERROR
 	make -s olddefconfig
 	make -s -j"$(nproc)" prepare >/dev/null
 	for s in 0 $n; do

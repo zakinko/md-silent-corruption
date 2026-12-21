@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 12:00:00 +0900
+Subject: [PATCH] ata: libata-scsi: keep DID_TIME_OUT for a command that timed
+ out
+
+ata_scsi_cmd_error_handler() gives a command that timed out the host
+byte DID_TIME_OUT and marks its qc with AC_ERR_TIMEOUT.  When EH then
+completes the qc, ata_scsi_qc_complete() builds sense data for it, and
+scsi_set_sense() sets the result to SAM_STAT_CHECK_CONDITION alone, so
+the host byte is lost and the SCSI midlayer cannot tell the command
+from one the drive failed.
+
+Set DID_TIME_OUT again after the sense data, for a qc that carries
+AC_ERR_TIMEOUT.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/ata/libata-scsi.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/ata/libata-scsi.c b/drivers/ata/libata-scsi.c
+index 87a57495d2e4..65265811dd4a 100644
+--- a/drivers/ata/libata-scsi.c
++++ b/drivers/ata/libata-scsi.c
+@@ -1912,6 +1912,13 @@ static void ata_scsi_qc_complete(struct ata_queued_cmd
+ 		if (!have_sense)
+ 			ata_gen_ata_sense(qc);
+ 		ata_scsi_set_sense_information(qc);
++		/*
++		 * Setting the sense data resets the result to a plain CHECK
++		 * CONDITION, which drops the DID_TIME_OUT that
++		 * ata_scsi_cmd_error_handler() gave a command that timed out.
++		 */
++		if (qc->err_mask & AC_ERR_TIMEOUT)
++			set_host_byte(cmd, DID_TIME_OUT);
+ 	}
+ 
+ 	ata_scsi_qc_done(qc, false, 0);
+-- 
+2.54.0
+

@@ -14,6 +14,10 @@ done
 # an NVMe disk for the timeout mark on a real driver
 truncate -s 64M "$work/nv.img"
 drives="$drives -drive file=$work/nv.img,if=none,id=nv0,format=raw,cache=unsafe -device nvme,serial=mdtest,drive=nv0"
+# a SATA disk on the q35 AHCI controller, throttled so that a 16 KiB
+# write takes two seconds and outlives a one-second command timeout
+truncate -s 64M "$work/sata.img"
+drives="$drives -drive file=$work/sata.img,if=none,id=sata0,format=raw,cache=unsafe,throttling.bps-total=8192 -device ide-hd,drive=sata0,bus=ide.0"
 accel=tcg
 [ -w /dev/kvm ] && accel=kvm
 # shellcheck disable=SC2086
