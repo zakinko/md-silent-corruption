@@ -1,4 +1,4 @@
-From 410bc96507e184be07f2d59a9f7d9c0acdf0c5f5 Mon Sep 17 00:00:00 2001
+From 60d62945bda39d4e7140c38a8df4cc51ea3dae34 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 05:55:50 +0900
 Subject: [PATCH] md/raid5: name the array blocks lost when recovery cannot
@@ -7,11 +7,7 @@ Subject: [PATCH] md/raid5: name the array blocks lost when recovery cannot
 When recovery cannot read a block from a member that is in sync, and
 the array has no redundancy left to rebuild it from, the stripe cannot
 be rebuilt.  handle_failed_sync() then records a bad block on the
-member being rebuilt (or the replacement) and carries on.  On an array
-that was already degraded as far as it can be, raid5_end_read_request()
-has also given the unreadable member a bad block; on RAID6 rebuilding
-one member while two others cannot read, or on a replacement in an
-array that is not degraded, it has not.  Either way, reads of the
+member being rebuilt (or the replacement) and carries on.  Reads of the
 stripe's lost data blocks fail from then on, until those blocks are
 rewritten.  A hardware RAID controller calls this a puncture.
 
@@ -51,7 +47,8 @@ four-disk raid6 rebuilding one member while two others cannot read the
 same two rows names the four lost data blocks, and reading finds
 exactly those four.  Without the patch the same runs name nothing.
 W=1/2/3 with gcc and clang, sparse and smatch report nothing new in
-raid5.c; checkpatch --strict only notes the existing R5_Insync name.
+raid5.c; checkpatch --strict only notes the existing In_sync, Faulty and
+R5_Insync names.
 
  drivers/md/raid5.c | 39 +++++++++++++++++++++++++++++++++++++++
  1 file changed, 39 insertions(+)
