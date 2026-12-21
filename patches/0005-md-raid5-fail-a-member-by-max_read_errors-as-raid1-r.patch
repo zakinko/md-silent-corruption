@@ -1,4 +1,4 @@
-From fbe4f5493d60467d4d3e6a17363160a0ff46caca Mon Sep 17 00:00:00 2001
+From 5753e3cac1c8641fdc7f64e4b46f53f60538085c Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:35:51 +0900
 Subject: [PATCH 2/2] md/raid5: fail a member by max_read_errors, as
@@ -198,10 +198,10 @@ index 341a9785e3f2..e29628e1ff80 100644
  			  mdname(mddev), rdev->bdev, read_errors, max_read_errors);
  		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Failing raid device\n",
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 2e49ff1945e4..3d5f2a339321 100644
+index 6e778c0665c4..b0788b2065c4 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -2869,17 +2869,12 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2870,17 +2870,12 @@ static void raid5_end_read_request(struct bio * bi)
  			 * must be preparing for prexor in rmw
  			 */
  			set_bit(R5_OrigPageUPTDODATE, &sh->dev[i].flags);
@@ -220,7 +220,7 @@ index 2e49ff1945e4..3d5f2a339321 100644
  		if (test_bit(R5_ReadRepl, &sh->dev[i].flags))
  			pr_warn_ratelimited(
  				"md/raid:%s: read error on replacement device (sector %llu on %pg).\n",
-@@ -2901,21 +2896,24 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2902,21 +2897,24 @@ static void raid5_end_read_request(struct bio * bi)
  				mdname(conf->mddev),
  				(unsigned long long)s,
  				rdev->bdev);
@@ -234,7 +234,7 @@ index 2e49ff1945e4..3d5f2a339321 100644
 +						 &read_errors)) {
  			if (!raid5_read_error_fails(conf, i, rdev)) {
  				set_bad = 1;
- 				pr_warn_ratelimited("md/raid:%s: too many read errors, but failing %pg would stop the array; keeping it and recording a bad block (sector %llu)\n",
+ 				pr_warn_ratelimited("md/raid:%s: too many read errors, but failing %pg would stop the array; keeping it (sector %llu)\n",
  						    mdname(conf->mddev),
  						    rdev->bdev,
  						    (unsigned long long)s);
