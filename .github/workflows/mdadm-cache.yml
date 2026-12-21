@@ -53,5 +53,6 @@ jobs:
           set +e
           sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=06cache,00confnames,03assem-incr --save-logs --logdir=/mnt/t/logs; rc=$?
           sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -80 "$1"' _ {} \; 2>/dev/null
+          echo "--- 06cache read cache step"; grep -E "no read|scsi_debug gave|rmmod" /mnt/t/logs/06cache.log | tail -20
           grep -q SKIPPING /mnt/t/logs/06cache.log && { echo "test was skipped"; exit 1; }
           exit $rc
