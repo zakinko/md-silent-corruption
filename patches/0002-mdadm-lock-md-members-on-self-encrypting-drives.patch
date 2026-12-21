@@ -1,4 +1,4 @@
-From 1d36afac1451df02404556ae9674e06c97aa8f0c Mon Sep 17 00:00:00 2001
+From e89f4762d50664b01e89fc875074561aa12fe3d3 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -34,11 +34,11 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Manage.c            |   2 +
  config.c            |   6 +-
  man/mdadm.conf.5.in |  35 +++++
- mdadm.h             |   2 +
+ mdadm.h             |   3 +
  sed.c               | 323 ++++++++++++++++++++++++++++++++++++++++++++
  tests/06sed         | 100 ++++++++++++++
  tests/sed-shim.c    | 107 +++++++++++++++
- 11 files changed, 586 insertions(+), 3 deletions(-)
+ 11 files changed, 587 insertions(+), 3 deletions(-)
  create mode 100644 sed.c
  create mode 100644 tests/06sed
  create mode 100644 tests/sed-shim.c
@@ -206,7 +206,7 @@ index a5b3f323..954b2e40 100644
  .SH SEE ALSO
  .BR mdadm (8),
 diff --git a/mdadm.h b/mdadm.h
-index baffb2bf..f0279b76 100644
+index baffb2bf..54677584 100644
 --- a/mdadm.h
 +++ b/mdadm.h
 @@ -1427,6 +1427,8 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
@@ -218,6 +218,14 @@ index baffb2bf..f0279b76 100644
  
  #if __GNUC__ < 3
  struct stat64;
+@@ -1577,6 +1579,7 @@ extern int conf_test_dev(char *devname);
+ extern int conf_test_metadata(const char *version, struct dev_policy *pol, int is_homehost);
+ extern struct createinfo *conf_get_create_info(void);
+ extern void set_conffile(char *file);
++extern void load_conffile(void);
+ extern char *conf_get_mailaddr(void);
+ extern char *conf_get_mailfrom(void);
+ extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
 index 00000000..2192b0fd
