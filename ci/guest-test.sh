@@ -31,9 +31,11 @@ wipe() {
 }
 
 
-row() {	# level k: the 64 KiB of the array that holds member chunk k
+# Bad block k sits in member chunk k + 1: chunk 0 holds the start of
+# the array, which the kernel reads on its own when the array is opened.
+row() {	# level k: the 64 KiB of the array that holds member chunk k + 1
 	# near=2 over four disks: the third and fourth hold the odd chunks
-	if [ $1 = 1 ]; then echo $2; else echo $(($2 * 2 + 1)); fi
+	if [ $1 = 1 ]; then echo $(($2 + 1)); else echo $((($2 + 1) * 2 + 1)); fi
 }
 
 finish() {	# dm names
@@ -49,7 +51,7 @@ bad_rows() {	# dm-name dm-node count: one bad block per 64 KiB of the member
 	off=$(( $(cat /sys/block/md0/md/dev-$2/offset) / 8 ))
 	k=0
 	while [ $k -lt $3 ]; do
-		dmsetup message --noudevsync $1 0 addbadblock $((off + k * 16)) >/dev/null
+		dmsetup message --noudevsync $1 0 addbadblock $((off + (k + 1) * 16)) >/dev/null
 		k=$((k + 1))
 	done
 	dmsetup message --noudevsync $1 0 enable
@@ -126,9 +128,6 @@ run_two_case() {	# name level
 		;;
 	esac || { expect "$name: create array" 1; finish slow0 slow1 dust0 dust1; return; }
 	echo 0 > /sys/block/md0/md/max_read_errors
-	# the kernel reads the new array's first blocks for its partition
-	# table; let that finish before the reads start failing
-	sleep 1
 	bad_rows dust0 $d0 $nbad
 	bad_rows dust1 $d1 $nbad
 	k=0

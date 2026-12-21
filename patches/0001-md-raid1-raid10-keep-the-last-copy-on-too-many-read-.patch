@@ -1,4 +1,4 @@
-From 2f138fdd6222503e9f5cae694c10f23a3c645e78 Mon Sep 17 00:00:00 2001
+From b27ddfb1aaab9be5b7cbd48f431b3acb94620668 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 01:53:01 +0900
 Subject: [PATCH] md/raid1,raid10: keep the last copy on too many read errors
@@ -13,8 +13,8 @@ freeze_array() waits for the reads still in flight.  The errors of the
 second member are then handled on what is now the last copy, and
 exceed_read_errors() calls md_error() on it.  raid1_error() and
 raid10_error() do not fail it but set MD_BROKEN, and from then on every
-write to the array returns an error, though the array still has a copy
-of all its data.
+write to the array returns an error, while the member stays in place
+and reads still go to it.
 
 raid5 keeps the member in this situation and records the range as a bad
 block.  Do the same here.  Before failing the member,
