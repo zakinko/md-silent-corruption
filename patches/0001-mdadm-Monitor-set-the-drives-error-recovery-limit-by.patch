@@ -1,4 +1,4 @@
-From 15c4ff6351480459b6a395d77ccab621faffa181 Mon Sep 17 00:00:00 2001
+From 30ee1105a92ef13dd2fe4d6cfcf1b0ce48b98e41 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -36,8 +36,8 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in |  44 ++++++
  mdadm.h             |  16 +++
  mdmonitor.c         |  48 ++++++-
- tests/07monitor-erc |  65 +++++++++
- 7 files changed, 566 insertions(+), 3 deletions(-)
+ tests/07monitor-erc |  67 +++++++++
+ 7 files changed, 568 insertions(+), 3 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -664,10 +664,10 @@ index 4a70986..1bccb4d 100644
  	if (fd >= 0)
 diff --git a/tests/07monitor-erc b/tests/07monitor-erc
 new file mode 100644
-index 0000000..7a734f1
+index 0000000..62dabfd
 --- /dev/null
 +++ b/tests/07monitor-erc
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +# The ERC line: the monitor sets the member drives' command timer, and
 +# their recovery limit where the drive has one, according to whether the
 +# array still has redundancy.  scsi_debug gives SCSI disks whose timer can
@@ -679,7 +679,9 @@ index 0000000..7a734f1
 +	udevadm settle
 +	rmmod scsi_debug || skip "scsi_debug is loaded and in use"
 +fi
-+modprobe scsi_debug num_tgts=4 dev_size_mb=64 2>/dev/null ||
++# One store per host: by default every scsi_debug disk shares one store,
++# and md then finds the same superblock on all of them.
++modprobe scsi_debug add_host=4 per_host_store=1 dev_size_mb=64 2>/dev/null ||
 +	skip "scsi_debug is not available"
 +udevadm settle
 +sd=$(for h in /sys/bus/pseudo/drivers/scsi_debug/adapter*/host*/target*/*/block/*; do
