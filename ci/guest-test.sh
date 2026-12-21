@@ -165,8 +165,10 @@ run_two_case() {	# name level
 		set -- $(head -1 /sys/block/md0/md/dev-$kept/bad_blocks)
 		ms=$(($1 - $(cat /sys/block/md0/md/dev-$kept/offset)))
 		if [ $level = 1 ]; then as=$ms; else as=$(((ms / 128 * 2 + 1) * 128 + ms % 128)); fi
-		timeout 60 dd if=/dev/zero of=/dev/md0 bs=512 seek=$as count=$2 \
-			oflag=direct 2>/dev/null
+		# dm-dust gives the array 4 KiB logical blocks
+		echo "logical block size $(cat /sys/block/md0/queue/logical_block_size)"
+		timeout 60 dd if=/dev/zero of=/dev/md0 bs=4k seek=$((as / 8)) \
+			count=$(($2 / 8)) oflag=direct
 		brc=$?
 		sleep 1
 		echo "write over $1+$2 (array sector $as) rc=$brc; bad_blocks now:"
