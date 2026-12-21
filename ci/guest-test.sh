@@ -133,8 +133,8 @@ run_case() {	# name ndisks corrupt(yes|no)
 				$(dmesg | grep -q "md/raid1:md0: $bad: mismatch at sector"; echo $?)
 			;;
 		two-way-one-bad)
-			expect "$name: bad member is charged" $([ "$badcnt" -gt 0 ]; echo $?)
-			expect "$name: the other member is charged too" $([ "$others" -gt 0 ]; echo $?)
+			expect "$name: array count is non-zero" $([ "$total" -gt 0 ]; echo $?)
+			expect "$name: no member is charged" $([ "$((badcnt + others))" -eq 0 ]; echo $?)
 			expect "$name: log says it cannot tell" \
 				$(dmesg | grep -q "cannot tell which copy is correct"; echo $?)
 			;;

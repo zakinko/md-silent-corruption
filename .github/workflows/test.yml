@@ -35,7 +35,7 @@ jobs:
             patches: 'patches/*.patch'
             expect_fail: ''
           - name: without-repair-fix
-            patches: 'patches/000[1245]-*.patch'
+            patches: 'patches/000[1345]-*.patch'
             expect_fail: |
               four-way-first-bad-repair: every member holds the correct data
           # without the raid5 patch, a member that keeps needing its
