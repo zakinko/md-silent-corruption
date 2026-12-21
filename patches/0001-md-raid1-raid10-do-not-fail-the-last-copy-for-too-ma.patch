@@ -1,0 +1,159 @@
+From cb6b3e2db32b49360190ddc54359c05be52932ab Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 01:53:01 +0900
+Subject: [PATCH] md/raid1,raid10: do not fail the last copy for too many read
+ errors
+
+When a member passes max_read_errors, exceed_read_errors() calls
+md_error() on it.  If the member holds the last copy of some of the
+data, raid1_error() and raid10_error() do not fail it but set
+MD_BROKEN, and from then on every write to the array returns an error,
+even though the array still has a copy of all of it.  The read that
+crossed the threshold is not corrected or recorded either: the member
+is only blocked for that request, which then fails.
+
+raid5 handles the same situation by keeping the member and recording
+the range as a bad block.  Do the same here.  Before failing the
+member, exceed_read_errors() asks, under device_lock, whether the
+error handler would set MD_BROKEN instead, using the same test the
+handler uses, now in raid1_last_in_sync() and raid10_last_in_sync().
+If so, and MD_FAILLAST_DEV is not set, the member is kept and the read
+goes on to fix_read_error(), which reads the range from any copy left
+and rewrites it, or, when there is none, records it as a bad block, as
+it does for read errors below the threshold.  The read then fails only
+for the bad range, and writes keep working.
+
+This only helps a member with a bad block log that has room.  When the
+block cannot be recorded, rdev_set_badblocks() calls md_error(), and
+the array is marked broken as before.  Members that are not the last
+copy are failed as before.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid1-10.c | 12 ++++++++++++
+ drivers/md/raid1.c    | 27 +++++++++++++++++++++++++--
+ drivers/md/raid10.c   | 26 +++++++++++++++++++++++++-
+ 3 files changed, 62 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/md/raid1-10.c b/drivers/md/raid1-10.c
+index 341a9785e3f2..afca013fefbc 100644
+--- a/drivers/md/raid1-10.c
++++ b/drivers/md/raid1-10.c
+@@ -228,6 +228,8 @@ static inline void check_decay_read_errors(struct mddev *mddev, struct md_rdev *
+ 		atomic_set(&rdev->read_errors, read_errors >> hours_since_last);
+ }
+ 
++static bool rdev_holds_last_copy(struct mddev *mddev, struct md_rdev *rdev);
++
+ static inline bool exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev)
+ {
+ 	int max_read_errors = atomic_read(&mddev->max_corr_read_errors);
+@@ -238,6 +240,16 @@ static inline bool exceed_read_errors(struct mddev *mddev, struct md_rdev *rdev)
+ 	if (read_errors > max_read_errors) {
+ 		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Raid device exceeded read_error threshold [cur %d:max %d]\n",
+ 			  mdname(mddev), rdev->bdev, read_errors, max_read_errors);
++		/*
++		 * Failing the last copy would only stop the array.  Go on
++		 * with the correction instead: it reads from whatever copy
++		 * is left, or records the range as a bad block.
++		 */
++		if (rdev_holds_last_copy(mddev, rdev)) {
++			pr_notice("md/"RAID_1_10_NAME":%s: %pg: not failing the last copy\n",
++				  mdname(mddev), rdev->bdev);
++			return false;
++		}
+ 		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Failing raid device\n",
+ 			  mdname(mddev), rdev->bdev);
+ 		md_error(mddev, rdev);
+diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
+index 95f2d78e434e..9609987762ce 100644
+--- a/drivers/md/raid1.c
++++ b/drivers/md/raid1.c
+@@ -1699,6 +1699,30 @@ static void raid1_status(struct seq_file *seq, struct mddev *mddev)
+ 	seq_printf(seq, "]");
+ }
+ 
++/* Called with device_lock held. */
++static bool raid1_last_in_sync(struct r1conf *conf, struct md_rdev *rdev)
++{
++	return test_bit(In_sync, &rdev->flags) &&
++	       conf->raid_disks - conf->mddev->degraded == 1;
++}
++
++/*
++ * Whether raid1_error() would set MD_BROKEN rather than fail @rdev.  Used
++ * by exceed_read_errors().
++ */
++static bool rdev_holds_last_copy(struct mddev *mddev, struct md_rdev *rdev)
++{
++	struct r1conf *conf = mddev->private;
++	unsigned long flags;
++	bool last;
++
++	spin_lock_irqsave(&conf->device_lock, flags);
++	last = raid1_last_in_sync(conf, rdev) &&
++	       !test_bit(MD_FAILLAST_DEV, &mddev->flags);
++	spin_unlock_irqrestore(&conf->device_lock, flags);
++	return last;
++}
++
+ /**
+  * raid1_error() - RAID1 error handler.
+  * @mddev: affected md device.
+@@ -1722,8 +1746,7 @@ static void raid1_error(struct mddev *mddev, struct md_rdev *rdev)
+ 
+ 	spin_lock_irqsave(&conf->device_lock, flags);
+ 
+-	if (test_bit(In_sync, &rdev->flags) &&
+-	    (conf->raid_disks - mddev->degraded) == 1) {
++	if (raid1_last_in_sync(conf, rdev)) {
+ 		set_bit(MD_BROKEN, &mddev->flags);
+ 
+ 		if (!test_bit(MD_FAILLAST_DEV, &mddev->flags)) {
+diff --git a/drivers/md/raid10.c b/drivers/md/raid10.c
+index 8a3bfd0421d3..bb9d5ecbc64f 100644
+--- a/drivers/md/raid10.c
++++ b/drivers/md/raid10.c
+@@ -1952,6 +1952,30 @@ static int enough(struct r10conf *conf, int ignore)
+ 		_enough(conf, 1, ignore);
+ }
+ 
++/* Called with device_lock held. */
++static bool raid10_last_in_sync(struct r10conf *conf, struct md_rdev *rdev)
++{
++	return test_bit(In_sync, &rdev->flags) &&
++	       !enough(conf, rdev->raid_disk);
++}
++
++/*
++ * Whether raid10_error() would set MD_BROKEN rather than fail @rdev.  Used
++ * by exceed_read_errors().
++ */
++static bool rdev_holds_last_copy(struct mddev *mddev, struct md_rdev *rdev)
++{
++	struct r10conf *conf = mddev->private;
++	unsigned long flags;
++	bool last;
++
++	spin_lock_irqsave(&conf->device_lock, flags);
++	last = raid10_last_in_sync(conf, rdev) &&
++	       !test_bit(MD_FAILLAST_DEV, &mddev->flags);
++	spin_unlock_irqrestore(&conf->device_lock, flags);
++	return last;
++}
++
+ /**
+  * raid10_error() - RAID10 error handler.
+  * @mddev: affected md device.
+@@ -1974,7 +1998,7 @@ static void raid10_error(struct mddev *mddev, struct md_rdev *rdev)
+ 
+ 	spin_lock_irqsave(&conf->device_lock, flags);
+ 
+-	if (test_bit(In_sync, &rdev->flags) && !enough(conf, rdev->raid_disk)) {
++	if (raid10_last_in_sync(conf, rdev)) {
+ 		set_bit(MD_BROKEN, &mddev->flags);
+ 
+ 		if (!test_bit(MD_FAILLAST_DEV, &mddev->flags)) {
+-- 
+2.54.0 (Apple Git-157)
+
