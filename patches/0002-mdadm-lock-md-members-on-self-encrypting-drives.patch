@@ -1,4 +1,4 @@
-From 534b65f2e86b225c52f562a443524b13cf2c9a98 Mon Sep 17 00:00:00 2001
+From db39fd2a22991e2c2d5ebc9f1de9f15025111e62 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -35,10 +35,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  config.c            |   6 +-
  man/mdadm.conf.5.in |  35 +++++
  mdadm.h             |   3 +
- sed.c               | 323 ++++++++++++++++++++++++++++++++++++++++++++
- tests/06sed         | 100 ++++++++++++++
- tests/sed-shim.c    | 107 +++++++++++++++
- 11 files changed, 587 insertions(+), 3 deletions(-)
+ sed.c               | 330 ++++++++++++++++++++++++++++++++++++++++++++
+ tests/06sed         | 109 +++++++++++++++
+ tests/sed-shim.c    | 107 ++++++++++++++
+ 11 files changed, 603 insertions(+), 3 deletions(-)
  create mode 100644 sed.c
  create mode 100644 tests/06sed
  create mode 100644 tests/sed-shim.c
@@ -228,10 +228,10 @@ index baffb2bf..54677584 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..4d69094a
+index 00000000..a0b243d1
 --- /dev/null
 +++ b/sed.c
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,330 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Self-encrypting drive (TCG Opal) locking for md members.
@@ -261,6 +261,8 @@ index 00000000..4d69094a
 + * here because the specification was not at hand when this was written.
 + */
 +#define SED_KEY_MAX 32
++
++_Static_assert(SED_KEY_MAX <= OPAL_KEY_MAX, "key must fit struct opal_key");
 +/* The one locking range used per member; range 0 is the global range. */
 +#define SED_LR 1
 +
@@ -339,8 +341,13 @@ index 00000000..4d69094a
 +	ssize_t n;
 +
 +	while (got < sizeof(buf) &&
-+	       (n = read(fd, buf + got, sizeof(buf) - got)) > 0)
++	       (n = read(fd, buf + got, sizeof(buf) - got)) != 0) {
++		if (n < 0) {
++			memset(buf, 0, sizeof(buf));
++			return -1;
++		}
 +		got += (size_t)n;
++	}
 +	if (got > 0 && buf[got - 1] == '\n')
 +		got--;
 +	if (got == 0 || got > SED_KEY_MAX) {
@@ -557,10 +564,10 @@ index 00000000..4d69094a
 +}
 diff --git a/tests/06sed b/tests/06sed
 new file mode 100644
-index 00000000..86b2b56d
+index 00000000..ed124c20
 --- /dev/null
 +++ b/tests/06sed
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,109 @@
 +set -x -e
 +
 +# SED line: Opal locking range per member, through a stand-in for the
@@ -649,6 +656,15 @@ index 00000000..86b2b56d
 +rm -f $log
 +if LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4; then
 +	die "create with an over-long key succeeded"
++fi
++reject "take-ownership"
++mdadm -S /dev/md/sedt2 2>/dev/null || true
++
++# 288 bytes would wrap to 32 in the u8 key_len; it must be refused as well
++printf '%0288d' 0 > $key
++rm -f $log
++if LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4; then
++	die "create with a 288-byte key succeeded"
 +fi
 +reject "take-ownership"
 +mdadm -S /dev/md/sedt2 2>/dev/null || true
