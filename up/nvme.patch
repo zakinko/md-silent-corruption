@@ -1,8 +1,7 @@
-From 2f0a21b15ba03c4327d0bb37b9733f1f5782a793 Mon Sep 17 00:00:00 2001
+From 373d4580f8fe22f4e9d633c8bdaae6e1c913ee3d Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Fri, 18 Dec 2026 02:28:31 +0900
-Subject: [PATCH 2/3] nvme: complete a request that timed out with
- BLK_STS_TIMEOUT
+Subject: [PATCH] nvme: complete a request that timed out with BLK_STS_TIMEOUT
 
 A request that times out is ended in one of two ways.  On PCIe the
 timeout handler first sends Abort, and the controller answers the
@@ -16,21 +15,33 @@ Both statuses are also used for requests that did not time out: Abort
 can come from user space, and Host Aborted Command ends every request
 outstanding when a controller is reset or deleted for any reason.  So
 mark the request in each transport's timeout handler, and end a marked
-request that comes back with either status as BLK_STS_TIMEOUT.  The
-mark is cleared when the request is retried, so that it speaks for the
-last attempt only.  A request sent through a multipath head is not
-ended here: Host Aborted Command is a path error and fails it over.
+request that comes back with either status as BLK_STS_TIMEOUT.
+
+The mark is a byte of its own in struct nvme_request, which has a hole
+there, rather than a bit in flags.  The PCIe and Apple handlers can
+run while nvme_dev_disable() cancels the same request from another
+queue's timeout work, and an unlocked |= on flags could then drop
+NVME_REQ_CANCELLED.
+
+The mark is cleared when the request is retried, so that it speaks for
+the last attempt only.  Neither status carries DNR, so with the default
+nvme_max_retries a timed-out request is normally retried, and it is
+ended as BLK_STS_TIMEOUT only when it is failfast (readahead, a
+REQ_FAILFAST_* request such as md's, passthrough), when its retries are
+used up, or when the queue is dying.  A failfast request sent through
+a multipath head is ended the same way; any other is failed over,
+since Host Aborted Command is a path error.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  drivers/nvme/host/apple.c |  2 ++
- drivers/nvme/host/core.c  | 22 +++++++++++++++++++++-
+ drivers/nvme/host/core.c  | 23 ++++++++++++++++++++++-
  drivers/nvme/host/fc.c    |  2 ++
- drivers/nvme/host/nvme.h  | 10 ++++++++++
+ drivers/nvme/host/nvme.h  | 14 ++++++++++++++
  drivers/nvme/host/pci.c   |  2 ++
  drivers/nvme/host/rdma.c  |  1 +
  drivers/nvme/host/tcp.c   |  1 +
- 7 files changed, 39 insertions(+), 1 deletion(-)
+ 7 files changed, 44 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/nvme/host/apple.c b/drivers/nvme/host/apple.c
 index 7e104f43ecc9..c6746c1c4377 100644
@@ -46,7 +57,7 @@ index 7e104f43ecc9..c6746c1c4377 100644
  		/*
  		 * From rdma.c:
 diff --git a/drivers/nvme/host/core.c b/drivers/nvme/host/core.c
-index f4aa02869b79..e5a36d0796c7 100644
+index 5296f9a118ce..4b24946e384c 100644
 --- a/drivers/nvme/host/core.c
 +++ b/drivers/nvme/host/core.c
 @@ -336,6 +336,8 @@ static void nvme_retry_req(struct request *req)
@@ -54,7 +65,7 @@ index f4aa02869b79..e5a36d0796c7 100644
  
  	nvme_req(req)->retries++;
 +	/* this attempt timed out, not the one about to be made */
-+	nvme_req(req)->flags &= (u8)~NVME_REQ_TIMED_OUT;
++	nvme_req(req)->timed_out = 0;
  	if (ns)
  		atomic_long_inc(&ns->retries);
  
@@ -74,7 +85,7 @@ index f4aa02869b79..e5a36d0796c7 100644
 +	struct nvme_request *nr = nvme_req(req);
 +	u16 sc = nr->status & NVME_SCT_SC_MASK;
 +
-+	if ((nr->flags & NVME_REQ_TIMED_OUT) &&
++	if (READ_ONCE(nr->timed_out) &&
 +	    (sc == NVME_SC_ABORT_REQ || sc == NVME_SC_HOST_ABORTED_CMD))
 +		return BLK_STS_TIMEOUT;
 +	return nvme_error_status(nr->status);
@@ -87,6 +98,14 @@ index f4aa02869b79..e5a36d0796c7 100644
  
  	__nvme_end_req(req);
  	blk_mq_end_request(req, status);
+@@ -739,6 +759,7 @@ static inline void nvme_clear_nvme_request(struct request *req)
+ 	nvme_req(req)->status = 0;
+ 	nvme_req(req)->retries = 0;
+ 	nvme_req(req)->flags = 0;
++	nvme_req(req)->timed_out = 0;
+ 	req->rq_flags |= RQF_DONTPREP;
+ }
+ 
 diff --git a/drivers/nvme/host/fc.c b/drivers/nvme/host/fc.c
 index 0b9ff50d26ff..b747533d3bb5 100644
 --- a/drivers/nvme/host/fc.c
@@ -101,38 +120,42 @@ index 0b9ff50d26ff..b747533d3bb5 100644
  	 * Attempt to abort the offending command. Command completion
  	 * will detect the aborted io and will fail the connection.
 diff --git a/drivers/nvme/host/nvme.h b/drivers/nvme/host/nvme.h
-index 8833a463f1c8..2efac4307b70 100644
+index 480e1aebd6d7..b02ad080ea59 100644
 --- a/drivers/nvme/host/nvme.h
 +++ b/drivers/nvme/host/nvme.h
-@@ -276,6 +276,7 @@ enum {
- 	NVME_REQ_USERCMD		= (1 << 1),
- 	NVME_MPATH_IO_STATS		= (1 << 2),
- 	NVME_MPATH_CNT_ACTIVE		= (1 << 3),
-+	NVME_REQ_TIMED_OUT		= (1 << 4),
- };
- 
- static inline struct nvme_request *nvme_req(struct request *req)
-@@ -283,6 +284,15 @@ static inline struct nvme_request *nvme_req(struct request *req)
+@@ -259,6 +259,7 @@ struct nvme_request {
+ 	u8			genctr;
+ 	u8			retries;
+ 	u8			flags;
++	u8			timed_out;
+ 	u16			status;
+ #ifdef CONFIG_NVME_MULTIPATH
+ 	unsigned long		start_time;
+@@ -283,6 +284,19 @@ static inline struct nvme_request *nvme_req(struct request *req)
  	return blk_mq_rq_to_pdu(req);
  }
  
 +/*
 + * Called first by each transport's timeout handler, so that the status the
-+ * request is eventually ended with can be reported as BLK_STS_TIMEOUT.
++ * request is eventually ended with can be reported as BLK_STS_TIMEOUT.  This
++ * is a byte of its own rather than a bit in flags: the handler runs without a
++ * lock, while nvme_cancel_request() may set NVME_REQ_CANCELLED on the same
++ * request from another thread, and a read-modify-write of flags here could
++ * drop that bit.
 + */
 +static inline void nvme_req_set_timed_out(struct request *req)
 +{
-+	nvme_req(req)->flags |= NVME_REQ_TIMED_OUT;
++	WRITE_ONCE(nvme_req(req)->timed_out, 1);
 +}
 +
  static inline u16 nvme_req_qid(struct request *req)
  {
  	if (!req->q->queuedata)
 diff --git a/drivers/nvme/host/pci.c b/drivers/nvme/host/pci.c
-index f8088d5aa724..f941424c8bae 100644
+index c763bff6ac8d..c1b4147cfc03 100644
 --- a/drivers/nvme/host/pci.c
 +++ b/drivers/nvme/host/pci.c
-@@ -2115,6 +2115,8 @@ static enum blk_eh_timer_return nvme_timeout(struct request *req)
+@@ -2116,6 +2116,8 @@ static enum blk_eh_timer_return nvme_timeout(struct request *req)
  	u32 csts = readl(dev->bar + NVME_REG_CSTS);
  	u8 opcode;
  
@@ -142,10 +165,10 @@ index f8088d5aa724..f941424c8bae 100644
  	 * Shutdown the device immediately if we see it is disconnected. This
  	 * unblocks PCIe error handling if the nvme driver is waiting in
 diff --git a/drivers/nvme/host/rdma.c b/drivers/nvme/host/rdma.c
-index 32189fdfc0f5..3b0cf562a1e7 100644
+index c45e45dec287..e3329ba0747b 100644
 --- a/drivers/nvme/host/rdma.c
 +++ b/drivers/nvme/host/rdma.c
-@@ -1992,6 +1992,7 @@ static enum blk_eh_timer_return nvme_rdma_timeout(struct request *rq)
+@@ -1986,6 +1986,7 @@ static enum blk_eh_timer_return nvme_rdma_timeout(struct request *rq)
  	struct nvme_command *cmd = req->req.cmd;
  	int qid = nvme_rdma_queue_idx(queue);
  
@@ -154,10 +177,10 @@ index 32189fdfc0f5..3b0cf562a1e7 100644
  		 "I/O tag %d (%04x) opcode %#x (%s) QID %d timeout\n",
  		 rq->tag, nvme_cid(rq), cmd->common.opcode,
 diff --git a/drivers/nvme/host/tcp.c b/drivers/nvme/host/tcp.c
-index 7ecc6c007f8d..1e74f51eae48 100644
+index 66adac880817..b8976d8765a5 100644
 --- a/drivers/nvme/host/tcp.c
 +++ b/drivers/nvme/host/tcp.c
-@@ -2945,6 +2945,7 @@ static enum blk_eh_timer_return nvme_tcp_timeout(struct request *rq)
+@@ -3183,6 +3183,7 @@ static enum blk_eh_timer_return nvme_tcp_timeout(struct request *rq)
  	struct nvme_command *cmd = &pdu->cmd;
  	int qid = nvme_tcp_queue_id(req->queue);
  
