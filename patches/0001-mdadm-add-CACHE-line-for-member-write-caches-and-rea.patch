@@ -1,4 +1,4 @@
-From c914f3ec6d64f74265a185af1f53b87caa427f5f Mon Sep 17 00:00:00 2001
+From 4efd0308ccdc8b0830b6dedc6b5e8dc8ea6ab119 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -41,9 +41,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in |  44 +++++
  mdadm.h             |   5 +
  mdmonitor.c         |  11 +-
- sysfs.c             | 463 ++++++++++++++++++++++++++++++++++++++++++++
- tests/06cache       | 158 +++++++++++++++
- 8 files changed, 695 insertions(+), 2 deletions(-)
+ sysfs.c             | 458 ++++++++++++++++++++++++++++++++++++++++++++
+ tests/06cache       | 160 ++++++++++++++++
+ 8 files changed, 692 insertions(+), 2 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -231,7 +231,7 @@ index 4a709862..47a54926 100644
  	st->raid = array.raid_disks;
  	st->err = 0;
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..a1d9b3bc 100644
+index eaf956ee..f71b33de 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,6 +27,7 @@
@@ -242,7 +242,7 @@ index eaf956ee..a1d9b3bc 100644
  
  #include <dirent.h>
  #include <ctype.h>
-@@ -1427,3 +1428,465 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
+@@ -1427,3 +1428,460 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
  		return true;
  	return false;
  }
@@ -343,19 +343,15 @@ index eaf956ee..a1d9b3bc 100644
 +}
 +
 +/*
-+ * Whether a name= of a CACHE line names the array.  The array can be known
-+ * by the name it was assembled as, by the path in the map file, or only by
-+ * its kernel name: Monitor without ARRAY lines sees /dev/md127.
++ * Whether a name= of a CACHE line, always under /dev/md/, names the array.
++ * Monitor without ARRAY lines knows the array as /dev/md127, so the path
++ * the map file keeps for it is compared as well.
 + */
 +static int cache_name_matches(const char *want, const char *devname,
-+			      const char *path, const char *devnm)
++			      const char *path)
 +{
-+	if (devname && strcmp(want, devname) == 0)
-+		return 1;
-+	if (path && strcmp(want, path) == 0)
-+		return 1;
-+	return devnm && strncmp(want, "/dev/", 5) == 0 &&
-+		strcmp(want + 5, devnm) == 0;
++	return (devname && strcmp(want, devname) == 0) ||
++		(path && strcmp(want, path) == 0);
 +}
 +
 +/*
@@ -363,7 +359,7 @@ index eaf956ee..a1d9b3bc 100644
 + * setting the last line in the file that names the array wins.
 + */
 +static void cache_rules_find(const char *devname, const char *path,
-+			     const char *devnm, int uuid[4], int swapuuid,
++			     int uuid[4], int swapuuid,
 +			     int *write_cache, long *read_ahead)
 +{
 +	struct cache_rule *cr;
@@ -375,8 +371,7 @@ index eaf956ee..a1d9b3bc 100644
 +
 +		if (!cr->uuid_set)
 +			match = cr->devname &&
-+				cache_name_matches(cr->devname, devname,
-+						   path, devnm);
++				cache_name_matches(cr->devname, devname, path);
 +		else
 +			match = uuid && same_uuid(uuid, cr->uuid, swapuuid);
 +		if (!match)
@@ -492,7 +487,7 @@ index eaf956ee..a1d9b3bc 100644
 +
 +		if (strcmp(me->devnm, self) == 0)
 +			continue;
-+		cache_rules_find(NULL, me->path, me->devnm, me->uuid,
++		cache_rules_find(NULL, me->path, me->uuid,
 +				 map_swapuuid(me), &wc, &ra);
 +		if (wc != 0)
 +			continue;
@@ -678,7 +673,7 @@ index eaf956ee..a1d9b3bc 100644
 +
 +	if (!cache_rules)
 +		return;
-+	cache_rules_find(devname, NULL, sys_name, uuid, st->ss->swapuuid,
++	cache_rules_find(devname, NULL, uuid, st->ss->swapuuid,
 +			 &write_cache, &read_ahead);
 +	if (write_cache >= 0 || read_ahead >= 0)
 +		cache_apply(sys_name, write_cache, read_ahead, 0);
@@ -699,10 +694,10 @@ index eaf956ee..a1d9b3bc 100644
 +	map_read(&map);
 +	me = map_by_devnm(&map, devnm);
 +	if (me)
-+		cache_rules_find(devname, me->path, devnm, me->uuid,
++		cache_rules_find(devname, me->path, me->uuid,
 +				 map_swapuuid(me), &write_cache, &read_ahead);
 +	else
-+		cache_rules_find(devname, NULL, devnm, NULL, 0,
++		cache_rules_find(devname, NULL, NULL, 0,
 +				 &write_cache, &read_ahead);
 +	map_free(map);
 +	if (write_cache >= 0 || read_ahead >= 0)
@@ -710,10 +705,10 @@ index eaf956ee..a1d9b3bc 100644
 +}
 diff --git a/tests/06cache b/tests/06cache
 new file mode 100644
-index 00000000..1fcc90bb
+index 00000000..4268367c
 --- /dev/null
 +++ b/tests/06cache
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,160 @@
 +# The CACHE line: member write caches and the array's read-ahead are set
 +# when the array is assembled, and the monitor sets them on a member that
 +# joins later.  scsi_debug gives SCSI disks whose Caching mode page can be
@@ -790,8 +785,8 @@ index 00000000..1fcc90bb
 +expect_all "write through"
 +mdadm -S $md0
 +
-+# Incremental assembly applies the line, and name= matches the kernel name,
-+# which is all the monitor knows of an array without an ARRAY line.
++# Incremental assembly applies the line, and name= matches an array that
++# the monitor knows only by its kernel name, as there is no ARRAY line.
 +set_all "write back"
 +echo "CACHE uuid=$uuid write-cache=off" > $conf
 +for d in $s0 $s1 $s2 $s3; do
@@ -801,7 +796,9 @@ index 00000000..1fcc90bb
 +mdnm=$(cd /sys/block && ls -d md* | head -1)
 +[ -n "$mdnm" ] || die "incremental assembly started no array"
 +set_all "write back"
-+echo "CACHE name=/dev/$mdnm write-cache=off" > $conf
++mdname=$(mdadm -D --export /dev/$mdnm | sed -n 's/^MD_DEVNAME=//p')
++[ -n "$mdname" ] || die "/dev/$mdnm has no name"
++echo "CACHE name=/dev/md/$mdname write-cache=off" > $conf
 +mdadm --monitor --oneshot --scan --no-sharing --config=$conf
 +expect_all "write through"
 +mdadm -S /dev/$mdnm
