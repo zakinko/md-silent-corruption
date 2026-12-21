@@ -1,6 +1,6 @@
-From fe88e50132f05346a6ffb8c867105dfa3886cf83 Mon Sep 17 00:00:00 2001
+From 3742db0fa060f7d3ba49a83fb5bc2e16eb8e504e Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 08:36:14 +0900
+Date: Tue, 22 Dec 2026 08:40:00 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
  predicts failure
 
@@ -34,7 +34,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  tests/07monitor-replace | 126 ++++++++
  8 files changed, 979 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
- create mode 100755 tests/07monitor-replace
+ create mode 100644 tests/07monitor-replace
 
 diff --git a/Makefile b/Makefile
 index df6ca60b..b0b70892 100644
@@ -408,7 +408,7 @@ index 4a709862..04f230c9 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..1e9bcf31
+index 00000000..87666494
 --- /dev/null
 +++ b/replace.c
 @@ -0,0 +1,659 @@
@@ -1023,7 +1023,7 @@ index 00000000..1e9bcf31
 +		    !(dev->disk.state & (1 << MD_DISK_FAULTY)) &&
 +		    !member_state(sra, dev, "journal") &&
 +		    (!dev->component_size || !sra->component_size ||
-+		     dev->component_size >= sra->component_size * 2)) {
++		     dev->component_size >= sra->component_size)) {
 +			free_spares++;
 +		}
 +
@@ -1072,7 +1072,7 @@ index 00000000..1e9bcf31
 +	sysfs_free(sra);
 +}
 diff --git a/tests/07monitor-replace b/tests/07monitor-replace
-new file mode 100755
+new file mode 100644
 index 00000000..bbf7e4af
 --- /dev/null
 +++ b/tests/07monitor-replace

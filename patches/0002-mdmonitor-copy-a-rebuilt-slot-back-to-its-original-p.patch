@@ -1,6 +1,6 @@
-From e3a36f9febeb4464cba7e1e87726cd598f92a307 Mon Sep 17 00:00:00 2001
+From 0729d8f7af8bb60a9c98321ceab2012206ca2666 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 08:36:14 +0900
+Date: Tue, 22 Dec 2026 08:40:00 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
  position
 
@@ -252,7 +252,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index 1e9bcf31..d7d1870b 100644
+index 87666494..782a7880 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -378,7 +378,7 @@ index 1e9bcf31..d7d1870b 100644
  	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
 @@ -611,6 +677,8 @@ void replace_check(char *devnm,
  		    (!dev->component_size || !sra->component_size ||
- 		     dev->component_size >= sra->component_size * 2)) {
+ 		     dev->component_size >= sra->component_size)) {
  			free_spares++;
 +			spares++;
 +			spare = dev;
@@ -460,7 +460,7 @@ index 1e9bcf31..d7d1870b 100644
  	sysfs_free(sra);
  }
 diff --git a/tests/07monitor-replace b/tests/07monitor-replace
-index bbf7e4af..7a58899d 100755
+index bbf7e4af..7a58899d 100644
 --- a/tests/07monitor-replace
 +++ b/tests/07monitor-replace
 @@ -1,5 +1,6 @@
