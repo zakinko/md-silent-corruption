@@ -1,4 +1,4 @@
-From 6050b212d28a0cf0629168dda95faf3ad449dd66 Mon Sep 17 00:00:00 2001
+From 6b0d1def66f880be991dfaccf68b97c1ae9fd953 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:05:58 +0900
 Subject: [PATCH] mdmonitor: replace failing members early and copy back
@@ -37,9 +37,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h                 |  18 ++
  mdmonitor.c             |  18 ++
  policy.c                |  20 ++
- replace.c               | 454 ++++++++++++++++++++++++++++++++++++++++
+ replace.c               | 459 ++++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace | 119 +++++++++++
- 9 files changed, 744 insertions(+), 3 deletions(-)
+ 9 files changed, 749 insertions(+), 3 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -366,10 +366,10 @@ index cd0e6391..ad6a88f4 100644
  	char **paths = NULL;
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..1ff1d386
+index 00000000..35b049f1
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,459 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails, and copy back to the
@@ -390,6 +390,9 @@ index 00000000..1ff1d386
 + */
 +
 +#include "mdadm.h"
++#include "xmalloc.h"
++
++#include <limits.h>
 +
 +#include <scsi/sg.h>
 +#include <scsi/scsi.h>
@@ -483,7 +486,7 @@ index 00000000..1ff1d386
 +static struct rpl_drive *rpl_drives;
 +static struct rpl_array *rpl_arrays;
 +
-+static int rpl_sg_io(int fd, unsigned char *cdb, int cdb_len, int dir,
++static int rpl_sg_io(int fd, unsigned char *cdb, unsigned char cdb_len, int dir,
 +		     void *buf, unsigned int len, unsigned char *sense)
 +{
 +	sg_io_hdr_t sg = {0};
@@ -702,7 +705,8 @@ index 00000000..1ff1d386
 +
 +static char *member_path(struct mdinfo *dev)
 +{
-+	return disk_id_path(makedev(dev->disk.major, dev->disk.minor));
++	return disk_id_path(makedev((unsigned int)dev->disk.major,
++				    (unsigned int)dev->disk.minor));
 +}
 +
 +static struct rpl_array *rpl_array(const char *devnm)
@@ -778,7 +782,8 @@ index 00000000..1ff1d386
 +			struct rpl_drive *drv;
 +			const char *why;
 +
-+			drv = rpl_drive(makedev(dev->disk.major, dev->disk.minor));
++			drv = rpl_drive(makedev((unsigned int)dev->disk.major,
++						(unsigned int)dev->disk.minor));
 +			if (drv->requested)
 +				continue;
 +			why = predict_failure(drv, rc);
