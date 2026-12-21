@@ -47,8 +47,9 @@ four-disk raid6 rebuilding one member while two others cannot read the
 same two rows names the four lost data blocks, and reading finds
 exactly those four.  Without the patch the same runs name nothing.
 W=1/2/3 with gcc and clang, sparse and smatch report nothing new in
-raid5.c; checkpatch --strict only notes the existing In_sync, Faulty and
-R5_Insync names.
+raid5.c.  checkpatch --strict only notes the existing names In_sync,
+Faulty and R5_Insync.
+
 
  drivers/md/raid5.c | 39 +++++++++++++++++++++++++++++++++++++++
  1 file changed, 39 insertions(+)
