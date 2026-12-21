@@ -1,4 +1,4 @@
-From df67959d1e66f699ecaf4829ed8cba54949b0b15 Mon Sep 17 00:00:00 2001
+From fcf8e64714d1eeaa5378cd261bdf76a43ef3c739 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:42:53 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -17,22 +17,23 @@ page for SCSI drives) and, optionally, the growth of the reallocated,
 pending and uncorrectable sector counts of ATA drives.  Each physical
 drive is read once per interval, 30 minutes by default, however many
 arrays or partitions it holds.  When the array has a free spare large
-enough, the member is marked want_replacement and ReplacementStarted is
-reported; otherwise FailurePredicted is reported once.
+enough, and not needed for a missing member first, the member is
+marked want_replacement and ReplacementStarted is reported; otherwise
+FailurePredicted is reported once for that member.
 
-A REPLACE line alone is enough for --monitor --scan to run.
+A REPLACE line with smart=yes is enough for --monitor --scan to run.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile                |   2 +-
  config.c                |  59 +++-
  man/mdadm.8.in          |  25 +-
- man/mdadm.conf.5.in     |  54 ++++
+ man/mdadm.conf.5.in     |  64 ++++
  mdadm.h                 |  25 ++
- mdmonitor.c             |  34 ++-
- replace.c               | 658 ++++++++++++++++++++++++++++++++++++++++
+ mdmonitor.c             |  34 +-
+ replace.c               | 696 ++++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace | 126 ++++++++
- 8 files changed, 978 insertions(+), 5 deletions(-)
+ 8 files changed, 1026 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -198,10 +199,10 @@ index 7b9b87c7..d785a0a7 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..32618af7 100644
+index a5b3f323..bc8a4feb 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,58 @@ metadata.
+@@ -621,6 +621,68 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -229,11 +230,21 @@ index a5b3f323..32618af7 100644
 +.B ReplacementStarted
 +event is reported.  Without one, a
 +.B FailurePredicted
-+event is reported once and nothing else is done.
++event is reported once for each array the drive's members are in, and
++nothing else is done.  A degraded array's spare goes to the missing
++member first, so it is not counted.
 +
-+With only a
++NVMe drives are not read: they do not answer these commands through
++SG_IO.  A drive that has no
++.I /sys/block/*/device/wwid
++cannot be told from another drive later found under the same name, so
++its baseline is kept.
++
++With a
 +.B REPLACE
-+line and no mail address or program,
++line that has
++.B smart=yes
++and no mail address or program,
 +.B "mdadm \-\-monitor \-\-scan"
 +still runs.
 +.TP
@@ -260,7 +271,7 @@ index a5b3f323..32618af7 100644
  .TP
  .B PROBING
  The
-@@ -766,6 +818,8 @@ sync_speed_max=1000000
+@@ -766,6 +828,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -408,10 +419,10 @@ index 4a709862..04f230c9 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..b9e3aa83
+index 00000000..5bef7c6e
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,658 @@
+@@ -0,0 +1,696 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -536,9 +547,9 @@ index 00000000..b9e3aa83
 +	bool have_base;
 +	unsigned long long base[RPL_NR_ATTRS];
 +	unsigned int pass;
++	/* CLOCK_MONOTONIC seconds of the last reading */
 +	time_t checked;
 +	const char *why;
-+	bool reported;
 +	struct rpl_drive *next;
 +};
 +
@@ -548,6 +559,9 @@ index 00000000..b9e3aa83
 +	char devnm[MD_NAME_MAX];
 +	dev_t marked[MAX_DISKS];
 +	int nr_marked;
++	/* members whose prediction has been reported without a spare */
++	dev_t reported[MAX_DISKS];
++	int nr_reported;
 +	struct rpl_array *next;
 +};
 +
@@ -785,13 +799,17 @@ index 00000000..b9e3aa83
 +					      rc->interval;
 +	unsigned char data[RPL_SECTOR];
 +	char path[PATH_MAX];
-+	time_t now = time(NULL);
++	struct timespec ts;
++	time_t now;
 +	int fd, i, failing = -1;
 +	bool ata;
 +
++	/* the wall clock can be stepped; the interval should not be */
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	now = ts.tv_sec;
 +	/* once per pass however many members share the disk */
 +	if (drv->pass == rpl_pass ||
-+	    (drv->checked && now - drv->checked < interval))
++	    (drv->pass && now - drv->checked < interval))
 +		return drv->why;
 +	drv->pass = rpl_pass;
 +	drv->checked = now;
@@ -843,9 +861,15 @@ index 00000000..b9e3aa83
 +{
 +	char buf[SYSFS_MAX_BUF_SIZE];
 +
++	char *w, *save = NULL;
++
 +	if (sysfs_get_str(sra, dev, "state", buf, sizeof(buf)) <= 0)
 +		return false;
-+	return strstr(buf, word) != NULL;
++	/* whole words: "replacement" is also the tail of "want_replacement" */
++	for (w = strtok_r(buf, ",\n", &save); w; w = strtok_r(NULL, ",\n", &save))
++		if (strcmp(w, word) == 0)
++			return true;
++	return false;
 +}
 +
 +static dev_t member_devid(struct mdinfo *dev)
@@ -960,24 +984,41 @@ index 00000000..b9e3aa83
 +	return false;
 +}
 +
-+/* forget members marked earlier that are no longer in the array */
-+static void prune_marked(struct rpl_array *arr, struct mdinfo *sra)
++static bool was_reported(struct rpl_array *arr, dev_t devid)
++{
++	int i;
++
++	for (i = 0; i < arr->nr_reported; i++)
++		if (arr->reported[i] == devid)
++			return true;
++	return false;
++}
++
++/* drop the devices in @list that are no longer working members */
++static void prune_list(struct mdinfo *sra, dev_t *list, int *nr)
 +{
 +	int i = 0;
 +
-+	while (i < arr->nr_marked) {
++	while (i < *nr) {
 +		struct mdinfo *dev;
 +
 +		for (dev = sra->devs; dev; dev = dev->next)
-+			if (member_devid(dev) == arr->marked[i] &&
++			if (member_devid(dev) == list[i] &&
 +			    !(dev->disk.state & (1 << MD_DISK_FAULTY)))
 +				break;
 +		if (dev) {
 +			i++;
 +			continue;
 +		}
-+		arr->marked[i] = arr->marked[--arr->nr_marked];
++		list[i] = list[--*nr];
 +	}
++}
++
++/* forget members marked earlier that are no longer in the array */
++static void prune_marked(struct rpl_array *arr, struct mdinfo *sra)
++{
++	prune_list(sra, arr->marked, &arr->nr_marked);
++	prune_list(sra, arr->reported, &arr->nr_reported);
 +}
 +
 +
@@ -997,6 +1038,7 @@ index 00000000..b9e3aa83
 +	char disc[NAME_MAX + 6];
 +	int uuid[4];
 +	int free_spares = 0;
++	int members = 0;
 +
 +	if (!rc->smart)
 +		return;
@@ -1029,13 +1071,21 @@ index 00000000..b9e3aa83
 +	/*
 +	 * md copies to one spare per member marked, so mark no more members
 +	 * than there are spares not already claimed; the rest wait for a
-+	 * later pass.
++	 * later pass.  An empty slot takes a spare before any replacement
++	 * does (raid5_add_disk() fills a missing slot before it looks
++	 * for a member that wants replacing), so count those as claimed too.
 +	 */
-+	for (dev = sra->devs; dev; dev = dev->next)
-+		if (dev->disk.raid_disk >= 0 &&
-+		    !(dev->disk.state & (1 << MD_DISK_FAULTY)) &&
++	for (dev = sra->devs; dev; dev = dev->next) {
++		if (dev->disk.raid_disk < 0 ||
++		    (dev->disk.state & (1 << MD_DISK_FAULTY)) ||
 +		    member_state(sra, dev, "replacement"))
++			continue;
++		members++;
++		if (member_state(sra, dev, "want_replacement"))
 +			free_spares--;
++	}
++	if (sra->array.raid_disks > members)
++		free_spares -= sra->array.raid_disks - members;
 +
 +	for (dev = sra->devs; dev; dev = dev->next) {
 +		int slot = dev->disk.raid_disk;
@@ -1053,17 +1103,16 @@ index 00000000..b9e3aa83
 +		drv = rpl_drive(disk);
 +		why = predict_failure(drv, rc);
 +		if (!why || was_marked(arr, member_devid(dev)) ||
-+		    member_state(sra, dev, "replacement"))
++		    member_state(sra, dev, "want_replacement"))
 +			continue;
 +		snprintf(disc, sizeof(disc), "/dev/%s", dev->sys_name + 4);
 +		if (free_spares > 0 &&
 +		    sysfs_set_str(sra, dev, "state", "want_replacement") == 0) {
 +			arr->marked[arr->nr_marked++] = member_devid(dev);
 +			free_spares--;
-+			drv->reported = true;
 +			event(REPLACE_STARTED, why, disc);
-+		} else if (!drv->reported) {
-+			drv->reported = true;
++		} else if (!was_reported(arr, member_devid(dev))) {
++			arr->reported[arr->nr_reported++] = member_devid(dev);
 +			event(REPLACE_PREDICTED, why, disc);
 +		}
 +	}
