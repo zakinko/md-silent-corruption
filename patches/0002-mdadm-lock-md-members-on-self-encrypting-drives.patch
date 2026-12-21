@@ -1,4 +1,4 @@
-From e89f4762d50664b01e89fc875074561aa12fe3d3 Mon Sep 17 00:00:00 2001
+From 6aac7f0ccc7dabc4bee5386c67594cee6f74b71b Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -557,7 +557,7 @@ index 00000000..2192b0fd
 +}
 diff --git a/tests/06sed b/tests/06sed
 new file mode 100644
-index 00000000..10ac5100
+index 00000000..86b2b56d
 --- /dev/null
 +++ b/tests/06sed
 @@ -0,0 +1,100 @@
@@ -618,7 +618,7 @@ index 00000000..10ac5100
 +#    already set up (locking enabled) is not taken over again
 +mdadm /dev/md/sedt --fail $dev1 --remove $dev1
 +rm -f $log
-+SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm /dev/md/sedt --config=$conf --add $dev2
++SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm --manage /dev/md/sedt --config=$conf --add $dev2
 +expect "^$dev2 lr-setup lr=1 $(range_of $dev2) rle=1 wle=1 key=ok"
 +expect "^$dev2 lock-unlock lr=1 state=2 key=ok"
 +reject "take-ownership"
