@@ -1,4 +1,4 @@
-From c1575c33533629806f0dca7751d455ebcd829406 Mon Sep 17 00:00:00 2001
+From f3c0c89c93fcccc74a83af315ec2b4f1f71fe5f9 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Fri, 18 Dec 2026 07:57:56 +0900
 Subject: [PATCH 1/2] md/raid5: decide under device_lock whether a read error
@@ -28,15 +28,17 @@ that could have been failed.  A second member thus sees the first either
 as counted or as failed, and a member is never counted twice, not even
 when two of its own reads fail at once.  When failing would take the
 array past its limit, the member is kept and the error goes the way of
-the other uncorrectable read errors: one more read without merging if
-that has not been tried, then a bad block.  The log says the member is
-kept, not that it is being failed.
+the other uncorrectable read errors.  The log says the member is kept,
+not that it is being failed.  The limit now comes from
+raid5_calc_degraded() rather than mddev->degraded; outside a reshape the
+two agree, and during one this matches has_failed().
 
 This only holds for members with a bad block log that has room.
 rdev_set_badblocks() fails the member itself when it cannot record the
 block, as it already does in the degraded case, so on such members two
-failures can still both go through.  Failures for other reasons still
-go straight to md_error().
+failures can still both go through.  Failures for other reasons, such as
+write errors or a member failed through sysfs, still go straight to
+md_error(), and a race with those is not closed here.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---

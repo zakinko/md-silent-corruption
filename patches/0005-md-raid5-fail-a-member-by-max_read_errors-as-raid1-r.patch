@@ -1,4 +1,4 @@
-From 5753e3cac1c8641fdc7f64e4b46f53f60538085c Mon Sep 17 00:00:00 2001
+From 67e126ee00757e5d7dbaefa74300d2ba04955298 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:35:51 +0900
 Subject: [PATCH 2/2] md/raid5: fail a member by max_read_errors, as
