@@ -1,4 +1,4 @@
-From 6aac7f0ccc7dabc4bee5386c67594cee6f74b71b Mon Sep 17 00:00:00 2001
+From 534b65f2e86b225c52f562a443524b13cf2c9a98 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -228,7 +228,7 @@ index baffb2bf..54677584 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..2192b0fd
+index 00000000..4d69094a
 --- /dev/null
 +++ b/sed.c
 @@ -0,0 +1,323 @@
@@ -340,7 +340,7 @@ index 00000000..2192b0fd
 +
 +	while (got < sizeof(buf) &&
 +	       (n = read(fd, buf + got, sizeof(buf) - got)) > 0)
-+		got += n;
++		got += (size_t)n;
 +	if (got > 0 && buf[got - 1] == '\n')
 +		got--;
 +	if (got == 0 || got > SED_KEY_MAX) {
@@ -348,7 +348,7 @@ index 00000000..2192b0fd
 +		return -1;
 +	}
 +	memcpy(key->key, buf, got);
-+	key->key_len = got;
++	key->key_len = (__u8)got;	/* got <= SED_KEY_MAX */
 +	key->key_type = OPAL_INCLUDED;
 +	memset(buf, 0, sizeof(buf));
 +	return 0;
