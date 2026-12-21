@@ -1,4 +1,4 @@
-From 4ff4a12d2a9f15e7f080cd1bfd8abea7741758a1 Mon Sep 17 00:00:00 2001
+From 1b94327a2d808a94a7229c1b0635500450290ee5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Fri, 18 Dec 2026 07:57:56 +0900
 Subject: [PATCH 3/4] md/raid5: decide under device_lock whether a read error
@@ -11,91 +11,128 @@ reads degraded without a lock, and degraded only changes when
 raid5_error() runs.  Read completions run on several CPUs, so two
 members whose reads fail at the same time can both see the array short
 of its limit and both be failed, taking a RAID5 array down where,
-taken one after the other, the second would have kept its data with a
-bad block.
+taken one after the other, the second would have been kept with a bad
+block.
 
-Make the decision in raid5_fail_read_member() under device_lock, and
-count the members that have been let through to md_error() but are
-not yet failed, so that a second one sees the first.  The branch for a
-read error that a rewrite did not correct already records a bad block
-and keeps an in-sync member, so it does not need the check.  Failures
-for other reasons still go straight to md_error().
+Make the decision in raid5_read_error_fails() under device_lock.  An
+in-sync member that is let through to md_error() is marked in its
+disk_info and counted in conf->read_failing, and raid5_error() drops
+the mark and the count under the same lock as it sets Faulty, so a
+second member sees the first either as counted or as failed, and a
+member is never counted twice, not even when two of its own reads fail
+at once.  When failing would take the array past its limit, the member
+is kept and the error goes the way of the other uncorrectable read
+errors: one more read without merging if that has not been tried,
+then a bad block.  The log says the member is kept, not that it is
+being failed.
+
+This only holds for members with a bad block log that has room.
+rdev_set_badblocks() fails the member itself when it cannot record the
+block, as it already does in the degraded case, so on such members two
+failures can still both go through.  Failures for other reasons still
+go straight to md_error().
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/raid5.c | 39 ++++++++++++++++++++++++++++++++++++++-
- drivers/md/raid5.h |  4 ++++
- 2 files changed, 42 insertions(+), 1 deletion(-)
+ drivers/md/raid5.c | 49 +++++++++++++++++++++++++++++++++++++++++++++-
+ drivers/md/raid5.h |  7 +++++++
+ 2 files changed, 55 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 29d4f57e4b54..86135445f52b 100644
+index 29d4f57e4b54..fce751a0db92 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -2761,6 +2761,39 @@ static void shrink_stripes(struct r5conf *conf)
+@@ -2761,6 +2761,40 @@ static void shrink_stripes(struct r5conf *conf)
  	conf->slab_cache = NULL;
  }
  
 +/*
-+ * A read error that is not to be retried or rewritten fails the member,
-+ * unless that would take the array past its redundancy, in which case
-+ * the block is recorded as bad and the member kept, as when the array
-+ * was already degraded.  Read completions run on several CPUs, and
-+ * md_error() only counts the member as failed once raid5_error() has
-+ * run, so two members failing at once would each see the array short of
-+ * its limit.  Decide under device_lock, counting the members that have
-+ * been let through but are not yet failed.
++ * A member with too many read errors is failed, unless that would take
++ * the array past its redundancy: then the block is recorded as bad and
++ * the member kept, as when the array is already degraded.  Read
++ * completions run on several CPUs, and a member only counts as failed
++ * once raid5_error() has run, so decide under device_lock and count the
++ * in-sync members let through to md_error() until raid5_error() fails
++ * them.  A member already let through is not counted again.  Returns
++ * true if the member is to be failed.
 + */
-+static bool raid5_fail_read_member(struct r5conf *conf, struct md_rdev *rdev)
++static bool raid5_read_error_fails(struct r5conf *conf, int disk,
++				   struct md_rdev *rdev)
 +{
++	struct disk_info *di = &conf->disks[disk];
 +	unsigned long flags;
-+	bool keep;
++	bool fail = true;
 +
 +	spin_lock_irqsave(&conf->device_lock, flags);
-+	keep = test_bit(In_sync, &rdev->flags) &&
-+	       raid5_calc_degraded(conf) + conf->read_failing >=
-+	       conf->max_degraded;
-+	if (!keep)
-+		conf->read_failing++;
++	if (test_bit(Faulty, &rdev->flags) ||
++	    !test_bit(In_sync, &rdev->flags) || di->rdev != rdev ||
++	    di->read_failing)
++		goto out;
++	if (raid5_calc_degraded(conf) + conf->read_failing >=
++	    conf->max_degraded) {
++		fail = false;
++		goto out;
++	}
++	di->read_failing = true;
++	conf->read_failing++;
++out:
 +	spin_unlock_irqrestore(&conf->device_lock, flags);
-+	if (keep)
-+		return false;
-+
-+	md_error(conf->mddev, rdev);
-+
-+	spin_lock_irqsave(&conf->device_lock, flags);
-+	conf->read_failing--;
-+	spin_unlock_irqrestore(&conf->device_lock, flags);
-+	return true;
++	return fail;
 +}
 +
  static void raid5_end_read_request(struct bio * bi)
  {
  	struct stripe_head *sh = bi->bi_private;
-@@ -2878,8 +2911,12 @@ static void raid5_end_read_request(struct bio * bi)
- 			if (set_bad && test_bit(In_sync, &rdev->flags))
- 				rdev_set_badblocks(rdev, sh->sector,
- 						   RAID5_STRIPE_SECTORS(conf), 0);
--			else
-+			else if (set_bad ||
-+				 test_bit(R5_ReadRepl, &sh->dev[i].flags))
- 				md_error(conf->mddev, rdev);
-+			else if (!raid5_fail_read_member(conf, rdev))
-+				rdev_set_badblocks(rdev, sh->sector,
-+						   RAID5_STRIPE_SECTORS(conf), 0);
- 		}
- 	}
- 	rdev_dec_pending(rdev, conf->mddev);
+@@ -2851,7 +2885,13 @@ static void raid5_end_read_request(struct bio * bi)
+ 				(unsigned long long)s,
+ 				rdev->bdev);
+ 		} else if (atomic_read(&rdev->read_errors) > max_nr_stripes) {
+-			if (!test_bit(Faulty, &rdev->flags)) {
++			if (!raid5_read_error_fails(conf, i, rdev)) {
++				set_bad = 1;
++				pr_warn_ratelimited("md/raid:%s: too many read errors, but failing %pg would stop the array; keeping it (sector %llu)\n",
++						    mdname(conf->mddev),
++						    rdev->bdev,
++						    (unsigned long long)s);
++			} else if (!test_bit(Faulty, &rdev->flags)) {
+ 				pr_warn("md/raid:%s: %d read_errors > %d stripes\n",
+ 				    mdname(conf->mddev),
+ 				    atomic_read(&rdev->read_errors),
+@@ -2969,6 +3009,13 @@ static void raid5_error(struct mddev *mddev, struct md_rdev *rdev)
+ 		mdname(mddev), rdev->bdev);
+ 
+ 	spin_lock_irqsave(&conf->device_lock, flags);
++	if (rdev->raid_disk >= 0 &&
++	    rdev->raid_disk < conf->disks_cnt &&
++	    conf->disks[rdev->raid_disk].rdev == rdev &&
++	    conf->disks[rdev->raid_disk].read_failing) {
++		conf->disks[rdev->raid_disk].read_failing = false;
++		conf->read_failing--;
++	}
+ 	set_bit(Faulty, &rdev->flags);
+ 	clear_bit(In_sync, &rdev->flags);
+ 	mddev->degraded = raid5_calc_degraded(conf);
 diff --git a/drivers/md/raid5.h b/drivers/md/raid5.h
-index e64be9ef8240..e5086f5c411b 100644
+index e64be9ef8240..2075c778bb4e 100644
 --- a/drivers/md/raid5.h
 +++ b/drivers/md/raid5.h
-@@ -680,6 +680,10 @@ struct r5conf {
+@@ -475,6 +475,9 @@ struct disk_info {
+ 	struct md_rdev	*rdev;
+ 	struct md_rdev	*replacement;
+ 	struct page	*extra_page; /* extra page to use in prexor */
++	bool		read_failing; /* rdev let through to md_error() for
++				       * read errors, under device_lock
++				       */
+ };
+ 
+ /*
+@@ -680,6 +683,10 @@ struct r5conf {
  	int			pool_size; /* number of disks in stripeheads in pool */
  	int			disks_cnt; /* number of entries in disks[] array */
  	spinlock_t		device_lock;
 +	int			read_failing;	/* members being failed for a
 +						 * read error, under device_lock,
-+						 * see raid5_fail_read_member()
++						 * see raid5_read_error_fails()
 +						 */
  	struct disk_info	*disks;
  	struct bio_set		bio_split;
