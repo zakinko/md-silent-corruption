@@ -1,29 +1,29 @@
-From e5dd6d13e946bc49ea644e266e06085ae8f99732 Mon Sep 17 00:00:00 2001
+From ed1fbdbb13d9fccc33a591f4e005d1d6a076be34 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 04:12:33 +0900
+Date: Tue, 22 Dec 2026 05:14:38 +0900
 Subject: [PATCH] md/raid5: name the array blocks lost when recovery cannot
  rebuild a stripe
 
-When a member fails while the array is already degraded as far as it
-can be, or a read error hits a member during recovery, recovery cannot
-rebuild that stripe.  handle_failed_sync() then records a bad block on
-the member being rebuilt and carries on, and the member that could not
-be read keeps the bad block raid5_end_read_request() gave it.  Reads of
-the stripe's lost data blocks fail from then on, which is what a
-hardware RAID controller calls a puncture.
+When recovery cannot read a block from a member and the array has no
+other redundancy left, it cannot rebuild that stripe.
+handle_failed_sync() then records a bad block on the member being
+rebuilt and carries on, and the member that could not be read keeps the
+bad block raid5_end_read_request() gave it. Reads of the stripe's lost
+data blocks fail from then on, which is what a hardware RAID controller
+calls a puncture.
 
-Nothing says which part of the array was lost.  The only message is
-"read error not correctable" with the sector on the member that failed
-to read, and the bad block lists in sysfs are per member too; turning
-either into a file system block needs the array geometry.  raid1 logs
+Nothing says which part of the array was lost. The only message is "read
+error not correctable" with the sector on the member that failed to
+read, and the bad block lists in sysfs are per member too; turning
+either into a file system block needs the array geometry. raid1 logs
 "unrecoverable I/O read error for block" with the array sector when
 recovery finds a block it cannot read from any mirror, and raid10 logs
 "cannot recovery sector".
 
 Log the array sector of each data block in the stripe that recovery
 could not rebuild, with the same text as raid1, once the bad blocks are
-recorded.  Parity blocks are not named, as nothing above the array
-reads them.
+recorded. Parity blocks are not named, as nothing above the array reads
+them.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
