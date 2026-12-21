@@ -309,8 +309,11 @@ nilfs_timeout_case() {
 	echo 1000 > /sys/block/nbf0/queue/io_timeout
 	echo "write cache: $(cat /sys/block/nbf0/queue/write_cache)"
 	mkdir -p /mnt/nf
-	mkfs.nilfs2 -q -f /dev/nbf0 >/dev/null 2>&1 &&
-	mount -t nilfs2 /dev/nbf0 /mnt/nf || {
+	# mkfs.nilfs2 asks /etc/mtab whether the disk is mounted
+	[ -e /etc/mtab ] || ln -s /proc/mounts /etc/mtab
+	mkfs.nilfs2 -q -f /dev/nbf0 2>&1 | tail -5
+	mount -t nilfs2 /dev/nbf0 /mnt/nf 2>&1 || {
+		dmesg | tail -10
 		expect "nilfs-timeout: mkfs and mount" 1; nb_remove nbf0; return; }
 	# once to settle what the first fsync after mount adds, once to count
 	dd if=/dev/urandom of=/mnt/nf/e bs=4k count=1 conv=fsync 2>/dev/null
