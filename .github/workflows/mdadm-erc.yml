@@ -55,7 +55,7 @@ jobs:
           for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
       - name: test-07monitor-erc
         run: |
-          sudo modprobe scsi_debug num_tgts=1 && sudo rmmod scsi_debug && echo "scsi_debug ok"
+          modinfo scsi_debug | head -3
           d=$PWD/inst
           sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
           sudo mkdir -p /mnt/t
@@ -63,4 +63,5 @@ jobs:
           set +e
           sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=07monitor-erc --save-logs --logdir=/mnt/t/logs; rc=$?
           sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -80 "$1"' _ {} \; 2>/dev/null
+          grep -q SKIPPING /mnt/t/logs/07monitor-erc.log && { echo "test was skipped"; exit 1; }
           exit $rc
