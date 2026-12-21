@@ -1,4 +1,4 @@
-From 7c5a679cd85d0c923cd04e9e67584d12ffe084b0 Mon Sep 17 00:00:00 2001
+From cf3b77fb4bf38b9183983f46f4bc6384adddf71b Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:24:32 +0900
 Subject: [PATCH] mdcheck: add --speed-min and --speed-max
@@ -31,8 +31,8 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Makefile                            |   1 +
  misc/mdcheck.in                     | 105 ++++++++++++++-
  systemd/mdcheck_continue.service.in |   5 +-
- tests/19mdcheck-speed               | 191 ++++++++++++++++++++++++++++
- 4 files changed, 296 insertions(+), 6 deletions(-)
+ tests/19mdcheck-speed               | 195 ++++++++++++++++++++++++++++
+ 4 files changed, 300 insertions(+), 6 deletions(-)
  create mode 100644 tests/19mdcheck-speed
 
 diff --git a/Makefile b/Makefile
@@ -253,10 +253,10 @@ index 310afdf7..9729ebb7 100644
 +ExecStart=@MISCDIR@/mdcheck --start --duration ${MDADM_CHECK_DURATION} $MDADM_CHECK_OPTIONS
 diff --git a/tests/19mdcheck-speed b/tests/19mdcheck-speed
 new file mode 100644
-index 00000000..7f846d2d
+index 00000000..8ccf2364
 --- /dev/null
 +++ b/tests/19mdcheck-speed
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,195 @@
 +# mdcheck --speed-min/--speed-max set the array's own sync speed limits
 +# while its check runs, and put back what the array had before, on each
 +# of the ways a check ends: the window runs out, the check finishes, or
@@ -295,6 +295,13 @@ index 00000000..7f846d2d
 +# mdcheck must not hold the test suite's lock if it outlives the test.
 +run_mdcheck() {
 +	INVOCATION_ID=t "$mdcheck" "$@" 2>> "$log" {lockfd}>&-
++}
++
++# bg_mdcheck: start mdcheck in the background, with its own pid in $pid
++# so that signals reach mdcheck itself rather than a subshell.
++bg_mdcheck() {
++	INVOCATION_ID=t "$mdcheck" "$@" 2>> "$log" {lockfd}>&- &
++	pid=$!
 +}
 +
 +# expect <md> <min|max> <value>: "(system)" matches any system value.
@@ -341,7 +348,8 @@ index 00000000..7f846d2d
 +files() {
 +	local n
 +	n=$(ls $state/$1 2>/dev/null | wc -l)
-+	[[ $n -eq $2 ]] || die "expected $2 of $state/$1, found $n: $(ls $state)"
++	[[ $n -eq $2 ]] ||
++		die "expected $2 of $state/$1, found $n: $(ls $state) $(cat $log)"
 +}
 +
 +# The kernel rejects 0 and values that do not fit an unsigned int, so
@@ -359,8 +367,7 @@ index 00000000..7f846d2d
 +#    pauses them and puts the limits back.
 +set_own
 +: > "$log"
-+run_mdcheck --speed-min 900 --speed-max 1000 --duration "15 seconds" &
-+pid=$!
++bg_mdcheck --speed-min 900 --speed-max 1000 --duration "15 seconds"
 +sleep 3
 +expect_action check
 +expect_ours "900 (local)" "1000 (local)"
@@ -390,8 +397,7 @@ index 00000000..7f846d2d
 +#    its loop looks again: cleanup() finds them idle and puts the limits
 +#    back.
 +: > "$log"
-+run_mdcheck --speed-min 900 --speed-max 1000 --duration "2 minutes" &
-+pid=$!
++bg_mdcheck --speed-min 900 --speed-max 1000 --duration "2 minutes"
 +sleep 3
 +expect_action check
 +expect_ours "900 (local)" "1000 (local)"
@@ -414,8 +420,7 @@ index 00000000..7f846d2d
 +#    is left alone, and the next run, given no limits, puts the maximum
 +#    back from what the killed one recorded and leaves both alone after.
 +: > "$log"
-+run_mdcheck --speed-max 1000 --duration "2 minutes" &
-+pid=$!
++bg_mdcheck --speed-max 1000 --duration "2 minutes"
 +sleep 3
 +expect_action check
 +expect md0 min "500 (local)"
@@ -430,8 +435,7 @@ index 00000000..7f846d2d
 +files "Speed_*" 2
 +echo idle > /sys/block/md0/md/sync_action
 +echo idle > /sys/block/md1/md/sync_action
-+run_mdcheck --continue --duration "6 seconds" &
-+pid=$!
++bg_mdcheck --continue --duration "6 seconds"
 +sleep 3
 +grep -q "restoring sync speed limits of $md0" "$log" ||
 +	die "md0 limits not restored: $(cat $log)"
