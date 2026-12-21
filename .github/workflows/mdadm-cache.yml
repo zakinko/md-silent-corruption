@@ -30,19 +30,7 @@ jobs:
           for f in checkpatch.pl spelling.txt const_structs.checkpatch; do curl -sSfL -o $f "$u/$f?h=v6.12"; done
           for p in ci/patches/*.patch; do echo "== $p"; perl checkpatch.pl --no-tree --strict --show-types $p || true; done
       - name: strict-warnings
-        run: |
-          X="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wduplicated-cond -Wlogical-op -Wimplicit-fallthrough"
-          XC="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wimplicit-fallthrough -Wunreachable-code"
-          for t in base fix; do
-            for cc in gcc clang; do
-              if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
-              make -C $t clean >/dev/null 2>&1 || true
-              objs="config.o mdmonitor.o sysfs.o Assemble.o Incremental.o"
-              make -C $t -j4 CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|mdmonitor|sysfs|Assemble|Incremental)\.c:[0-9]+:[0-9]+: (warning|error)' | sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' | sort > w-$t-$cc.txt || true
-              wc -l w-$t-$cc.txt
-            done
-          done
-          for cc in gcc clang; do echo "== new $cc warnings (by message)"; comm -13 w-base-$cc.txt w-fix-$cc.txt; done
+        run: sh ci/ci/mdadm-strict-warnings.sh base fix config.c mdmonitor.c sysfs.c Assemble.c Incremental.c
       - name: sparse-cppcheck
         run: |
           cd fix
