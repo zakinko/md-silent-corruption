@@ -30,6 +30,8 @@ jobs:
           for f in checkpatch.pl spelling.txt const_structs.checkpatch; do curl -sSfL -o $f "$u/$f?h=v6.12"; done
           for p in ci/patches/*.patch; do echo "== $p"; perl checkpatch.pl --no-tree --strict --show-types $p || true; done
       - name: strict-warnings
+        # One job at a time: with -j the compilers' stderr interleaves
+        # mid-line and the counts change from run to run.
         # Fails when an object does not build.  Warnings are compared as
         # multisets of "file: message" so that moved lines do not count;
         # the full new set is printed with its line numbers.
@@ -42,7 +44,7 @@ jobs:
               if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
               objs="config.o mdmonitor.o"; [ $t = fix ] && objs="$objs erc.o"
               make -C $t clean >/dev/null 2>&1 || true
-              if ! make -C $t -j4 CC=$cc CWFLAGS="$f" $objs > log-$t-$cc.txt 2>&1; then
+              if ! make -C $t CC=$cc CWFLAGS="$f" $objs > log-$t-$cc.txt 2>&1; then
                 echo "BUILD FAILED: $t $cc"; tail -30 log-$t-$cc.txt; fail=1
               fi
               for o in $objs; do [ -f $t/$o ] || { echo "MISSING $t/$o ($cc)"; fail=1; }; done
