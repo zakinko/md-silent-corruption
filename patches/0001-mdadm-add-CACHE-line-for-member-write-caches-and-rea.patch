@@ -1,4 +1,4 @@
-From 4a5ff77aea28383f9c94acd92aaca4c33f76d21f Mon Sep 17 00:00:00 2001
+From b93d8d014e8255de406824f7128a04272194bd6d Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -173,7 +173,7 @@ index a5b3f323..cc7b4dc6 100644
  .B MONITORDELAY
  The
 diff --git a/mdadm.h b/mdadm.h
-index baffb2bf..2e2c74fd 100644
+index baffb2bf..0a06022d 100644
 --- a/mdadm.h
 +++ b/mdadm.h
 @@ -1427,6 +1427,11 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
@@ -182,9 +182,9 @@ index baffb2bf..2e2c74fd 100644
  extern void sysfsline(char *line);
 +extern void cacheline(char *line);
 +extern int cache_rules_present(void);
-+extern void cache_rules_apply(char *devnm, struct mdinfo *dev,
++extern void cache_rules_apply(const char *devnm, struct mdinfo *dev,
 +			      const struct supertype *st);
-+extern void cache_rules_monitor(char *devname, char *devnm);
++extern void cache_rules_monitor(const char *devname, char *devnm);
  
  #if __GNUC__ < 3
  struct stat64;
@@ -217,7 +217,7 @@ index 4a709862..e93cf07f 100644
  	st->raid = array.raid_disks;
  	st->err = 0;
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..ae6c51fc 100644
+index eaf956ee..0b43c6d2 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,6 +27,7 @@
@@ -391,7 +391,7 @@ index eaf956ee..ae6c51fc 100644
 +static int disk_cache_type(const char *sysdir, char *path, size_t len)
 +{
 +	char dir_path[PATH_MAX + 32];
-+	struct dirent *de;
++	const struct dirent *de;
 +	DIR *dir;
 +	int n = -1;
 +
@@ -571,7 +571,7 @@ index eaf956ee..ae6c51fc 100644
 +	sysfs_free(sra);
 +}
 +
-+void cache_rules_apply(char *devnm, struct mdinfo *dev,
++void cache_rules_apply(const char *devnm, struct mdinfo *dev,
 +		       const struct supertype *st)
 +{
 +	int write_cache;
@@ -589,7 +589,7 @@ index eaf956ee..ae6c51fc 100644
 + * For Monitor, when the array's state changes: members that joined since
 + * assembly get the settings.  The uuid comes from the map file.
 + */
-+void cache_rules_monitor(char *devname, char *devnm)
++void cache_rules_monitor(const char *devname, char *devnm)
 +{
 +	struct map_ent *map = NULL, *me;
 +	int write_cache;
