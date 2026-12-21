@@ -1,4 +1,4 @@
-From 31a2d1e75566c7732efd84e48558c1d37898b278 Mon Sep 17 00:00:00 2001
+From b0516f219c9e25830db25c1d034ffa3e86166cdd Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -31,13 +31,13 @@ then the reason it runs.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile            |   2 +-
- config.c            |  54 +++++++-
- erc.c               | 329 ++++++++++++++++++++++++++++++++++++++++++++
+ config.c            |  54 ++++++-
+ erc.c               | 340 ++++++++++++++++++++++++++++++++++++++++++++
  man/mdadm.conf.5.in |  44 ++++++
  mdadm.h             |  16 +++
  mdmonitor.c         |  48 ++++++-
  tests/07monitor-erc |  59 ++++++++
- 7 files changed, 549 insertions(+), 3 deletions(-)
+ 7 files changed, 560 insertions(+), 3 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -149,10 +149,10 @@ index 2556ce5..8ad49bb 100644
  	load_conffile();
 diff --git a/erc.c b/erc.c
 new file mode 100644
-index 0000000..2c2bfbe
+index 0000000..8e81d95
 --- /dev/null
 +++ b/erc.c
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,340 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Switch the drive's error recovery time limit with the array's redundancy.
@@ -228,8 +228,20 @@ index 0000000..2c2bfbe
 +#define RW_ERR_RECOVERY_LEN	(12)
 +#define RW_ERR_RTL_OFFSET	(10)
 +
-+static int erc_sg_io(int fd, unsigned char *cdb, int cdb_len, int dir,
-+		     void *buf, unsigned int len)
++static void put_be16(unsigned char *p, unsigned int v)
++{
++	p[0] = (unsigned char)(v >> 8);
++	p[1] = (unsigned char)v;
++}
++
++static void put_le16(unsigned char *p, unsigned int v)
++{
++	p[0] = (unsigned char)v;
++	p[1] = (unsigned char)(v >> 8);
++}
++
++static int erc_sg_io(int fd, unsigned char *cdb, unsigned char cdb_len,
++		     int dir, void *buf, unsigned int len)
 +{
 +	unsigned char sense[ERC_SENSE_LEN] = {0};
 +	sg_io_hdr_t sg = {0};
@@ -259,7 +271,7 @@ index 0000000..2c2bfbe
 +	unsigned char cdb[16] = {0};
 +
 +	cdb[0] = ATA_PASS_THROUGH_16;
-+	cdb[1] = (out ? ATA_PROT_PIO_DATA_OUT : ATA_PROT_PIO_DATA_IN) << 1;
++	cdb[1] = out ? ATA_PROT_PIO_DATA_OUT << 1 : ATA_PROT_PIO_DATA_IN << 1;
 +	cdb[2] = out ? ATA_PT_FLAGS_OUT : ATA_PT_FLAGS_IN;
 +	cdb[4] = feature;
 +	cdb[6] = 1;		/* one 512-byte block */
@@ -268,7 +280,7 @@ index 0000000..2c2bfbe
 +	cdb[12] = lba_high;
 +	cdb[14] = command;
 +
-+	return erc_sg_io(fd, cdb, sizeof(cdb),
++	return erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb),
 +			 out ? SG_DXFER_TO_DEV : SG_DXFER_FROM_DEV,
 +			 buf, ERC_SECTOR);
 +}
@@ -280,7 +292,8 @@ index 0000000..2c2bfbe
 +
 +	if (ata_pt16(fd, 0, ATA_CMD_IDENTIFY, 0, 0, 0, 0, id) < 0)
 +		return 0;
-+	w = id[ATA_ID_SCT_WORD * 2] | (id[ATA_ID_SCT_WORD * 2 + 1] << 8);
++	w = id[ATA_ID_SCT_WORD * 2] |
++	    (unsigned int)id[ATA_ID_SCT_WORD * 2 + 1] << 8;
 +	return (w & (ATA_ID_SCT_SUPPORTED | ATA_ID_SCT_ERC)) ==
 +		(ATA_ID_SCT_SUPPORTED | ATA_ID_SCT_ERC);
 +}
@@ -291,14 +304,10 @@ index 0000000..2c2bfbe
 +	unsigned char cmd[ERC_SECTOR] = {0};
 +
 +	/* SCT command words are little-endian */
-+	cmd[0] = SCT_ACTION_ERC & 0xff;
-+	cmd[1] = SCT_ACTION_ERC >> 8;
-+	cmd[2] = SCT_ERC_SET_TIMER & 0xff;
-+	cmd[3] = SCT_ERC_SET_TIMER >> 8;
-+	cmd[4] = selection & 0xff;
-+	cmd[5] = selection >> 8;
-+	cmd[6] = deciseconds & 0xff;
-+	cmd[7] = (deciseconds >> 8) & 0xff;
++	put_le16(cmd + 0, SCT_ACTION_ERC);
++	put_le16(cmd + 2, SCT_ERC_SET_TIMER);
++	put_le16(cmd + 4, selection);
++	put_le16(cmd + 6, deciseconds);
 +
 +	return ata_pt16(fd, 1, ATA_CMD_SMART, ATA_SMART_WRITE_LOG,
 +			ATA_SCT_COMMAND_LOG, ATA_SMART_LBA_MID,
@@ -322,15 +331,14 @@ index 0000000..2c2bfbe
 +
 +	memset(buf, 0, MODE_BUF_LEN);
 +	cdb[0] = SCSI_MODE_SENSE_10;
-+	cdb[2] = (pc << 6) | RW_ERR_RECOVERY_PAGE;
-+	cdb[7] = MODE_BUF_LEN >> 8;
-+	cdb[8] = MODE_BUF_LEN & 0xff;
-+	if (erc_sg_io(fd, cdb, sizeof(cdb), SG_DXFER_FROM_DEV,
-+		      buf, MODE_BUF_LEN) < 0)
++	cdb[2] = (unsigned char)(pc << 6 | RW_ERR_RECOVERY_PAGE);
++	put_be16(cdb + 7, MODE_BUF_LEN);
++	if (erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb),
++		      SG_DXFER_FROM_DEV, buf, MODE_BUF_LEN) < 0)
 +		return -1;
 +
-+	data_len = ((buf[0] << 8) | buf[1]) + 2;
-+	bd_len = (buf[6] << 8) | buf[7];
++	data_len = ((unsigned int)buf[0] << 8 | buf[1]) + 2;
++	bd_len = (unsigned int)buf[6] << 8 | buf[7];
 +	if (data_len > MODE_BUF_LEN)
 +		data_len = MODE_BUF_LEN;
 +	if (MODE_HDR10_LEN + bd_len + RW_ERR_RECOVERY_LEN > data_len)
@@ -359,18 +367,21 @@ index 0000000..2c2bfbe
 +	if (len < 0)
 +		return -1;
 +
-+	/* SPC-4: MODE DATA LENGTH is reserved in MODE SELECT, PS likewise */
++	/*
++	 * SPC-4: MODE DATA LENGTH and PS are reserved in MODE SELECT, and so
++	 * are WP and DPOFUA in the device-specific byte (SBC-3).
++	 */
 +	cur[0] = 0;
 +	cur[1] = 0;
-+	cpage[0] &= ~MODE_PAGE_PS;
-+	cpage[RW_ERR_RTL_OFFSET] = (ms >> 8) & 0xff;
-+	cpage[RW_ERR_RTL_OFFSET + 1] = ms & 0xff;
++	cur[3] = 0;
++	cpage[0] &= (unsigned char)~MODE_PAGE_PS;
++	put_be16(cpage + RW_ERR_RTL_OFFSET, ms);
 +
 +	cdb[0] = SCSI_MODE_SELECT_10;
 +	cdb[1] = MODE_SELECT_PF;	/* SP=0: do not save */
-+	cdb[7] = (len >> 8) & 0xff;
-+	cdb[8] = len & 0xff;
-+	return erc_sg_io(fd, cdb, sizeof(cdb), SG_DXFER_TO_DEV, cur, len);
++	put_be16(cdb + 7, (unsigned int)len);
++	return erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb), SG_DXFER_TO_DEV,
++			 cur, (unsigned int)len);
 +}
 +
 +/*
@@ -448,7 +459,7 @@ index 0000000..2c2bfbe
 + */
 +int erc_apply(dev_t devid, unsigned int deciseconds, int timeout)
 +{
-+	char disk[NAME_MAX], path[PATH_MAX], vpd[PATH_MAX];
++	char disk[32], path[PATH_MAX], vpd[PATH_MAX];
 +	char *kname = devid2kname(devid);
 +	int fd, rv, raise_first;
 +
