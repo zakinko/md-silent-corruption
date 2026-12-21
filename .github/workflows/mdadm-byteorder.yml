@@ -63,7 +63,7 @@ jobs:
             sudo install -D -m 755 $t/swap_super $d/usr/sbin/swap_super
             sudo mkdir -p /mnt/tmp-$t
             ( cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/tmp-'$t',' test && sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=04r5swap --save-logs --logdir=/mnt/tmp-$t/logs ) && echo "RESULT $t succeeded" || echo "RESULT $t FAILED"
-            sudo sh -c "tail -30 /mnt/tmp-$t/logs/* 2>/dev/null" | tail -40
+            for f in $(sudo find /mnt/tmp-$t /var/tmp -name '*04r5swap*' -type f 2>/dev/null); do echo "--- $f"; sudo grep -a -E "recogni|started with|die |swap_super|update=byteorder|sha1|FAIL|ERROR" $f | head -20; done
           }
           run fix
           run base
