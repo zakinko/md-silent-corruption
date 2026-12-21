@@ -1,4 +1,4 @@
-From 21c2c759c6a63098d68b72177875c57344ff0208 Mon Sep 17 00:00:00 2001
+From 98face3ecd943512469ef1e0b82ff1cb75b980ff Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -50,10 +50,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  config.c            |   6 +-
  man/mdadm.conf.5.in |  74 ++++
  mdadm.h             |   6 +
- sed.c               | 813 ++++++++++++++++++++++++++++++++++++++++++++
+ sed.c               | 827 ++++++++++++++++++++++++++++++++++++++++++++
  tests/06sed         | 257 ++++++++++++++
  tests/sed-shim.c    | 170 +++++++++
- 11 files changed, 1357 insertions(+), 5 deletions(-)
+ 11 files changed, 1371 insertions(+), 5 deletions(-)
  create mode 100644 sed.c
  create mode 100644 tests/06sed
  create mode 100644 tests/sed-shim.c
@@ -75,7 +75,7 @@ index 0b3e863f..e7007f10 100644
  		if (c->update) {
  			/* prepare useful information in info structures */
 diff --git a/Create.c b/Create.c
-index 11deabae..ec8089cf 100644
+index 11deabae..8ef5a160 100644
 --- a/Create.c
 +++ b/Create.c
 @@ -304,6 +304,13 @@ static int add_disk_to_super(int mdfd, struct shape *s, struct context *c,
@@ -83,7 +83,7 @@ index 11deabae..ec8089cf 100644
  	st->ss->getinfo_super(st, info, NULL);
  
 +	/* before zeroing: a new locking range changes what the data reads as */
-+	if (fd >= 0 && sed_create_member(fd, st, info, dv->devname, s->assume_clean)) {
++	if (fd >= 0 && sed_create_member(fd, st, info, dv, s->assume_clean)) {
 +		ioctl(mdfd, STOP_ARRAY, NULL);
 +		close(fd);
 +		return 1;
@@ -313,7 +313,7 @@ index a5b3f323..60aac72c 100644
  .SH SEE ALSO
  .BR mdadm (8),
 diff --git a/mdadm.h b/mdadm.h
-index baffb2bf..82cc177e 100644
+index baffb2bf..b6684b7b 100644
 --- a/mdadm.h
 +++ b/mdadm.h
 @@ -1427,6 +1427,11 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
@@ -323,7 +323,7 @@ index baffb2bf..82cc177e 100644
 +extern void sedline(char *line);
 +extern int sed_member(char *devname, bool provision);
 +extern int sed_create_member(int fd, struct supertype *st, struct mdinfo *info,
-+			     char *devname, bool assume_clean);
++			     struct mddev_dev *dv, bool assume_clean);
 +extern void sed_done(bool failed);
  
  #if __GNUC__ < 3
@@ -338,10 +338,10 @@ index baffb2bf..82cc177e 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..7d55196f
+index 00000000..f4f09937
 --- /dev/null
 +++ b/sed.c
-@@ -0,0 +1,813 @@
+@@ -0,0 +1,827 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Self-encrypting drive (TCG Opal) locking for md members.
@@ -1087,7 +1087,7 @@ index 00000000..7d55196f
 + * @fd: the member, open.
 + * @st: the new array's metadata, with this member added.
 + * @info: from getinfo_super() on @st.
-+ * @devname: the member's name.
++ * @dv: the member.
 + * @assume_clean: refuse a change that alters what the data area reads as.
 + *
 + * Called before the member is zeroed or written.  Undo is kept until
@@ -1096,12 +1096,26 @@ index 00000000..7d55196f
 + * Return: 0 on success or nothing to do, -1 on failure.
 + */
 +int sed_create_member(int fd, struct supertype *st, struct mdinfo *info,
-+		      char *devname, bool assume_clean)
++		      struct mddev_dev *dv, bool assume_clean)
 +{
++	struct mdinfo i;
++
 +	load_conffile();
 +	if (!sed_rules || st->ss->external)
 +		return 0;
-+	return sed_run(fd, st, info, devname,
++	/*
++	 * The superblock is not written yet, so data_offset is not in it:
++	 * settle it as write_init_super1() will, from the member's
++	 * --data-offset, the array's, or just past a 1.1/1.2 superblock.
++	 */
++	i = *info;
++	if (dv->data_offset != INVALID_SECTORS)
++		i.data_offset = (unsigned long long)dv->data_offset;
++	else if (st->data_offset != INVALID_SECTORS)
++		i.data_offset = st->data_offset;
++	else
++		i.data_offset = (st->minor_version == 2 ? 8 : 0) + 16;
++	return sed_run(fd, st, &i, dv->devname,
 +		       assume_clean ? SED_PROVISION_CLEAN : SED_PROVISION);
 +}
 +
