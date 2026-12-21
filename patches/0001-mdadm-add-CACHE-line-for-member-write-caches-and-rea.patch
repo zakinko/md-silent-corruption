@@ -1,4 +1,4 @@
-From 88c203be6e46dc6778d131f27ef1e006fe3cb629 Mon Sep 17 00:00:00 2001
+From 4a5ff77aea28383f9c94acd92aaca4c33f76d21f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -40,9 +40,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in |  44 ++++++
  mdadm.h             |   5 +
  mdmonitor.c         |  10 +-
- sysfs.c             | 375 ++++++++++++++++++++++++++++++++++++++++++++
- tests/06cache       | 133 ++++++++++++++++
- 8 files changed, 576 insertions(+), 2 deletions(-)
+ sysfs.c             | 377 ++++++++++++++++++++++++++++++++++++++++++++
+ tests/06cache       | 137 ++++++++++++++++
+ 8 files changed, 582 insertions(+), 2 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -217,7 +217,7 @@ index 4a709862..e93cf07f 100644
  	st->raid = array.raid_disks;
  	st->err = 0;
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..818e829c 100644
+index eaf956ee..ae6c51fc 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,6 +27,7 @@
@@ -228,7 +228,7 @@ index eaf956ee..818e829c 100644
  
  #include <dirent.h>
  #include <ctype.h>
-@@ -1427,3 +1428,377 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
+@@ -1427,3 +1428,379 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
  		return true;
  	return false;
  }
@@ -532,18 +532,20 @@ index eaf956ee..818e829c 100644
 +			continue;
 +		/*
 +		 * sd_cache_types[] in drivers/scsi/sd.c: "write through",
-+		 * "none", "write back", "write back, no read".  Writing one
-+		 * sets both WCE and RCD, so keep the read cache as it is.
++		 * "none", "write back", "write back, no read (daft)", for
++		 * RCD + 2 * WCE.  Writing one sets both WCE and RCD, so keep
++		 * the read cache as it is.
 +		 */
 +		on = strncmp(cur, "write back", 10) == 0;
 +		no_read = strcmp(cur, "none") == 0 ||
-+			  strcmp(cur, "write back, no read") == 0;
++			  strcmp(cur, "write back, no read (daft)") == 0;
 +		if (disk_write_cache(sysdir, write_cache, map, sys_name) == on)
 +			continue;
 +		if (on)
 +			want = no_read ? "none" : "write through";
 +		else
-+			want = no_read ? "write back, no read" : "write back";
++			want = no_read ? "write back, no read (daft)" :
++					 "write back";
 +		if (write_line(path, want) < 0)
 +			pr_err("CACHE: failed to set write cache of %s\n",
 +			       d->sys_name);
@@ -608,10 +610,10 @@ index eaf956ee..818e829c 100644
 +}
 diff --git a/tests/06cache b/tests/06cache
 new file mode 100644
-index 00000000..0046daa7
+index 00000000..0d697fb6
 --- /dev/null
 +++ b/tests/06cache
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,137 @@
 +# The CACHE line: member write caches and the array's read-ahead are set
 +# when the array is assembled, and the monitor sets them on a member that
 +# joins later.  scsi_debug gives SCSI disks whose Caching mode page can be
@@ -667,9 +669,12 @@ index 00000000..0046daa7
 +mdadm -S $md0
 +
 +# Turning the caches on warns on a parity array with neither journal nor PPL.
-+echo "CACHE uuid=$uuid write-cache=on" > $conf
++# The kernel keeps read-ahead in pages, so it is rounded down to them.
++echo "CACHE uuid=$uuid write-cache=on read-ahead=4095" > $conf
 +mdadm -A $md0 --config=$conf $s0 $s1 $s2 $s3 2> $targetdir/stderr
 +expect_all "write back"
++pk=$(($(getconf PAGESIZE) / 1024))
++expect_ra $((4095 / pk * pk))
 +grep -q "write hole" $targetdir/stderr || die "no write hole warning"
 +
 +# A line for another array changes nothing.
@@ -697,21 +702,22 @@ index 00000000..0046daa7
 +
 +# Writing a cache type sets the read cache too; a disk with its read cache
 +# off keeps it off.
-+set_all "write back, no read"
-+rcd=$(cache_type $1)
++set_all "write back, no read (daft)"
++expect_all "write back, no read (daft)"
 +set_all "none"
-+if [ "$rcd" = "write back, no read" ] && [ "$(cache_type $1)" = "none" ]; then
-+	mdadm -CR $md0 -l5 -n4 --assume-clean $s0 $s1 $s2 $s3
-+	uuid=$(mdadm -D --export $md0 | sed -n 's/^MD_UUID=//p')
-+	mdadm -S $md0
-+	echo "CACHE uuid=$uuid write-cache=on" > $conf
-+	mdadm -A $md0 --config=$conf $s0 $s1 $s2 $s3
-+	expect_all "write back, no read"
-+	mdadm -S $md0
-+	mdadm --zero-superblock $s0 $s1 $s2 $s3
-+else
-+	echo "scsi_debug gave '$rcd' - read cache check skipped"
-+fi
++expect_all "none"
++mdadm -CR $md0 -l5 -n4 --assume-clean $s0 $s1 $s2 $s3
++uuid=$(mdadm -D --export $md0 | sed -n 's/^MD_UUID=//p')
++mdadm -S $md0
++echo "CACHE uuid=$uuid write-cache=on" > $conf
++mdadm -A $md0 --config=$conf $s0 $s1 $s2 $s3
++expect_all "write back, no read (daft)"
++echo "CACHE uuid=$uuid write-cache=off" > $conf
++mdadm -S $md0
++mdadm -A $md0 --config=$conf $s0 $s1 $s2 $s3
++expect_all "none"
++mdadm -S $md0
++mdadm --zero-superblock $s0 $s1 $s2 $s3
 +
 +# Two arrays on partitions of the same disks that disagree: the disks get
 +# the safe setting, and it does not change from pass to pass.
