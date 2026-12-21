@@ -66,6 +66,12 @@ jobs:
           [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
           git init -q linux
           cd linux
+          # GitHub serves the pinned commit by its hash; kernel.org has
+          # at times failed this fetch on its side ("bad tree object")
+          if git fetch -q --depth 1 https://github.com/torvalds/linux.git "$base"; then
+            git checkout -q "$base"
+            exit 0
+          fi
           git remote add origin "$repo"
           git fetch -q --depth 1 origin "$ref"
           # the branch moves on; deepen until the pinned base is there
@@ -150,6 +156,12 @@ jobs:
           [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
           git init -q linux
           cd linux
+          # GitHub serves the pinned commit by its hash; kernel.org has
+          # at times failed this fetch on its side ("bad tree object")
+          if git fetch -q --depth 1 https://github.com/torvalds/linux.git "$base"; then
+            git checkout -q "$base"
+            exit 0
+          fi
           git remote add origin "$repo"
           git fetch -q --depth 1 origin "$ref"
           # the branch moves on; deepen until the pinned base is there
