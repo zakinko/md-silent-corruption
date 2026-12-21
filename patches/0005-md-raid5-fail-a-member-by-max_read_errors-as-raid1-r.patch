@@ -1,7 +1,7 @@
-From 991a28bcb40db6a4c28d0c50911bf6c1ec9d8b03 Mon Sep 17 00:00:00 2001
+From fbe4f5493d60467d4d3e6a17363160a0ff46caca Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 00:35:51 +0900
-Subject: [PATCH 4/4] md/raid5: fail a member by max_read_errors, as
+Subject: [PATCH 2/2] md/raid5: fail a member by max_read_errors, as
  raid1/raid10 do
 
 raid5 counted every failed read in rdev->read_errors, cleared it on
@@ -42,7 +42,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  4 files changed, 84 insertions(+), 55 deletions(-)
 
 diff --git a/Documentation/admin-guide/md.rst b/Documentation/admin-guide/md.rst
-index 5387433ec729..39de5b129aed 100644
+index 003fd34f73bc..b18e524684e1 100644
 --- a/Documentation/admin-guide/md.rst
 +++ b/Documentation/admin-guide/md.rst
 @@ -386,6 +386,19 @@ All md devices contain:
@@ -66,7 +66,7 @@ index 5387433ec729..39de5b129aed 100644
       [RW] When read, this file will display the current and available
       bitmap for this array. The currently active bitmap will be enclosed
 diff --git a/drivers/md/md.h b/drivers/md/md.h
-index 324ed441d856..103f0a0b8e23 100644
+index 6440da292105..d45e4505087c 100644
 --- a/drivers/md/md.h
 +++ b/drivers/md/md.h
 @@ -196,8 +196,8 @@ struct md_rdev {
@@ -80,7 +80,7 @@ index 324ed441d856..103f0a0b8e23 100644
  					 */
  	time64_t	last_read_error;	/* monotonic time since our
  						 * last read error
-@@ -979,6 +979,61 @@ extern void mddev_destroy_serial_pool(struct mddev *mddev,
+@@ -975,6 +975,61 @@ extern void mddev_destroy_serial_pool(struct mddev *mddev,
  struct md_rdev *md_find_rdev_nr_rcu(struct mddev *mddev, int nr);
  struct md_rdev *md_find_rdev_rcu(struct mddev *mddev, dev_t dev);
  
@@ -198,10 +198,10 @@ index 341a9785e3f2..e29628e1ff80 100644
  			  mdname(mddev), rdev->bdev, read_errors, max_read_errors);
  		pr_notice("md/"RAID_1_10_NAME":%s: %pg: Failing raid device\n",
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index fce751a0db92..0c910c7f8bba 100644
+index 2e49ff1945e4..3d5f2a339321 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -2852,17 +2852,12 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2869,17 +2869,12 @@ static void raid5_end_read_request(struct bio * bi)
  			 * must be preparing for prexor in rmw
  			 */
  			set_bit(R5_OrigPageUPTDODATE, &sh->dev[i].flags);
@@ -220,7 +220,7 @@ index fce751a0db92..0c910c7f8bba 100644
  		if (test_bit(R5_ReadRepl, &sh->dev[i].flags))
  			pr_warn_ratelimited(
  				"md/raid:%s: read error on replacement device (sector %llu on %pg).\n",
-@@ -2884,21 +2879,24 @@ static void raid5_end_read_request(struct bio * bi)
+@@ -2901,21 +2896,24 @@ static void raid5_end_read_request(struct bio * bi)
  				mdname(conf->mddev),
  				(unsigned long long)s,
  				rdev->bdev);
@@ -234,7 +234,7 @@ index fce751a0db92..0c910c7f8bba 100644
 +						 &read_errors)) {
  			if (!raid5_read_error_fails(conf, i, rdev)) {
  				set_bad = 1;
- 				pr_warn_ratelimited("md/raid:%s: too many read errors, but failing %pg would stop the array; keeping it (sector %llu)\n",
+ 				pr_warn_ratelimited("md/raid:%s: too many read errors, but failing %pg would stop the array; keeping it and recording a bad block (sector %llu)\n",
  						    mdname(conf->mddev),
  						    rdev->bdev,
  						    (unsigned long long)s);
