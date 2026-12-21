@@ -65,7 +65,7 @@ puncture_case() {
 	cat /proc/mdstat
 	deg=$(cat /sys/block/md0/md/degraded)
 	expect "$name: recovery finishes and the array is not degraded" $([ "$deg" = 0 ]; echo $?)
-	bb=$(cat /sys/block/md0/md/dev-vdd/bad_blocks)
+	bb=$(cat /sys/block/md0/md/dev-vdd/bad_blocks | tr '\n' ' ')
 	echo "  vdd bad_blocks: $bb"
 	expect "$name: bad blocks recorded on the rebuilt member" $([ -n "$bb" ]; echo $?)
 
@@ -86,10 +86,11 @@ puncture_case() {
 	dd if=/dev/md0 of=/dev/null bs=64k count=8 iflag=direct 2>/dev/null
 	expect "$name: other blocks still read" $?
 	# without names, find a lost block by reading: there has to be one
-	lost=0
+	lost=0 lostlist=
 	i=0
 	while [ $i -lt 4096 ]; do
-		dd if=/dev/md0 of=/dev/null bs=4096 skip=$i count=1 iflag=direct 2>/dev/null || lost=$((lost + 1))
+		dd if=/dev/md0 of=/dev/null bs=4096 skip=$i count=1 iflag=direct 2>/dev/null ||
+			{ lost=$((lost + 1)); lostlist="$lostlist $i"; }
 		i=$((i + 1))
 	done
 	echo "  4 KiB blocks of the first 16 MiB that fail to read: $lost"
@@ -114,15 +115,14 @@ puncture_case() {
 	mdadm /dev/md0 --remove /dev/$dust >/dev/null 2>&1
 	echo 3 > /proc/sys/vm/drop_caches
 	cat /proc/mdstat
+	# the 4 KiB blocks found unreadable above, whether or not the log
+	# named them; count the bytes that come back, as a failed read
+	# returns none
 	silent=0
-	for b in $blocks; do
-		if got=$(dd if=/dev/md0 bs=512 skip=$b count=8 iflag=direct 2>/dev/null | od -c | head -1) &&
-		   [ -n "$got" ]; then
-			echo "  block $b after removing the unreadable member reads: $got"
-			silent=1
-		else
-			echo "  block $b after removing the unreadable member: no data"
-		fi
+	for i in $lostlist; do
+		n=$(dd if=/dev/md0 bs=4096 skip=$i count=1 iflag=direct 2>/dev/null | wc -c)
+		echo "  4 KiB block $i after removing the unreadable member: $n bytes"
+		[ "$n" -eq 0 ] || silent=1
 	done
 	expect "$name: lost blocks still fail once the unreadable member is gone" $silent
 
