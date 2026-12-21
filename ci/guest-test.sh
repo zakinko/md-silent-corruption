@@ -126,6 +126,9 @@ run_two_case() {	# name level
 		;;
 	esac || { expect "$name: create array" 1; finish slow0 slow1 dust0 dust1; return; }
 	echo 0 > /sys/block/md0/md/max_read_errors
+	# the kernel reads the new array's first blocks for its partition
+	# table; let that finish before the reads start failing
+	sleep 1
 	bad_rows dust0 $d0 $nbad
 	bad_rows dust1 $d1 $nbad
 	k=0
