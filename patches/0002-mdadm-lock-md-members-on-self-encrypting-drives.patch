@@ -1,25 +1,40 @@
-From db39fd2a22991e2c2d5ebc9f1de9f15025111e62 Mon Sep 17 00:00:00 2001
+From a2ef03195d2d7cd85a737ad3034cba69ff9c75a7 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
 
 A SED line in mdadm.conf names an array and where its key comes from, a
 key file or a program that prints it.  When the array is created, or a
-device is added to it, each member gets TCG Opal locking range 1 over its
-data area, taking a factory-state drive over first; when it is
-assembled, the range is unlocked and the key saved in the kernel so the
-range is unlocked again on resume.
+device is added to it, each member gets a TCG Opal locking range from its
+data offset to its end, taking a factory-state drive over first; when it
+is assembled, re-added or arrives through incremental assembly, the range
+is unlocked and the key saved in the kernel so the range is unlocked
+again on resume.  A member that cannot be unlocked is not assembled,
+since md would only fail it again on the first read.
 
-The superblock and the v1.1/v1.2 bitmap stay in the global range, which
-is never locked, so a member can still be examined and matched to its
-array before the key is fetched, and incremental assembly from udev
-needs no change in order.  All of it goes through the kernel's sed-opal
-ioctls on the member, which cover NVMe and, through sd, SCSI and SATA,
-so no external tool is needed.  Containers keep their own encryption
-policy and are left alone.
+The range runs to the end of the member rather than over the component
+size, so raid0 and linear, which use all of data_size, and journal
+devices are covered, and so is room a later --grow --size uses.  Only
+metadata 1.1 and 1.2 are accepted: the superblock, bad block log and
+bitmap then lie before the data offset in the global range, which is
+never locked, so a member can still be examined and matched to its array
+before the key is fetched.  The sed-opal ioctls act on the whole disk
+even when issued on a partition, so a partition's start is added, and
+partition N uses range N so that partitions of one disk do not share one.
 
-The key is never put in an argument or a message, and a key longer than
-the 32 bytes a C_PIN holds is refused rather than cut short.
+A member is set up before it is zeroed, as a new or moved range changes
+what the data area reads as; for the same reason --assume-clean is
+refused when a range would be made or moved.  If a create or add fails
+after drives were set up, they are put back: a whole disk that was taken
+over is reverted to its factory state, a partition's Locking SP is
+reverted keeping the global range key, and a moved range is moved back.
+
+The key is never put in an argument, the environment or a message, and
+the buffers that held it are cleared with explicit_bzero() and kept out
+of core dumps.  A key longer than the 32 bytes a C_PIN holds is refused
+rather than cut short.  The key command runs without a shell, with only
+PATH in its environment and none of mdadm's descriptors, and is killed
+after 30 seconds.
 
 Loop devices have no Opal support and QEMU's NVMe model answers only
 SPDM on Security Send/Receive, so tests/06sed checks the ioctls mdadm
@@ -27,62 +42,78 @@ issues through an LD_PRELOAD stand-in.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Assemble.c          |   1 +
- Create.c            |   8 ++
- Incremental.c       |   1 +
+ Assemble.c          |   5 +
+ Create.c            |   8 +
+ Incremental.c       |   6 +
  Makefile            |   4 +-
- Manage.c            |   2 +
+ Manage.c            |  13 +-
  config.c            |   6 +-
- man/mdadm.conf.5.in |  35 +++++
- mdadm.h             |   3 +
- sed.c               | 330 ++++++++++++++++++++++++++++++++++++++++++++
- tests/06sed         | 109 +++++++++++++++
- tests/sed-shim.c    | 107 ++++++++++++++
- 11 files changed, 603 insertions(+), 3 deletions(-)
+ man/mdadm.conf.5.in |  74 ++++
+ mdadm.h             |   6 +
+ sed.c               | 813 ++++++++++++++++++++++++++++++++++++++++++++
+ tests/06sed         | 257 ++++++++++++++
+ tests/sed-shim.c    | 170 +++++++++
+ 11 files changed, 1357 insertions(+), 5 deletions(-)
  create mode 100644 sed.c
  create mode 100644 tests/06sed
  create mode 100644 tests/sed-shim.c
 
 diff --git a/Assemble.c b/Assemble.c
-index 0b3e863f..6b1332c6 100644
+index 0b3e863f..e7007f10 100644
 --- a/Assemble.c
 +++ b/Assemble.c
-@@ -651,6 +651,7 @@ static int load_devices(struct devs *devices, char *devmap,
+@@ -651,6 +651,11 @@ static int load_devices(struct devs *devices, char *devmap,
  
  		if (tmpdev->used != 1)
  			continue;
-+		sed_member(devname, false);
++		if (sed_member(devname, false)) {
++			pr_err("%s could not be unlocked - not assembling %s\n",
++			       devname, mddev);
++			goto error;
++		}
  		/* looks like a good enough match to update the super block if needed */
  		if (c->update) {
  			/* prepare useful information in info structures */
 diff --git a/Create.c b/Create.c
-index 11deabae..d177606a 100644
+index 11deabae..ec8089cf 100644
 --- a/Create.c
 +++ b/Create.c
-@@ -474,6 +474,14 @@ static int add_disks(int mdfd, struct mdinfo *info, struct shape *s,
- 					      chosen_name);
- 			if (ret)
- 				goto out;
-+
-+			for (dv = devlist; dv; dv = dv->next) {
-+				if (strcasecmp(dv->devname, "missing") == 0)
-+					continue;
-+				ret = sed_member(dv->devname, true);
-+				if (ret)
-+					goto out;
-+			}
- 		}
+@@ -304,6 +304,13 @@ static int add_disk_to_super(int mdfd, struct shape *s, struct context *c,
  	}
+ 	st->ss->getinfo_super(st, info, NULL);
  
++	/* before zeroing: a new locking range changes what the data reads as */
++	if (fd >= 0 && sed_create_member(fd, st, info, dv->devname, s->assume_clean)) {
++		ioctl(mdfd, STOP_ARRAY, NULL);
++		close(fd);
++		return 1;
++	}
++
+ 	if (fd >= 0 && s->write_zeroes) {
+ 		*zero_pid = write_zeroes_fork(fd, s, st, dv);
+ 		if (*zero_pid <= 0) {
+@@ -480,6 +487,7 @@ static int add_disks(int mdfd, struct mdinfo *info, struct shape *s,
+ out:
+ 	if (ret)
+ 		wait_for_zero_forks(zero_pids, total_slots);
++	sed_done(ret != 0);
+ 	free(infos);
+ 	sigprocmask(SIG_SETMASK, &orig_sigset, NULL);
+ 	return ret;
 diff --git a/Incremental.c b/Incremental.c
-index 40611387..db0e0309 100644
+index 40611387..e04163ea 100644
 --- a/Incremental.c
 +++ b/Incremental.c
-@@ -208,6 +208,7 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
+@@ -208,6 +208,12 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
  	close (dfd); dfd = -1;
  
  	st->ss->getinfo_super(st, &info, NULL);
-+	sed_member(devname, false);
++	if (sed_member(devname, false)) {
++		pr_err("%s could not be unlocked - not adding it to an array\n",
++		       devname);
++		rv = 1;
++		goto out;
++	}
  
  	/* 3/ Check if there is a match in mdadm.conf */
  	match = conf_match(st, &info, devname, c->verbose, &rv);
@@ -109,18 +140,55 @@ index df6ca60b..975c17c2 100644
  MON_SRCS = $(patsubst %.o,%.c,$(MON_OBJS))
  
 diff --git a/Manage.c b/Manage.c
-index a299306f..aa4ceac7 100644
+index a299306f..0ca9a6d2 100644
 --- a/Manage.c
 +++ b/Manage.c
-@@ -1010,6 +1010,8 @@ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
- 			goto unlock;
+@@ -890,7 +890,11 @@ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
+ 			dev_st = dup_super(tst);
+ 			dev_st->ss->load_super(dev_st, tfd, NULL);
+ 
+-			if (dev_st->sb) {
++			/* a member left locked would be failed again at once */
++			if (dev_st->sb && sed_member(dv->devname, false))
++				pr_err("%s could not be unlocked, so it is not re-added\n",
++				       dv->devname);
++			else if (dev_st->sb) {
+ 				rv = attempt_re_add(fd, tfd, dv, dev_st, tst, rdev, update,
+ 						    devname, verbose, array);
+ 
+@@ -1011,6 +1015,8 @@ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
  		if (tst->ss->write_init_super(tst))
  			goto unlock;
+ 		add_new_super = true;
 +		if (sed_member(dv->devname, true))
 +			goto unlock;
- 		add_new_super = true;
  	} else if (dv->disposition == 'A') {
  		/*  this had better be raid1.
+ 		 * As we are "--re-add"ing we must find a spare slot
+@@ -1073,11 +1079,13 @@ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
+ 		}
+ 
+ 	}
++	sed_done(false);
+ 	if (verbose >= 0)
+ 		pr_err("added %s\n", dv->devname);
+ 	map_unlock(&map);
+ 	return 1;
+ unlock:
++	sed_done(true);
+ 	if (add_new_super)
+ 		Kill(dv->devname, tst, 0, -1, 0);
+ 	map_unlock(&map);
+@@ -1604,7 +1612,8 @@ int Manage_subdevs(char *devname, int fd,
+ 			}
+ 
+ 			/* Let's first try to write re-add to sysfs */
+-			if (rdev != 0 && (dv->disposition == 'A' || dv->disposition == 'F')) {
++			if (rdev != 0 && (dv->disposition == 'A' || dv->disposition == 'F') &&
++			    sed_member(dv->devname, false) == 0) {
+ 				sysfs_init_dev(&devinfo, rdev);
+ 				if (sysfs_set_str(&info, &devinfo, "state", "re-add") == 0) {
+ 					pr_err("re-add %s to %s succeed\n", dv->devname,
 diff --git a/config.c b/config.c
 index 2556ce5a..db692418 100644
 --- a/config.c
@@ -153,10 +221,10 @@ index 2556ce5a..db692418 100644
  			pr_err("Unknown keyword %s\n", line);
  		}
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..954b2e40 100644
+index a5b3f323..60aac72c 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,39 @@ metadata.
+@@ -621,6 +621,78 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -174,29 +242,68 @@ index a5b3f323..954b2e40 100644
 +.B SYSFS
 +line, and the key comes from exactly one of
 +.BI keyfile= path
-+(at most 32 bytes; one trailing newline is dropped) or
-+.BI keycommand= path,
-+a program that is given the array uuid as its only argument and prints the key.
++or
++.BI keycommand= path.
 +Both paths must be absolute.
++A key is 1 to 32 bytes; one trailing newline is dropped, and a longer key,
++including one followed by further lines, is refused rather than cut short.
++.IP
++The key command is run directly, not through a shell, once for each member
++it is needed for.  Its only argument is the array UUID as
++.B mdadm \-\-detail
++prints it (for example
++.BR 3aaa0122:29827cfa:5331ad66:ca767371 ).
++Its standard input is
++.BR /dev/null ,
++its standard error is that of
++.IR mdadm ,
++its environment holds only
++.BR PATH ,
++and it is given no other open file.  It prints the key on standard output
++and exits 0 within 30 seconds, or it is killed and the key is not used.
 +.IP
 +When such an array is created, and when a device is added to it, each member
-+gets Opal locking range 1 over its data area.  A drive still in its factory
-+state is taken over and its Locking SP activated with the key first.  When
-+the array is assembled, the range on each member is unlocked, and the key is
-+handed to the kernel so that the range is unlocked again on resume.  The
-+superblock, and the bitmap of a 1.1 or 1.2 array, stay in the unlocked global
-+range so that members can be recognised before the key is fetched.
++gets an Opal locking range from its data offset to its end: range 1 for a
++whole disk, range
++.I N
++for partition
++.I N
++(partitions 1 to 8).  A drive in its factory state is taken over and its
++Locking SP activated with the key first; a drive already set up must use the
++same key, as a drive has one Admin1 PIN for all its ranges.  This is done
++before the member is zeroed or written, and is refused with
++.B \-\-assume\-clean
++when it would create or move a range, because that changes what the data area
++reads as.  If the create or add fails afterwards, the drives are put back:
++a whole disk that was taken over is reverted to its factory state, a
++partition's Locking SP is reverted keeping the global range key (its SID PIN
++stays the array key), and a range that was moved is moved back; when that is
++not possible,
++.I mdadm
++says what state the drive was left in.
 +.IP
-+Changing the data offset or the component size later (for example with
++When the array is assembled, or a member is re\-added or arrives through
++incremental assembly, its range is unlocked and the key handed to the kernel
++so that the range is unlocked again on resume.  A member that cannot be
++unlocked is not assembled.
++.IP
++Only metadata 1.1 and 1.2 can be used.  The superblock, bad block log,
++bitmap and partial parity log stay before the data offset in the unlocked
++global range, so that members can be recognised before the key is fetched;
++with
++.B \-\-consistency\-policy=ppl
++the partial parity of recent writes can be read without the key, and
++.I mdadm
++says so.  Changing the data offset later (for example with
 +.BR \-\-grow )
-+does not move the locking range.  SATA drives need the libata
++does not move the range.  SATA drives need the libata
 +.B allow_tpm=1
 +module parameter.  Containers (IMSM, DDF) are not affected.
 +
  .TP
  .B PROBING
  The
-@@ -766,6 +799,8 @@ sync_speed_max=1000000
+@@ -766,6 +838,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -206,19 +313,22 @@ index a5b3f323..954b2e40 100644
  .SH SEE ALSO
  .BR mdadm (8),
 diff --git a/mdadm.h b/mdadm.h
-index baffb2bf..54677584 100644
+index baffb2bf..82cc177e 100644
 --- a/mdadm.h
 +++ b/mdadm.h
-@@ -1427,6 +1427,8 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
+@@ -1427,6 +1427,11 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
  
  extern void sysfs_rules_apply(char *devnm, struct mdinfo *dev, const struct supertype *st);
  extern void sysfsline(char *line);
 +extern void sedline(char *line);
 +extern int sed_member(char *devname, bool provision);
++extern int sed_create_member(int fd, struct supertype *st, struct mdinfo *info,
++			     char *devname, bool assume_clean);
++extern void sed_done(bool failed);
  
  #if __GNUC__ < 3
  struct stat64;
-@@ -1577,6 +1579,7 @@ extern int conf_test_dev(char *devname);
+@@ -1577,6 +1582,7 @@ extern int conf_test_dev(char *devname);
  extern int conf_test_metadata(const char *version, struct dev_policy *pol, int is_homehost);
  extern struct createinfo *conf_get_create_info(void);
  extern void set_conffile(char *file);
@@ -228,32 +338,43 @@ index baffb2bf..54677584 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..a0b243d1
+index 00000000..7a5773df
 --- /dev/null
 +++ b/sed.c
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,813 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Self-encrypting drive (TCG Opal) locking for md members.
 + *
 + * A SED line in mdadm.conf names an array and where its key comes from.
-+ * Each member of that array gets one Opal locking range that covers the
-+ * member's data area, from data_offset for component_size sectors.  The
-+ * superblock, and the bitmap of a v1.1/v1.2 array, stay in the global
-+ * range, which is never locked, so the member can still be examined and
-+ * matched to its array before the key is needed.
++ * Each member of that array gets one Opal locking range, from the
++ * member's data_offset to the end of the member.  That covers the data of
++ * every level (raid0 and linear use data_size, not the component size), a
++ * journal device, and the room --grow --size may later use.  The
++ * superblock, bad block log and bitmap of a 1.1 or 1.2 array lie before
++ * data_offset, in the global range, which is never locked, so a member can
++ * be examined and matched to its array before the key is needed; 0.90 and
++ * 1.0 keep the superblock after the data and are refused.
 + *
-+ * Everything goes through the kernel's sed-opal ioctls on the member's
-+ * block device (include/uapi/linux/sed-opal.h, block/sed-opal.c), which
-+ * serve NVMe and, through sd, SCSI and SATA.  SATA needs libata.allow_tpm=1.
++ * Everything goes through the kernel's sed-opal ioctls
++ * (include/uapi/linux/sed-opal.h, block/sed-opal.c), which serve NVMe and,
++ * through sd, SCSI and SATA (SATA needs libata.allow_tpm=1).  They act on
++ * the whole disk even when issued on a partition, so a partition's start
++ * is added to the range, and partition N uses range N so that partitions
++ * of one disk in different arrays do not share a range.
 + */
 +
 +#include "mdadm.h"
 +#include "dlink.h"
 +#include "xmalloc.h"
 +
-+#include <linux/sed-opal.h>
++#include <dirent.h>
++#include <poll.h>
++#include <signal.h>
++#include <time.h>
++#include <sys/prctl.h>
 +#include <sys/wait.h>
++#include <linux/sed-opal.h>
 +
 +/*
 + * The PIN column of C_PIN is max_bytes_32 in the TCG Storage Architecture
@@ -263,8 +384,9 @@ index 00000000..a0b243d1
 +#define SED_KEY_MAX 32
 +
 +_Static_assert(SED_KEY_MAX <= OPAL_KEY_MAX, "key must fit struct opal_key");
-+/* The one locking range used per member; range 0 is the global range. */
-+#define SED_LR 1
++
++/* Seconds a key command may take, from fork to exit. */
++#define SED_KEYCMD_TIMEOUT 30
 +
 +struct sed_rule {
 +	struct sed_rule *next;
@@ -276,6 +398,45 @@ index 00000000..a0b243d1
 +};
 +
 +static struct sed_rule *sed_rules;
++
++/*
++ * What setting up a member changed, so that a create or add that fails
++ * afterwards can put the drive back.  Entries are made before the first
++ * change, and cleared by sed_done().
++ */
++struct sed_undo {
++	struct sed_undo *next;
++	char *devname;
++	struct opal_key key;
++	unsigned int lr;
++	bool partition;
++	bool owned;		/* took ownership: SID PIN is the key */
++	bool activated;		/* activated the Locking SP: Admin1 PIN is the key */
++	bool range_set;		/* changed a range that was there before */
++	__u64 old_start, old_len;
++	__u32 old_rle, old_wle;
++};
++
++static struct sed_undo *sed_undo_list;
++
++enum sed_mode { SED_UNLOCK, SED_PROVISION, SED_PROVISION_CLEAN };
++
++/* Clear a buffer that held a key; a plain memset may be dropped at -O2. */
++static void sed_wipe(void *p, size_t n)
++{
++#if defined(__GLIBC__)
++#if __GLIBC_PREREQ(2, 25)
++#define SED_HAVE_EXPLICIT_BZERO 1
++#endif
++#endif
++#ifdef SED_HAVE_EXPLICIT_BZERO
++	explicit_bzero(p, n);
++#else
++	static void *(*volatile wipe)(void *, int, size_t) = memset;
++
++	wipe(p, 0, n);
++#endif
++}
 +
 +void sedline(char *line)
 +{
@@ -333,100 +494,326 @@ index 00000000..a0b243d1
 +	return NULL;
 +}
 +
-+/* Read at most SED_KEY_MAX bytes; more than that is an error, not a truncation. */
-+static int sed_read_key(int fd, struct opal_key *key)
++static long long sed_now_ms(void)
 +{
-+	char buf[SED_KEY_MAX + 1];
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++enum sed_key_result { SED_KEY_OK, SED_KEY_ERRNO, SED_KEY_EMPTY, SED_KEY_LONG, SED_KEY_TIMEOUT };
++
++/*
++ * Read the whole of @fd up to end of file.  One trailing newline is
++ * dropped; anything else, including a second line, is part of the key, so
++ * more than SED_KEY_MAX bytes is refused rather than cut short.  With a
++ * @deadline (CLOCK_MONOTONIC, ms) a source that stops answering times out.
++ */
++static enum sed_key_result sed_read_key(int fd, struct opal_key *key, long long deadline)
++{
++	char buf[SED_KEY_MAX + 2];
++	enum sed_key_result rv;
 +	size_t got = 0;
 +	ssize_t n;
 +
-+	while (got < sizeof(buf) &&
-+	       (n = read(fd, buf + got, sizeof(buf) - got)) != 0) {
++	for (;;) {
++		if (deadline) {
++			struct pollfd p = { .fd = fd, .events = POLLIN };
++			long long left = deadline - sed_now_ms();
++			int pr;
++
++			if (left <= 0) {
++				rv = SED_KEY_TIMEOUT;
++				goto out;
++			}
++			pr = poll(&p, 1, (int)left);
++			if (pr < 0 && errno == EINTR)
++				continue;
++			if (pr < 0) {
++				rv = SED_KEY_ERRNO;
++				goto out;
++			}
++			if (pr == 0) {
++				rv = SED_KEY_TIMEOUT;
++				goto out;
++			}
++		}
++		if (got == sizeof(buf)) {
++			rv = SED_KEY_LONG;
++			goto out;
++		}
++		n = read(fd, buf + got, sizeof(buf) - got);
++		if (n == 0)
++			break;
 +		if (n < 0) {
-+			memset(buf, 0, sizeof(buf));
-+			return -1;
++			if (errno == EINTR)
++				continue;
++			rv = SED_KEY_ERRNO;
++			goto out;
 +		}
 +		got += (size_t)n;
 +	}
 +	if (got > 0 && buf[got - 1] == '\n')
 +		got--;
-+	if (got == 0 || got > SED_KEY_MAX) {
-+		memset(buf, 0, sizeof(buf));
-+		return -1;
++	if (got == 0) {
++		rv = SED_KEY_EMPTY;
++	} else if (got > SED_KEY_MAX) {
++		rv = SED_KEY_LONG;
++	} else {
++		memcpy(key->key, buf, got);
++		key->key_len = (__u8)got;	/* got <= SED_KEY_MAX */
++		key->key_type = OPAL_INCLUDED;
++		rv = SED_KEY_OK;
 +	}
-+	memcpy(key->key, buf, got);
-+	key->key_len = (__u8)got;	/* got <= SED_KEY_MAX */
-+	key->key_type = OPAL_INCLUDED;
-+	memset(buf, 0, sizeof(buf));
-+	return 0;
++out:
++	sed_wipe(buf, sizeof(buf));
++	return rv;
++}
++
++static void sed_key_error(enum sed_key_result res, int err, const char *what,
++			  const char *path)
++{
++	switch (res) {
++	case SED_KEY_ERRNO:
++		pr_err("SED: cannot read key %s %s: %s\n", what, path, strerror(err));
++		break;
++	case SED_KEY_EMPTY:
++		pr_err("SED: key %s %s gave an empty key\n", what, path);
++		break;
++	case SED_KEY_LONG:
++		pr_err("SED: key %s %s gave more than %d bytes\n", what, path, SED_KEY_MAX);
++		break;
++	case SED_KEY_TIMEOUT:
++		pr_err("SED: key %s %s did not finish within %d seconds\n",
++		       what, path, SED_KEYCMD_TIMEOUT);
++		break;
++	case SED_KEY_OK:
++		break;
++	}
 +}
 +
 +/*
-+ * The key command gets the array uuid as its only argument and prints
-+ * the key on stdout.  It is run directly, not through a shell, and the
-+ * key never appears in an argument or a message.
++ * Close every descriptor above stderr in a child about to exec.
++ * manage_fork_fds() cannot be used: it points stdout at /dev/null, and
++ * stdout is where the key comes back.  The numbers are collected first so
++ * that closing does not pull the directory out from under readdir().
 + */
-+static int sed_get_key(struct sed_rule *r, struct mdinfo *info, struct opal_key *key)
++static void sed_close_fds(void)
 +{
-+	char uuid[64];
-+	int fd, rv, p[2], status;
-+	pid_t pid;
++	DIR *dir = opendir("/proc/self/fd");
++	struct dirent *d;
++	int fds[1024], n = 0, i, dfd;
 +
-+	memset(key, 0, sizeof(*key));
-+	key->lr = SED_LR;
-+	if (r->keyfile) {
-+		fd = open(r->keyfile, O_RDONLY | O_CLOEXEC);
-+		if (!is_fd_valid(fd)) {
-+			pr_err("SED: cannot open key file %s\n", r->keyfile);
-+			return -1;
-+		}
-+		rv = sed_read_key(fd, key);
-+		close(fd);
-+		if (rv)
-+			pr_err("SED: key file %s is empty or longer than %d bytes\n",
-+			       r->keyfile, SED_KEY_MAX);
-+		return rv;
++	if (!dir) {
++		for (i = 3; i < 1024; i++)
++			close(i);
++		return;
 +	}
++	dfd = dirfd(dir);
++	while ((d = readdir(dir)) && n < (int)ARRAY_SIZE(fds)) {
++		int fd = atoi(d->d_name);
 +
-+	__fname_from_uuid(info->uuid, 0, uuid, ':');
-+	if (pipe2(p, O_CLOEXEC))
++		if (fd > 2 && fd != dfd)
++			fds[n++] = fd;
++	}
++	closedir(dir);
++	for (i = 0; i < n; i++)
++		close(fds[i]);
++}
++
++/*
++ * The key command is run directly, not through a shell, with stdin on
++ * /dev/null, stderr left as it is, nothing but PATH in the environment
++ * and no other descriptor of ours.  Its only argument is the array UUID
++ * as --detail prints it; it prints the key on stdout and exits 0.
++ */
++static int sed_run_keycommand(struct sed_rule *r, struct supertype *st,
++			      struct mdinfo *info, struct opal_key *key)
++{
++	static char path_env[] = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
++	char *envp[] = { path_env, NULL };
++	char uuid[64];
++	char *argv[] = { r->keycommand, uuid + 5, NULL };
++	enum sed_key_result res;
++	long long deadline;
++	int p[2], status, err = 0;
++	bool killed = false;
++	pid_t pid, w;
++
++	__fname_from_uuid(info->uuid, st->ss->swapuuid, uuid, ':');
++	if (pipe2(p, O_CLOEXEC)) {
++		pr_err("SED: cannot make a pipe for key command: %s\n", strerror(errno));
 +		return -1;
++	}
 +	pid = fork();
 +	if (pid < 0) {
++		pr_err("SED: cannot run key command %s: %s\n", r->keycommand, strerror(errno));
 +		close(p[0]);
 +		close(p[1]);
 +		return -1;
 +	}
 +	if (pid == 0) {
-+		dup2(p[1], 1);
-+		execl(r->keycommand, r->keycommand, uuid, NULL);
++		int null = open("/dev/null", O_RDONLY);
++
++		if (dup2(p[1], STDOUT_FILENO) < 0 || null < 0 ||
++		    dup2(null, STDIN_FILENO) < 0)
++			_exit(127);
++		sed_close_fds();
++		execve(r->keycommand, argv, envp);
 +		_exit(127);
 +	}
 +	close(p[1]);
-+	rv = sed_read_key(p[0], key);
++	deadline = sed_now_ms() + SED_KEYCMD_TIMEOUT * 1000;
++	res = sed_read_key(p[0], key, deadline);
++	if (res == SED_KEY_ERRNO)
++		err = errno;
 +	close(p[0]);
-+	if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
-+	    WEXITSTATUS(status) != 0)
-+		rv = -1;
-+	if (rv) {
-+		memset(key, 0, sizeof(*key));
-+		pr_err("SED: key command %s failed or gave no usable key\n", r->keycommand);
++	if (res != SED_KEY_OK) {
++		kill(pid, SIGKILL);
++		killed = true;
 +	}
-+	return rv;
++	/* a command that closes stdout and keeps running is not waited for forever */
++	while ((w = waitpid(pid, &status, WNOHANG)) == 0) {
++		if (sed_now_ms() >= deadline) {
++			kill(pid, SIGKILL);
++			killed = true;
++			if (res == SED_KEY_OK)
++				res = SED_KEY_TIMEOUT;
++			w = waitpid(pid, &status, 0);
++			break;
++		}
++		usleep(10000);
++	}
++	if (res != SED_KEY_OK) {
++		sed_key_error(res, err, "command", r->keycommand);
++		goto fail;
++	}
++	if (w < 0 || killed || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
++		if (w > 0 && WIFEXITED(status))
++			pr_err("SED: key command %s exited with status %d\n",
++			       r->keycommand, WEXITSTATUS(status));
++		else
++			pr_err("SED: key command %s did not exit normally\n", r->keycommand);
++		goto fail;
++	}
++	return 0;
++fail:
++	sed_wipe(key, sizeof(*key));
++	return -1;
 +}
 +
++static int sed_get_key(struct sed_rule *r, struct supertype *st, struct mdinfo *info,
++		       struct opal_key *key)
++{
++	enum sed_key_result res;
++	int fd;
++
++	memset(key, 0, sizeof(*key));
++	if (r->keycommand)
++		return sed_run_keycommand(r, st, info, key);
++
++	fd = open(r->keyfile, O_RDONLY | O_CLOEXEC);
++	if (!is_fd_valid(fd)) {
++		pr_err("SED: cannot open key file %s: %s\n", r->keyfile, strerror(errno));
++		return -1;
++	}
++	res = sed_read_key(fd, key, 0);
++	if (res != SED_KEY_OK)
++		sed_key_error(res, errno, "file", r->keyfile);
++	close(fd);
++	if (res != SED_KEY_OK) {
++		sed_wipe(key, sizeof(*key));
++		return -1;
++	}
++	return 0;
++}
++
++/* Names of the TCG method status codes, as in opal_errors[] in block/sed-opal.c */
++static const char * const sed_status_names[] = {
++	"Success", "Not Authorized", "Unknown Error", "SP Busy", "SP Failed",
++	"SP Disabled", "SP Frozen", "No Sessions Available", "Uniqueness Conflict",
++	"Insufficient Space", "Insufficient Rows", "Invalid Function",
++	"Invalid Parameter", "Invalid Reference", "Unknown Error",
++	"TPER Malfunction", "Transaction Failure", "Response Overflow",
++	"Authority Locked Out",
++};
++
++/*
++ * sed_ioctl() in the kernel returns -1 with errno for its own errors, and
++ * the drive's method status, a positive number, when the drive refused.
++ */
 +static int sed_ioctl(int fd, unsigned long cmd, void *arg, const char *what,
 +		     const char *devname)
 +{
-+	if (ioctl(fd, cmd, arg) == 0)
++	int rv = ioctl(fd, cmd, arg);
++
++	if (rv == 0)
 +		return 0;
-+	pr_err("SED: %s failed on %s: %s\n", what, devname, strerror(errno));
++	if (rv > 0)
++		pr_err("SED: %s failed on %s: TCG status %d (%s)\n", what, devname, rv,
++		       rv == 0x3f ? "Failed" :
++		       rv < (int)ARRAY_SIZE(sed_status_names) ? sed_status_names[rv] :
++		       "unknown");
++	else
++		pr_err("SED: %s failed on %s: %s\n", what, devname, strerror(errno));
 +	return -1;
++}
++
++struct sed_where {
++	unsigned int lr;
++	bool partition;
++	unsigned long long part_start;	/* 512-byte sectors */
++	unsigned long long sectors;	/* size of the member */
++};
++
++/* Which range a member uses, and where it sits on the whole disk. */
++static int sed_locate(int fd, const char *devname, struct sed_where *w)
++{
++	char path[64], buf[32];
++	unsigned long long size;
++	unsigned long partno;
++	struct stat stb;
++
++	if (fstat(fd, &stb) || !S_ISBLK(stb.st_mode)) {
++		pr_err("SED: %s is not a block device\n", devname);
++		return -1;
++	}
++	w->lr = 1;
++	w->partition = false;
++	w->part_start = 0;
++	snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/partition",
++		 major(stb.st_rdev), minor(stb.st_rdev));
++	if (load_sys(path, buf, sizeof(buf)) == 0) {
++		partno = strtoul(buf, NULL, 10);
++		/* range 0 is the global range */
++		if (partno < 1 || partno >= OPAL_MAX_LRS) {
++			pr_err("SED: %s is partition %lu; only partitions 1 to %d have a locking range\n",
++			       devname, partno, OPAL_MAX_LRS - 1);
++			return -1;
++		}
++		snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/start",
++			 major(stb.st_rdev), minor(stb.st_rdev));
++		if (load_sys(path, buf, sizeof(buf))) {
++			pr_err("SED: cannot read where partition %s starts\n", devname);
++			return -1;
++		}
++		w->lr = (unsigned int)partno;
++		w->partition = true;
++		w->part_start = strtoull(buf, NULL, 10);
++	}
++	if (!get_dev_size(fd, NULL, &size)) {
++		pr_err("SED: cannot get the size of %s\n", devname);
++		return -1;
++	}
++	w->sectors = size / 512;
++	return 0;
 +}
 +
 +static int sed_unlock(int fd, struct opal_key *key, const char *devname)
 +{
 +	struct opal_lock_unlock lk = {0};
++	int rv = 0;
 +
 +	lk.session.who = OPAL_ADMIN1;
 +	lk.session.opal_key = *key;
@@ -435,29 +822,126 @@ index 00000000..a0b243d1
 +	 * unlocked again on resume (opal_unlock_from_suspend()).
 +	 */
 +	if (sed_ioctl(fd, IOC_OPAL_LOCK_UNLOCK, &lk, "unlock", devname) ||
-+	    sed_ioctl(fd, IOC_OPAL_SAVE, &lk, "save key for resume", devname)) {
-+		memset(&lk, 0, sizeof(lk));
-+		return -1;
++	    sed_ioctl(fd, IOC_OPAL_SAVE, &lk, "save key for resume", devname))
++		rv = -1;
++	sed_wipe(&lk, sizeof(lk));
++	return rv;
++}
++
++#if defined(IOC_OPAL_GET_STATUS) && defined(IOC_OPAL_GET_GEOMETRY) && \
++	defined(IOC_OPAL_GET_LR_STATUS) && defined(IOC_OPAL_REVERT_LSP)
++#define SED_CAN_PROVISION 1
++#endif
++
++#ifdef SED_CAN_PROVISION
++static void sed_undo_one(struct sed_undo *u)
++{
++	struct opal_user_lr_setup lr = {0};
++	struct opal_revert_lsp rev = {0};
++	struct opal_key key = u->key;
++	int fd = dev_open(u->devname, O_RDONLY);
++
++	if (!is_fd_valid(fd))
++		goto stuck;
++	if (u->owned && !u->partition) {
++		/* the whole disk was a new member: back to factory state */
++		if (sed_ioctl(fd, IOC_OPAL_REVERT_TPR, &key, "revert", u->devname))
++			goto stuck;
++		pr_err("SED: %s was returned to its factory state\n", u->devname);
++	} else if (u->owned) {
++		/* other partitions hold data in the global range: keep its key */
++		if (u->activated) {
++			rev.key = u->key;
++			rev.options = OPAL_PRESERVE;
++			if (sed_ioctl(fd, IOC_OPAL_REVERT_LSP, &rev, "revert locking SP",
++				      u->devname))
++				goto stuck;
++		}
++		pr_err("SED: locking on %s was undone, but the drive's SID PIN is still the key of its array\n",
++		       u->devname);
++	} else if (u->range_set) {
++		lr.range_start = u->old_start;
++		lr.range_length = u->old_len;
++		lr.RLE = u->old_rle;
++		lr.WLE = u->old_wle;
++		lr.session.who = OPAL_ADMIN1;
++		lr.session.opal_key = u->key;
++		if (sed_ioctl(fd, IOC_OPAL_LR_SETUP, &lr, "restore locking range", u->devname))
++			goto stuck;
 +	}
-+	memset(&lk, 0, sizeof(lk));
-+	return 0;
++	sed_wipe(&lr, sizeof(lr));
++	sed_wipe(&rev, sizeof(rev));
++	sed_wipe(&key, sizeof(key));
++	close(fd);
++	return;
++stuck:
++	if (u->owned)
++		pr_err("SED: %s stays owned: its SID%s PIN is the key of its array%s; revert it with that key, or with the PSID on its label\n",
++		       u->devname, u->activated ? " and Admin1" : "",
++		       u->activated ? ", and its Locking SP is active" : "");
++	else if (u->range_set)
++		pr_err("SED: locking range %u of %s was left at the new place instead of start %llu length %llu\n",
++		       u->lr, u->devname, (unsigned long long)u->old_start,
++		       (unsigned long long)u->old_len);
++	sed_wipe(&lr, sizeof(lr));
++	sed_wipe(&rev, sizeof(rev));
++	sed_wipe(&key, sizeof(key));
++	if (is_fd_valid(fd))
++		close(fd);
++}
++#endif
++
++/**
++ * sed_done() - end a create or an add that set up members.
++ * @failed: the operation failed, so undo what was set up.
++ */
++void sed_done(bool failed)
++{
++	while (sed_undo_list) {
++		struct sed_undo *u = sed_undo_list;
++
++		sed_undo_list = u->next;
++#ifdef SED_CAN_PROVISION
++		if (failed)
++			sed_undo_one(u);
++#endif
++		sed_wipe(&u->key, sizeof(u->key));
++		free(u->devname);
++		free(u);
++	}
 +}
 +
 +/*
-+ * Take a drive that has never been set up, or one already set up with
-+ * this key, and point its range 1 at the member's data area.
++ * Point the member's range at its data area, taking a drive in factory
++ * state over first, and unlock it.  A drive already set up with this key
++ * keeps its range if the range is already in the right place.
 + */
-+static int sed_provision(int fd, struct opal_key *key, struct mdinfo *info,
-+			 const char *devname)
++static int sed_provision(int fd, struct supertype *st, struct mdinfo *info,
++			 struct opal_key *key, const char *devname, bool assume_clean)
 +{
++#ifndef SED_CAN_PROVISION
++	pr_err("SED: mdadm was built with kernel headers too old to set up %s\n", devname);
++	return -1;
++#else
 +	struct opal_status status = {0};
 +	struct opal_geometry geo = {0};
++	struct opal_lr_status old = {0};
 +	struct opal_user_lr_setup lr = {0};
 +	struct opal_lr_act act = {0};
-+	unsigned long long start, len;
++	unsigned long long start_s, end_s, used_s, start, end;
++	struct sed_where w;
++	struct sed_undo *u;
 +	unsigned int lbs;
 +	int rv = -1;
 +
++	if (st->ss != &super1 || st->minor_version < 1) {
++		pr_err("SED: %s: a locking range needs metadata 1.1 or 1.2, which keep the superblock before the data\n",
++		       devname);
++		return -1;
++	}
++	if (sed_locate(fd, devname, &w))
++		return -1;
++	key->lr = (__u8)w.lr;
 +	if (sed_ioctl(fd, IOC_OPAL_GET_STATUS, &status, "get status", devname) ||
 +	    sed_ioctl(fd, IOC_OPAL_GET_GEOMETRY, &geo, "get geometry", devname))
 +		return -1;
@@ -466,19 +950,38 @@ index 00000000..a0b243d1
 +		return -1;
 +	}
 +
++	/* 512-byte sectors on the whole disk */
++	start_s = w.part_start + info->data_offset;
++	end_s = w.part_start + w.sectors;
++	if (info->data_offset >= w.sectors) {
++		pr_err("SED: %s has no data area\n", devname);
++		return -1;
++	}
 +	lbs = geo.logical_block_size ? geo.logical_block_size : 512;
-+	/* data_offset and component_size are in 512-byte sectors */
-+	if ((info->data_offset * 512) % lbs || (info->component_size * 512) % lbs) {
++	if ((start_s * 512) % lbs) {
 +		pr_err("SED: data area of %s is not on a logical block boundary\n", devname);
 +		return -1;
 +	}
-+	start = info->data_offset * 512 / lbs;
-+	len = info->component_size * 512 / lbs;
-+	if (geo.alignment_granularity &&
-+	    ((start - geo.lowest_aligned_lba) % geo.alignment_granularity ||
-+	     len % geo.alignment_granularity)) {
-+		pr_err("SED: data area of %s does not meet the locking range alignment of %llu blocks\n",
-+		       devname, (unsigned long long)geo.alignment_granularity);
++	start = start_s * 512 / lbs;
++	end = end_s * 512 / lbs;
++	/* Geometry Reporting, Opal SSC 3.1.1.4, as cited for struct opal_geometry */
++	if (geo.align && geo.alignment_granularity) {
++		if (start < geo.lowest_aligned_lba ||
++		    (start - geo.lowest_aligned_lba) % geo.alignment_granularity) {
++			pr_err("SED: data area of %s does not start on the drive's locking range alignment\n",
++			       devname);
++			return -1;
++		}
++		end -= (end - geo.lowest_aligned_lba) % geo.alignment_granularity;
++	}
++	/* what the array uses must all lie in the range */
++	if (info->array.level > 0 && !(info->disk.state & (1 << MD_DISK_JOURNAL)))
++		used_s = start_s + info->component_size;
++	else
++		used_s = end_s;
++	if (end <= start || end * lbs / 512 < used_s) {
++		pr_err("SED: the end of %s's data area is past the last aligned block a locking range can cover\n",
++		       devname);
 +		return -1;
 +	}
 +
@@ -487,38 +990,128 @@ index 00000000..a0b243d1
 +		pr_err("SED: partial parity log on %s stays readable without the key\n",
 +		       devname);
 +
++	u = xcalloc(1, sizeof(*u));
++	u->devname = xstrdup(devname);
++	u->key = *key;
++	u->lr = w.lr;
++	u->partition = w.partition;
++	u->next = sed_undo_list;
++	sed_undo_list = u;
++
 +	if (!(status.flags & OPAL_FL_LOCKING_ENABLED)) {
++		if (assume_clean) {
++			pr_err("SED: %s gets a new locking range, which changes what its data area reads as; --assume-clean cannot be used\n",
++			       devname);
++			goto out;
++		}
 +		/* Factory state: SID takes the key from MSID, then activating the
 +		 * Locking SP gives Admin1 the same PIN.
 +		 */
 +		if (sed_ioctl(fd, IOC_OPAL_TAKE_OWNERSHIP, key, "take ownership", devname))
 +			goto out;
++		u->owned = true;
 +		act.key = *key;
 +		if (sed_ioctl(fd, IOC_OPAL_ACTIVATE_LSP, &act, "activate locking SP", devname))
 +			goto out;
++		u->activated = true;
++	} else {
++		old.session.who = OPAL_ADMIN1;
++		old.session.opal_key = *key;
++		if (sed_ioctl(fd, IOC_OPAL_GET_LR_STATUS, &old, "read locking range", devname))
++			goto out;
++		if (old.range_start == start && old.range_length == end - start &&
++		    old.RLE && old.WLE)
++			goto unlock;
++		if (assume_clean) {
++			pr_err("SED: locking range %u of %s moves, which changes what its data area reads as; --assume-clean cannot be used\n",
++			       w.lr, devname);
++			goto out;
++		}
++		u->old_start = old.range_start;
++		u->old_len = old.range_length;
++		u->old_rle = old.RLE;
++		u->old_wle = old.WLE;
++		u->range_set = true;
 +	}
 +
 +	lr.range_start = start;
-+	lr.range_length = len;
++	lr.range_length = end - start;
 +	lr.RLE = 1;
 +	lr.WLE = 1;
 +	lr.session.who = OPAL_ADMIN1;
 +	lr.session.opal_key = *key;
 +	if (sed_ioctl(fd, IOC_OPAL_LR_SETUP, &lr, "set up locking range", devname))
 +		goto out;
++unlock:
 +	rv = sed_unlock(fd, key, devname);
 +out:
-+	memset(&act, 0, sizeof(act));
-+	memset(&lr, 0, sizeof(lr));
++	sed_wipe(&act, sizeof(act));
++	sed_wipe(&lr, sizeof(lr));
++	sed_wipe(&old, sizeof(old));
 +	return rv;
++#endif
++}
++
++static int sed_run(int fd, struct supertype *st, struct mdinfo *info,
++		   const char *devname, enum sed_mode mode)
++{
++	struct sed_rule *r = sed_find(st, info);
++	struct opal_key key;
++	struct sed_where w;
++	int dumpable, rv;
++
++	if (!r)
++		return 0;
++	/* no core dump with the key in it */
++	dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
++	prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
++	if (sed_get_key(r, st, info, &key))
++		rv = -1;
++	else if (mode != SED_UNLOCK)
++		rv = sed_provision(fd, st, info, &key, devname,
++				   mode == SED_PROVISION_CLEAN);
++	else if (sed_locate(fd, devname, &w))
++		rv = -1;
++	else {
++		key.lr = (__u8)w.lr;
++		rv = sed_unlock(fd, &key, devname);
++	}
++	sed_wipe(&key, sizeof(key));
++	if (dumpable > 0)
++		prctl(PR_SET_DUMPABLE, dumpable, 0, 0, 0);
++	return rv;
++}
++
++/**
++ * sed_create_member() - set up and unlock a member being created.
++ * @fd: the member, open.
++ * @st: the new array's metadata, with this member added.
++ * @info: from getinfo_super() on @st.
++ * @devname: the member's name.
++ * @assume_clean: refuse a change that alters what the data area reads as.
++ *
++ * Called before the member is zeroed or written.  Undo is kept until
++ * sed_done().
++ *
++ * Return: 0 on success or nothing to do, -1 on failure.
++ */
++int sed_create_member(int fd, struct supertype *st, struct mdinfo *info,
++		      char *devname, bool assume_clean)
++{
++	load_conffile();
++	if (!sed_rules || st->ss->external)
++		return 0;
++	return sed_run(fd, st, info, devname,
++		       assume_clean ? SED_PROVISION_CLEAN : SED_PROVISION);
 +}
 +
 +/**
 + * sed_member() - unlock, or set up and unlock, one md member.
 + * @devname: the member device.
-+ * @provision: set up the locking range (create, add); otherwise only unlock.
++ * @provision: set up the locking range (add); otherwise only unlock.
 + *
-+ * Does nothing when the member's array has no SED line.
++ * Does nothing when the member's array has no SED line, or for external
++ * metadata, which keeps its own encryption policy (IMSM).
 + *
 + * Return: 0 on success or nothing to do, -1 on failure.
 + */
@@ -526,36 +1119,36 @@ index 00000000..a0b243d1
 +{
 +	struct supertype *st;
 +	struct mdinfo info;
-+	struct sed_rule *r;
-+	struct opal_key key;
 +	int fd, rv = -1;
 +
 +	load_conffile();
 +	if (!sed_rules)
 +		return 0;
 +	fd = dev_open(devname, O_RDONLY);
-+	if (!is_fd_valid(fd))
++	if (!is_fd_valid(fd)) {
++		pr_err("SED: cannot open %s: %s\n", devname, strerror(errno));
 +		return -1;
++	}
 +	st = guess_super(fd);
-+	if (!st || st->ss->external || st->ss->load_super(st, fd, NULL)) {
-+		/* external metadata keeps its own encryption policy (IMSM) */
++	if (!st) {
++		if (provision)
++			pr_err("SED: no superblock on %s to set it up from\n", devname);
++		rv = provision ? -1 : 0;
++		goto out;
++	}
++	if (st->ss->external) {
 +		rv = 0;
 +		goto out;
 +	}
-+	st->ss->getinfo_super(st, &info, NULL);
-+	r = sed_find(st, &info);
-+	if (!r) {
-+		rv = 0;
-+		goto out_super;
++	if (st->ss->load_super(st, fd, NULL)) {
++		if (provision)
++			pr_err("SED: cannot read the superblock of %s\n", devname);
++		rv = provision ? -1 : 0;
++		goto out;
 +	}
-+	if (sed_get_key(r, &info, &key))
-+		goto out_super;
-+	if (provision)
-+		rv = sed_provision(fd, &key, &info, devname);
-+	else
-+		rv = sed_unlock(fd, &key, devname);
-+	memset(&key, 0, sizeof(key));
-+out_super:
++	memset(&info, 0, sizeof(info));
++	st->ss->getinfo_super(st, &info, NULL);
++	rv = sed_run(fd, st, &info, devname, provision ? SED_PROVISION : SED_UNLOCK);
 +	st->ss->free_super(st);
 +out:
 +	free(st);
@@ -564,10 +1157,10 @@ index 00000000..a0b243d1
 +}
 diff --git a/tests/06sed b/tests/06sed
 new file mode 100644
-index 00000000..ed124c20
+index 00000000..d56d9386
 --- /dev/null
 +++ b/tests/06sed
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,257 @@
 +set -x -e
 +
 +# SED line: Opal locking range per member, through a stand-in for the
@@ -591,15 +1184,27 @@ index 00000000..ed124c20
 +reject() {
 +	! grep -q -- "$1" $log || { cat $log; die "unexpected in sed log: $1"; }
 +}
++said() {
++	grep -q -- "$1" $targetdir/stderr || die "mdadm did not say: $1"
++}
++# range of a member: data offset to the end, the end rounded down to the
++# 8-block granularity the shim reports; $2 is the start of a partition
 +range_of() {
++	local ps=${2:-0} off sz s e
 +	off=$($mdadm -E $1 | sed -n 's/^ *Data Offset : \([0-9]*\) sectors.*/\1/p')
-+	len=$($mdadm -E $1 | sed -n 's/^ *Used Dev Size : \([0-9]*\) sectors.*/\1/p')
-+	echo "start=$off len=$len"
++	sz=$(blockdev --getsz $1)
++	s=$((ps + off))
++	e=$((ps + sz))
++	e=$((e - e % 8))
++	echo "start=$s len=$((e - s))"
++}
++not_running() {
++	! grep -q "$(basename $1)" /proc/mdstat || { cat /proc/mdstat; die "$1 is in use"; }
 +}
 +
-+# 1. create: factory-state drives are taken over and range 1 set up
++# 1. create: factory-state drives are taken over and their range set up
 +rm -f $log
-+LD_PRELOAD=$shim mdadm -CR /dev/md/sedt -e1.2 -l1 -n2 --config=$conf $dev0 $dev1
++LD_PRELOAD=$shim mdadm -CR /dev/md/sedt -e1.2 -l1 -n2 --bitmap=internal --config=$conf $dev0 $dev1
 +check wait
 +for d in $dev0 $dev1; do
 +	expect "^$d take-ownership key=ok"
@@ -621,55 +1226,191 @@ index 00000000..ed124c20
 +done
 +reject "take-ownership\|lr-setup"
 +
-+# 3. add a replacement: the new drive is set up with the same key; a drive
-+#    already set up (locking enabled) is not taken over again
++# 3. re-add: the returning member is unlocked, not set up
 +mdadm /dev/md/sedt --fail $dev1 --remove $dev1
 +rm -f $log
-+SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm --manage /dev/md/sedt --config=$conf --add $dev2
++SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm --manage /dev/md/sedt --config=$conf --re-add $dev1
++expect "^$dev1 lock-unlock lr=1 state=2 key=ok"
++reject "lr-setup"
++check wait
++
++# 4. add a replacement already set up with this key: its range is moved to
++#    the data area and nothing else changes; if the add fails, it is moved back
++mdadm /dev/md/sedt --fail $dev1 --remove $dev1
++rm -f $log
++if SED_SHIM_FLAGS=7 SED_SHIM_LR="100 200" SED_SHIM_FAIL=lock-unlock \
++   LD_PRELOAD=$shim mdadm --manage /dev/md/sedt --config=$conf --add $dev2; then
++	die "add with a failing unlock succeeded"
++fi
++said "TCG status 1 (Not Authorized)"
++expect "^$dev2 lr-setup lr=1 start=100 len=200 rle=1 wle=1 key=ok"
++rm -f $log
++SED_SHIM_FLAGS=7 SED_SHIM_LR="0 0" LD_PRELOAD=$shim mdadm --manage /dev/md/sedt --config=$conf --add $dev2
++expect "^$dev2 get-lr-status lr=1 key=ok"
 +expect "^$dev2 lr-setup lr=1 $(range_of $dev2) rle=1 wle=1 key=ok"
 +expect "^$dev2 lock-unlock lr=1 state=2 key=ok"
 +reject "take-ownership"
 +check wait
 +mdadm -S /dev/md/sedt
 +
-+# 4. incremental: each member is unlocked as it arrives
++# 5. a member that cannot be unlocked is not assembled
 +rm -f $log
++if SED_SHIM_FAIL=lock-unlock@$dev2 LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2; then
++	die "assembled with a member left locked"
++fi
++said "could not be unlocked"
++not_running $dev0
++
++# 6. incremental: each member is unlocked as it arrives, or not taken
++rm -f $log
++if SED_SHIM_FAIL=lock-unlock LD_PRELOAD=$shim mdadm -I --config=$conf $dev0; then
++	die "incremental took a member left locked"
++fi
++not_running $dev0
 +LD_PRELOAD=$shim mdadm -I --config=$conf $dev0
 +LD_PRELOAD=$shim mdadm -I --config=$conf $dev2
 +expect "^$dev0 lock-unlock lr=1 state=2 key=ok"
 +expect "^$dev2 lock-unlock lr=1 state=2 key=ok"
 +mdadm -S /dev/md/sedt || mdadm -S /dev/md127
 +
-+# 5. key command, given the uuid and run without a shell
++# 7. key command: given the UUID as --detail prints it, no shell, nothing
++#    of ours open, PATH only; killed if it does not finish
 +cmd=$targetdir/sed-keycmd
-+printf '#!/bin/sh\n[ -n "$1" ] || exit 1\nprintf %%s "%s"\n' "$secret" > $cmd
++cat > $cmd <<EOF
++#!/bin/sh
++echo "\$1" | grep -qE '^[0-9a-f]{8}(:[0-9a-f]{8}){3}\$' || exit 3
++[ -z "\$HOME\$SED_SHIM_KEY" ] || exit 4
++ls -l /proc/\$\$/fd | grep -qE '/dev/(loop|md)' && exit 5
++printf %s '$secret'
++EOF
 +chmod 700 $cmd
 +echo "SED name=/dev/md/sedt keycommand=$cmd" > $conf
 +rm -f $log
 +LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2
 +expect "^$dev0 lock-unlock lr=1 state=2 key=ok"
 +mdadm -S /dev/md/sedt
++printf '#!/bin/sh\nexit 3\n' > $cmd
++! LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2 || die "key command failed, assembled"
++said "exited with status 3"
++printf '#!/bin/sh\nexec sleep 100\n' > $cmd
++! LD_PRELOAD=$shim mdadm -A /dev/md/sedt --config=$conf $dev0 $dev2 || die "key command hung, assembled"
++said "did not finish within 30 seconds"
++not_running $dev0
 +
-+# 6. a key longer than 32 bytes is refused, not cut short
++# 8. key files: refused, not cut short, and said why
++echo "SED name=/dev/md/sedt2 keyfile=$key" > $conf
++nokey() {
++	rm -f $log
++	if LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4; then
++		die "create with a bad key succeeded"
++	fi
++	said "$1"
++	reject "take-ownership"
++	mdadm -S /dev/md/sedt2 2>/dev/null || true
++}
 +printf '%033d' 0 > $key
++nokey "more than 32 bytes"
++# 288 bytes would wrap to 32 in the u8 key_len
++printf '%0288d' 0 > $key
++nokey "more than 32 bytes"
++printf '%032d\nmore\n' 0 > $key
++nokey "more than 32 bytes"
++: > $key
++nokey "empty key"
++rm -f $key
++mkdir $key
++nokey "Is a directory"
++rmdir $key
++printf '%032d\n' 0 > $key
++rm -f $log
++SED_SHIM_KEY=$(printf '%032d' 0) LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4
++expect "^$dev3 lr-setup lr=1 .* key=ok"
++mdadm -S /dev/md/sedt2
++printf '%s\n' "$secret" > $key
++
++# 9. a create that fails part way puts every drive back
++rm -f $log
++if SED_SHIM_FAIL=lr-setup@$dev4 LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4; then
++	die "create with a failing range set-up succeeded"
++fi
++said "TCG status 1 (Not Authorized)"
++expect "^$dev3 revert-tper key=ok"
++expect "^$dev4 revert-tper key=ok"
++not_running $dev3
++rm -f $log
++if SED_SHIM_FLAGS=7 SED_SHIM_LR="100 200" SED_SHIM_FAIL=lock-unlock@$dev4 \
++   LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4; then
++	die "create with a failing unlock succeeded"
++fi
++expect "^$dev3 lr-setup lr=1 start=100 len=200 rle=1 wle=1 key=ok"
++expect "^$dev4 lr-setup lr=1 start=100 len=200 rle=1 wle=1 key=ok"
++reject "revert"
++
++# 10. --assume-clean: refused when a range would be made or moved, fine
++#     when it is already in place
++rm -f $log
++if LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --assume-clean --config=$conf $dev3 $dev4; then
++	die "--assume-clean on a factory drive succeeded"
++fi
++said "assume-clean cannot be used"
++reject "take-ownership"
++rm -f $log
++SED_SHIM_FLAGS=7 SED_SHIM_LR="0 0" LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4
++mdadm -S /dev/md/sedt2
++here=$(sed -n "s|^$dev3 lr-setup lr=1 start=\([0-9]*\) len=\([0-9]*\) .*|\1 \2|p" $log)
++rm -f $log
++SED_SHIM_FLAGS=7 SED_SHIM_LR="$here" LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --assume-clean --config=$conf $dev3 $dev4
++reject "lr-setup"
++expect "^$dev3 lock-unlock lr=1 state=2 key=ok"
++mdadm -S /dev/md/sedt2
++
++# 11. raid0 uses all of data_size, so the range runs to the end of the member
++rm -f $log
++LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l0 -n2 --config=$conf $dev3 $dev4
++for d in $dev3 $dev4; do
++	expect "^$d lr-setup lr=1 $(range_of $d) rle=1 wle=1 key=ok"
++done
++mdadm -S /dev/md/sedt2
++
++# 12. a journal device is covered to its end as well
++echo "SED name=/dev/md/sedj keyfile=$key" > $conf
++rm -f $log
++LD_PRELOAD=$shim mdadm -CR /dev/md/sedj -e1.2 -l5 -n3 --config=$conf $dev0 $dev1 $dev2 --write-journal $dev3
++check wait
++expect "^$dev3 lr-setup lr=1 $(range_of $dev3) rle=1 wle=1 key=ok"
++mdadm -S /dev/md/sedj
++
++# 13. a data area before the lowest aligned block is refused
 +echo "SED name=/dev/md/sedt2 keyfile=$key" > $conf
 +rm -f $log
-+if LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4; then
-+	die "create with an over-long key succeeded"
++if SED_SHIM_LOWEST=1000000 LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4; then
++	die "create before the lowest aligned block succeeded"
 +fi
++said "locking range alignment"
 +reject "take-ownership"
-+mdadm -S /dev/md/sedt2 2>/dev/null || true
 +
-+# 288 bytes would wrap to 32 in the u8 key_len; it must be refused as well
-+printf '%0288d' 0 > $key
++# 14. partitions: the range is placed on the whole disk, and partition N
++#     uses range N
++img=$targetdir/sedpart
++truncate -s 64M $img
++printf 'label: gpt\n,24M\n,24M\n' | sfdisk -q $img
++part=$(losetup -P -f --show $img)
++udevadm settle
++p1=${part}p1
++p2=${part}p2
++s1=$(cat /sys/class/block/$(basename $p1)/start)
++s2=$(cat /sys/class/block/$(basename $p2)/start)
 +rm -f $log
-+if LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4; then
-+	die "create with a 288-byte key succeeded"
-+fi
-+reject "take-ownership"
-+mdadm -S /dev/md/sedt2 2>/dev/null || true
++SED_SHIM_FLAGS=7 SED_SHIM_LR="0 0" LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $p1 $p2
++expect "^$p1 lr-setup lr=1 $(range_of $p1 $s1) rle=1 wle=1 key=ok"
++expect "^$p2 lr-setup lr=2 $(range_of $p2 $s2) rle=1 wle=1 key=ok"
++expect "^$p2 lock-unlock lr=2 state=2 key=ok"
++mdadm -S /dev/md/sedt2
++mdadm --zero-superblock $p1 $p2
++losetup -d $part
++rm -f $img
 +
-+# 7. arrays without a SED line issue no sed-opal ioctl
++# 15. arrays without a SED line issue no sed-opal ioctl
 +echo "SED name=/dev/md/other keyfile=$key" > $conf
 +rm -f $log
 +LD_PRELOAD=$shim mdadm -CR /dev/md/plain -e1.2 -l1 -n2 --config=$conf $dev3 $dev4
@@ -679,10 +1420,10 @@ index 00000000..ed124c20
 +exit 0
 diff --git a/tests/sed-shim.c b/tests/sed-shim.c
 new file mode 100644
-index 00000000..93e66be6
+index 00000000..c2087e06
 --- /dev/null
 +++ b/tests/sed-shim.c
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,170 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * LD_PRELOAD stand-in for a TCG Opal drive, for tests/06sed.
@@ -694,7 +1435,11 @@ index 00000000..93e66be6
 + *   <device> <ioctl> [lr=<n>] [start=<lba> len=<lba>] [key=ok|bad]
 + *
 + * The key itself is never written; it is compared with $SED_SHIM_KEY.
-+ * $SED_SHIM_FLAGS overrides the OPAL_FL_* returned by IOC_OPAL_GET_STATUS.
++ * $SED_SHIM_FLAGS overrides the OPAL_FL_* returned by IOC_OPAL_GET_STATUS,
++ * $SED_SHIM_LR ("<start> <len>") the range IOC_OPAL_GET_LR_STATUS reports,
++ * $SED_SHIM_LOWEST the lowest aligned LBA.  $SED_SHIM_FAIL ("<op>" or
++ * "<op>@<device>") makes the first such call answer TCG status 1, Not
++ * Authorized, as a drive does.
 + */
 +#define _GNU_SOURCE
 +#include <dlfcn.h>
@@ -717,19 +1462,50 @@ index 00000000..93e66be6
 +	return "ok";
 +}
 +
++static void devof(int fd, char *dev, size_t len)
++{
++	char link[64];
++	ssize_t n;
++
++	snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
++	n = readlink(link, dev, len - 1);
++	dev[n > 0 ? n : 0] = 0;
++}
++
++/* Fail the first call of @op (on the device named, if one is). */
++static int failing(int fd, const char *op)
++{
++	static int done;
++	const char *e = getenv("SED_SHIM_FAIL");
++	const char *at;
++	char dev[256];
++	size_t oplen;
++
++	if (done || !e)
++		return 0;
++	at = strchr(e, '@');
++	oplen = at ? (size_t)(at - e) : strlen(e);
++	if (strlen(op) != oplen || strncmp(e, op, oplen) != 0)
++		return 0;
++	if (at) {
++		devof(fd, dev, sizeof(dev));
++		if (strcmp(dev, at + 1) != 0)
++			return 0;
++	}
++	done = 1;
++	return 1;
++}
++
 +static void logline(int fd, const char *fmt, ...)
 +{
 +	const char *path = getenv("SED_SHIM_LOG");
-+	char link[64], dev[256];
++	char dev[256];
 +	va_list ap;
-+	ssize_t n;
 +	FILE *f;
 +
 +	if (!path || !(f = fopen(path, "a")))
 +		return;
-+	snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
-+	n = readlink(link, dev, sizeof(dev) - 1);
-+	dev[n > 0 ? n : 0] = 0;
++	devof(fd, dev, sizeof(dev));
 +	fprintf(f, "%s ", dev);
 +	va_start(ap, fmt);
 +	vfprintf(f, fmt, ap);
@@ -762,14 +1538,32 @@ index 00000000..93e66be6
 +	} else if (req == IOC_OPAL_GET_GEOMETRY) {
 +		struct opal_geometry *g = arg;
 +
++		const char *e = getenv("SED_SHIM_LOWEST");
++
++		g->align = 1;
 +		g->logical_block_size = 512;
 +		g->alignment_granularity = 8;
-+		g->lowest_aligned_lba = 0;
++		g->lowest_aligned_lba = e ? strtoull(e, NULL, 0) : 0;
 +		logline(fd, "get-geometry");
 +	} else if (req == IOC_OPAL_TAKE_OWNERSHIP) {
 +		logline(fd, "take-ownership key=%s", keyok(arg));
++		if (failing(fd, "take-ownership"))
++			return 1;
 +	} else if (req == IOC_OPAL_ACTIVATE_LSP) {
 +		logline(fd, "activate-lsp key=%s", keyok(&((struct opal_lr_act *)arg)->key));
++		if (failing(fd, "activate-lsp"))
++			return 1;
++	} else if (req == IOC_OPAL_GET_LR_STATUS) {
++		struct opal_lr_status *l = arg;
++		const char *e = getenv("SED_SHIM_LR");
++		unsigned long long st = 0, len = 0;
++
++		if (e && sscanf(e, "%llu %llu", &st, &len) == 2)
++			l->RLE = l->WLE = 1;
++		l->range_start = st;
++		l->range_length = len;
++		logline(fd, "get-lr-status lr=%u key=%s", l->session.opal_key.lr,
++			keyok(&l->session.opal_key));
 +	} else if (req == IOC_OPAL_LR_SETUP) {
 +		struct opal_user_lr_setup *l = arg;
 +
@@ -777,12 +1571,22 @@ index 00000000..93e66be6
 +			l->session.opal_key.lr, (unsigned long long)l->range_start,
 +			(unsigned long long)l->range_length, l->RLE, l->WLE,
 +			keyok(&l->session.opal_key));
++		if (failing(fd, "lr-setup"))
++			return 1;
 +	} else if (req == IOC_OPAL_LOCK_UNLOCK || req == IOC_OPAL_SAVE) {
 +		struct opal_lock_unlock *l = arg;
++		const char *op = req == IOC_OPAL_SAVE ? "save" : "lock-unlock";
 +
-+		logline(fd, "%s lr=%u state=%u key=%s",
-+			req == IOC_OPAL_SAVE ? "save" : "lock-unlock",
++		logline(fd, "%s lr=%u state=%u key=%s", op,
 +			l->session.opal_key.lr, l->l_state, keyok(&l->session.opal_key));
++		if (failing(fd, op))
++			return 1;
++	} else if (req == IOC_OPAL_REVERT_TPR) {
++		logline(fd, "revert-tper key=%s", keyok(arg));
++	} else if (req == IOC_OPAL_REVERT_LSP) {
++		struct opal_revert_lsp *r = arg;
++
++		logline(fd, "revert-lsp options=%u key=%s", r->options, keyok(&r->key));
 +	} else {
 +		logline(fd, "other-%lu", (unsigned long)_IOC_NR(req));
 +		errno = ENOTTY;

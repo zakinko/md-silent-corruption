@@ -9,7 +9,7 @@ concurrency:
 jobs:
   all:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with: { path: ci }
@@ -46,14 +46,23 @@ jobs:
       - name: sparse-cppcheck
         run: |
           cd fix
-          for f in sed.c config.c Create.c Manage.c; do
+          for f in sed.c config.c Create.c Manage.c Assemble.c Incremental.c; do
             sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | grep -E "^$f" || echo "sparse: $f clean"
           done
           cppcheck --enable=warning,style,portability --inline-suppr -q sed.c tests/sed-shim.c 2>&1 || true
           gcc -Wall -Wextra -Wshadow -Wformat=2 -fsyntax-only tests/sed-shim.c
+      - name: old-headers
+        run: |
+          # sed.c has to build against a uapi header without GET_STATUS,
+          # GET_GEOMETRY, GET_LR_STATUS and REVERT_LSP (v5.4)
+          mkdir -p old/linux
+          curl -sSfL -o old/linux/sed-opal.h "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/include/uapi/linux/sed-opal.h?h=v5.4"
+          ! grep -q IOC_OPAL_GET_STATUS old/linux/sed-opal.h
+          cd fix && gcc -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -I../old -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS sed.c && echo "old headers: ok"
       - name: build
         run: |
           for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
+          nm -D fix/mdadm | grep -w explicit_bzero
       - name: test-06sed
         run: |
           sudo modprobe raid456; modinfo scsi_debug | head -3

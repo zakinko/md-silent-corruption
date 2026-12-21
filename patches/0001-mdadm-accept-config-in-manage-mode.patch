@@ -1,4 +1,4 @@
-From 1799bf9c55426bfa69f254b93a7d6529d87c99e5 Mon Sep 17 00:00:00 2001
+From 8795a3579300913a05f041d7f93f6271acdfc235 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 1/2] mdadm: accept --config in manage mode
@@ -6,13 +6,33 @@ Subject: [PATCH 1/2] mdadm: accept --config in manage mode
 --add consults the config file for the domain policy of the new device,
 but manage mode only ever read the default file, as --config was not
 accepted there.  Accept the long form, as create mode does; -c is left
-alone because manage mode does not reserve it.
+alone because manage mode does not reserve it.  Like any option that
+belongs to a mode, it has to come after the mode is known.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- mdadm.c | 1 +
- 1 file changed, 1 insertion(+)
+ man/mdadm.8.in | 7 ++++++-
+ mdadm.c        | 1 +
+ 2 files changed, 7 insertions(+), 1 deletion(-)
 
+diff --git a/man/mdadm.8.in b/man/mdadm.8.in
+index 7b9b87c7..4da1bf18 100644
+--- a/man/mdadm.8.in
++++ b/man/mdadm.8.in
+@@ -268,7 +268,12 @@ the exact meaning of this option in different contexts.
+ .TP
+ .BR \-c ", " \-\-config=
+ Specify the config file or directory.  If not specified, the default config file
+-and default conf.d directory will be used.  See
++and default conf.d directory will be used.  In Manage mode only the long form
++is accepted, after the option that selects the mode (for example
++.B \-\-manage
++or
++.BR \-\-add ).
++See
+ .BR mdadm.conf (5)
+ for more details.
+ 
 diff --git a/mdadm.c b/mdadm.c
 index 749dd9b9..e556637a 100644
 --- a/mdadm.c
