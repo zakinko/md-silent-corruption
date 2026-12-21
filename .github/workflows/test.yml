@@ -38,7 +38,7 @@ jobs:
           # has to catch that
           - name: without-patch
             patches: ''
-            expect_fail: raid5-recovery-puncture
+            expect_fail: raid5-recovery-puncture raid6-recovery-puncture
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4

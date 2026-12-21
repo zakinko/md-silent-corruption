@@ -1,54 +1,95 @@
-From ed1fbdbb13d9fccc33a591f4e005d1d6a076be34 Mon Sep 17 00:00:00 2001
+From 410bc96507e184be07f2d59a9f7d9c0acdf0c5f5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 05:14:38 +0900
+Date: Tue, 22 Dec 2026 05:55:50 +0900
 Subject: [PATCH] md/raid5: name the array blocks lost when recovery cannot
  rebuild a stripe
 
-When recovery cannot read a block from a member and the array has no
-other redundancy left, it cannot rebuild that stripe.
-handle_failed_sync() then records a bad block on the member being
-rebuilt and carries on, and the member that could not be read keeps the
-bad block raid5_end_read_request() gave it. Reads of the stripe's lost
-data blocks fail from then on, which is what a hardware RAID controller
-calls a puncture.
+When recovery cannot read a block from a member that is in sync, and
+the array has no redundancy left to rebuild it from, the stripe cannot
+be rebuilt.  handle_failed_sync() then records a bad block on the
+member being rebuilt (or the replacement) and carries on.  On an array
+that was already degraded as far as it can be, raid5_end_read_request()
+has also given the unreadable member a bad block; on RAID6 rebuilding
+one member while two others cannot read, or on a replacement in an
+array that is not degraded, it has not.  Either way, reads of the
+stripe's lost data blocks fail from then on, until those blocks are
+rewritten.  A hardware RAID controller calls this a puncture.
 
-Nothing says which part of the array was lost. The only message is "read
-error not correctable" with the sector on the member that failed to
-read, and the bad block lists in sysfs are per member too; turning
-either into a file system block needs the array geometry. raid1 logs
+Nothing says which part of the array was lost.  The only message is
+"read error not correctable" with the sector on the member that failed
+to read, and the bad block lists in sysfs are per member too; turning
+either into a file system block needs the array geometry.  raid1 logs
 "unrecoverable I/O read error for block" with the array sector when
-recovery finds a block it cannot read from any mirror, and raid10 logs
-"cannot recovery sector".
+recovery finds a block it cannot read from any mirror.  raid10 logs
+"cannot recovery sector", but with an address on the member.
 
-Log the array sector of each data block in the stripe that recovery
-could not rebuild, with the same text as raid1, once the bad blocks are
-recorded. Parity blocks are not named, as nothing above the array reads
-them.
+Log the array sector of each data block in the stripe that this
+recovery could not read or rebuild, with the same wording as raid1,
+once the bad blocks are recorded.  Parity blocks are not named, as
+nothing above the array reads them.  The message is rate limited, like
+raid1's, so a wide unreadable range is not guaranteed to have every
+block printed.
+
+handle_failed_sync() is also reached when another member fails during
+recovery, or the journal fails, with nothing found unreadable.  Only
+log when a member that is in sync could not supply its block for the
+stripe, so that those cases do not report a read error that did not
+happen.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/raid5.c | 24 ++++++++++++++++++++++++
- 1 file changed, 24 insertions(+)
+I tested this in QEMU on md-7.5, with members behind dm-dust.  A
+degraded four-disk raid5 had sectors made unreadable on one member in
+five chunk rows, chosen so that the member being rebuilt holds parity
+in three of them, data in one where the unreadable block is data too,
+and data in one where the unreadable block is parity; a fourth disk was
+then added.  Recovery finishes, and the log names six array blocks.
+Each fails to read, the rest of the array reads, and reading the first
+16 MiB block by block finds exactly those six.  After failing and
+removing the unreadable member, they still fail to read.  A degraded
+four-disk raid6 rebuilding one member while two others cannot read the
+same two rows names the four lost data blocks, and reading finds
+exactly those four.  Without the patch the same runs name nothing.
+W=1/2/3 with gcc and clang, sparse and smatch report nothing new in
+raid5.c; checkpatch --strict only notes the existing R5_Insync name.
+
+ drivers/md/raid5.c | 39 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
 
 diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
-index 29d4f57e4b54..55e0587179bf 100644
+index 29d4f57e4b54..c7ca0ecea9b6 100644
 --- a/drivers/md/raid5.c
 +++ b/drivers/md/raid5.c
-@@ -3734,6 +3734,28 @@ handle_failed_stripe(struct r5conf *conf, struct stripe_head *sh,
+@@ -3734,6 +3734,43 @@ handle_failed_stripe(struct r5conf *conf, struct stripe_head *sh,
  			md_wakeup_thread(conf->mddev->thread);
  }
  
 +/*
-+ * Recovery could not rebuild this stripe: the data blocks of the members
-+ * that are not in sync can no longer be read, and have been recorded as
-+ * bad blocks so that reads of them fail.  Name them by array sector, as
-+ * raid1 does for a block it cannot read from any mirror, so that what
-+ * was lost can be found.
++ * Recovery could not rebuild this stripe, and the members that are not
++ * in sync now hold bad blocks for it.  Name the data blocks of those
++ * members by array sector, as raid1 does for a block it cannot read from
++ * any mirror, so that what was lost can be found.
++ *
++ * Only do so when a member that is in sync could not supply its block.
++ * The stripe also fails when another member fails during recovery, and
++ * then nothing was found unreadable here.
 + */
 +static void raid5_report_lost_blocks(struct r5conf *conf,
 +				     struct stripe_head *sh)
 +{
++	bool unreadable = false;
 +	int i;
++
++	for (i = 0; i < sh->disks; i++) {
++		struct md_rdev *rdev = conf->disks[i].rdev;
++
++		if (rdev && test_bit(In_sync, &rdev->flags) &&
++		    !test_bit(Faulty, &rdev->flags) &&
++		    !test_bit(R5_Insync, &sh->dev[i].flags))
++			unreadable = true;
++	}
++	if (!unreadable)
++		return;
 +
 +	for (i = 0; i < sh->disks; i++) {
 +		if (i == sh->pd_idx || i == sh->qd_idx ||
@@ -63,7 +104,7 @@ index 29d4f57e4b54..55e0587179bf 100644
  static void
  handle_failed_sync(struct r5conf *conf, struct stripe_head *sh,
  		   struct stripe_head_state *s)
-@@ -3776,6 +3798,8 @@ handle_failed_sync(struct r5conf *conf, struct stripe_head *sh,
+@@ -3776,6 +3813,8 @@ handle_failed_sync(struct r5conf *conf, struct stripe_head *sh,
  						   RAID5_STRIPE_SECTORS(conf), 0))
  				abort = 1;
  		}

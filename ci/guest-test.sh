@@ -51,11 +51,19 @@ puncture_case() {
 	sync
 	echo 3 > /proc/sys/vm/drop_caches
 
-	# three unreadable sectors, 1, 2 and 3 MiB into the member's data
+	# Unreadable sectors on the member in slot 0, by chunk row (64 KiB
+	# rows; with the left-symmetric layout row r has parity in slot
+	# 3 - r % 4, and slot 3 is the one being rebuilt):
+	#   rows 16, 32, 48: rebuilt slot is parity, slot 0 data -> 1 lost
+	#   row 17: parity in slot 2, slots 0 and 3 both data   -> 2 lost
+	#   row 19: slot 0 is parity, rebuilt slot is data      -> 1 lost
 	off=$(cat /sys/block/md0/md/dev-$dust/offset)
-	for m in 1 2 3; do
-		dmsetup message --noudevsync dust 0 addbadblock $((off + m * 2048))
+	nbad=0
+	for r in 16 17 19 32 48; do
+		dmsetup message --noudevsync dust 0 addbadblock $((off + r * 128))
+		nbad=$((nbad + 1))
 	done
+	want=6
 	dmsetup message --noudevsync dust 0 enable
 	dmesg -c >/dev/null
 
@@ -98,6 +106,7 @@ puncture_case() {
 	# each lost 4 KiB block is named exactly once
 	expect "$name: as many blocks named as fail to read" \
 		$([ "$(echo $blocks | wc -w)" = $lost ]; echo $?)
+	expect "$name: $want blocks lost, as the layout gives" $([ $lost = $want ]; echo $?)
 
 	# the bad block lists of every member, acknowledged and not
 	sleep 3
@@ -110,7 +119,7 @@ puncture_case() {
 	# rebuilt from whatever the rebuilt member holds there
 	nbb=$(cat /sys/block/md0/md/dev-vdd/bad_blocks /sys/block/md0/md/dev-vdd/unacknowledged_bad_blocks | wc -l)
 	expect "$name: rebuilt member has a bad block per lost stripe" \
-		$([ "$nbb" -ge "$(echo $blocks | wc -w)" ]; echo $?)
+		$([ "$nbb" -ge $nbad ]; echo $?)
 	mdadm /dev/md0 --fail /dev/$dust >/dev/null 2>&1
 	mdadm /dev/md0 --remove /dev/$dust >/dev/null 2>&1
 	echo 3 > /proc/sys/vm/drop_caches
@@ -130,8 +139,76 @@ puncture_case() {
 	dmsetup remove --noudevsync dust
 }
 
+# RAID6 rebuilding one slot while two others cannot read the same row:
+# the array is only singly degraded, so the unreadable members get no
+# bad block from raid5_end_read_request(); the lost blocks are still
+# expected to be named and to fail to read.
+raid6_case() {
+	name=raid6-recovery-puncture
+	echo "=== $name"
+	for d in vda vdb vdc vdd; do mdadm --zero-superblock /dev/$d 2>/dev/null; done
+	size=$(cat /sys/block/vda/size)
+	dmsetup create --noudevsync dust1 --table "0 $size dust /dev/vda 0 512"
+	dmsetup create --noudevsync dust2 --table "0 $size dust /dev/vdb 0 512"
+	d1=$(dm_node dust1) d2=$(dm_node dust2)
+	mdadm --create /dev/md0 --run --quiet --level=6 --raid-devices=4 \
+		--metadata=1.2 --bitmap=none --chunk=64 \
+		/dev/$d1 /dev/$d2 /dev/vdc missing || {
+		expect "$name: create array" 1; return; }
+	yes md-raid6-puncture | head -c 16777216 | dd of=/dev/md0 bs=64k oflag=direct 2>/dev/null
+	sync
+	echo 3 > /proc/sys/vm/drop_caches
+	# rows 17 and 33: P in slot 2, Q in slot 3 (rebuilt), data in the
+	# two unreadable slots 0 and 1 -> 2 lost blocks a row
+	for n in dust1 dust2; do
+		dn=$(dm_node $n)
+		off=$(cat /sys/block/md0/md/dev-$dn/offset)
+		for r in 17 33; do
+			dmsetup message --noudevsync $n 0 addbadblock $((off + r * 128))
+		done
+		dmsetup message --noudevsync $n 0 enable
+	done
+	dmesg -c >/dev/null
+	mdadm /dev/md0 --add /dev/vdd >/dev/null
+	sleep 1
+	wait_idle md0
+	cat /proc/mdstat
+	deg=$(cat /sys/block/md0/md/degraded)
+	expect "$name: recovery finishes and the array is not degraded" $([ "$deg" = 0 ]; echo $?)
+	dmesg | grep 'md/raid:md0' | head -20
+	blocks=$(dmesg | sed -n 's/.*md\/raid:md0: unrecoverable I\/O read error for block \([0-9]*\)$/\1/p' | sort -un)
+	echo "  named blocks: $(echo $blocks)"
+	expect "$name: the log names the lost blocks" $([ -n "$blocks" ]; echo $?)
+	bad_read=0
+	for b in $blocks; do
+		dd if=/dev/md0 of=/dev/null bs=512 skip=$b count=8 iflag=direct 2>/dev/null &&
+			{ echo "  block $b reads back"; bad_read=1; }
+	done
+	expect "$name: every named block fails to read" $bad_read
+	lost=0
+	i=0
+	while [ $i -lt 4096 ]; do
+		dd if=/dev/md0 of=/dev/null bs=4096 skip=$i count=1 iflag=direct 2>/dev/null ||
+			lost=$((lost + 1))
+		i=$((i + 1))
+	done
+	echo "  4 KiB blocks of the first 16 MiB that fail to read: $lost"
+	expect "$name: 4 blocks lost, as the layout gives" $([ $lost = 4 ]; echo $?)
+	expect "$name: as many blocks named as fail to read" \
+		$([ "$(echo $blocks | wc -w)" = $lost ]; echo $?)
+	sleep 3
+	for m in /sys/block/md0/md/dev-*; do
+		echo "  ${m##*/}: bad_blocks [$(cat $m/bad_blocks | tr '\n' ' ')]" \
+			"unack [$(cat $m/unacknowledged_bad_blocks | tr '\n' ' ')]"
+	done
+	mdadm --stop /dev/md0 >/dev/null 2>&1
+	dmsetup remove --noudevsync dust1
+	dmsetup remove --noudevsync dust2
+}
+
 dmesg -c >/dev/null
 puncture_case
+raid6_case
 
 if [ $fails -eq 0 ]; then
 	echo "RESULT: ALL PASS"
