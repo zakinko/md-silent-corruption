@@ -1,4 +1,4 @@
-From 7a225d496fb8a2c827c1027a73d349359bbeb88d Mon Sep 17 00:00:00 2001
+From 815e3d3d4500b2dd820ed3e3e33f29ccf1b31e8f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -31,13 +31,13 @@ then the reason it runs.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile            |   2 +-
- config.c            |  54 ++++++-
- erc.c               | 340 ++++++++++++++++++++++++++++++++++++++++++++
+ config.c            |  54 +++++++-
+ erc.c               | 330 ++++++++++++++++++++++++++++++++++++++++++++
  man/mdadm.conf.5.in |  44 ++++++
  mdadm.h             |  16 +++
  mdmonitor.c         |  48 ++++++-
  tests/07monitor-erc |  72 ++++++++++
- 7 files changed, 573 insertions(+), 3 deletions(-)
+ 7 files changed, 563 insertions(+), 3 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -149,10 +149,10 @@ index 2556ce5..8ad49bb 100644
  	load_conffile();
 diff --git a/erc.c b/erc.c
 new file mode 100644
-index 0000000..47bfef6
+index 0000000..a2f3dd7
 --- /dev/null
 +++ b/erc.c
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,330 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Switch the drive's error recovery time limit with the array's redundancy.
@@ -196,13 +196,13 @@ index 0000000..47bfef6
 +
 +/*
 + * IDENTIFY DEVICE word 206 (SCT Command Transport): bit 0 says SCT is
-+ * supported, bit 3 that the Error Recovery Control action is.
++ * supported, bit 3 that SCT Error Recovery Control is (ACS-3 r5, 8.3.3).
 + */
 +#define ATA_ID_SCT_WORD		(206)
 +#define ATA_ID_SCT_SUPPORTED	(1 << 0)
 +#define ATA_ID_SCT_ERC		(1 << 3)
 +
-+/* ACS-3 SCT Error Recovery Control command */
++/* ACS-3 r5 8.3.3 SCT Error Recovery Control command */
 +#define SCT_ACTION_ERC		(0x0003)
 +#define SCT_ERC_SET_TIMER	(0x0001)
 +#define SCT_ERC_READ_TIMER	(0x0001)
@@ -220,8 +220,9 @@ index 0000000..47bfef6
 +#define MODE_BUF_LEN		(256)
 +
 +/*
-+ * SBC-3 Read-Write Error Recovery mode page (01h): the RECOVERY TIME LIMIT
-+ * field is bytes 10 and 11, in milliseconds.  Zero asks the device to use
++ * SBC-3 Read-Write Error Recovery mode page (01h; the clause number moves
++ * between SBC-3 revisions): the RECOVERY TIME LIMIT field is bytes 10 and
++ * 11, in milliseconds.  Zero asks the device to use
 + * its default.
 + */
 +#define RW_ERR_RECOVERY_PAGE	(0x01)
@@ -386,59 +387,48 @@ index 0000000..47bfef6
 +
 +/*
 + * The limit belongs to the whole disk, and so does the SCSI command timer,
-+ * so a partition is resolved to the disk that holds it.
++ * so a partition is resolved to the disk that holds it.  /sys/dev/block is
++ * used rather than /sys/class/block, which kernels built with
++ * CONFIG_SYSFS_DEPRECATED do not have.
 + */
-+static int erc_disk_kname(const char *kname, char *disk, size_t len)
++static int erc_disk_sysdir(dev_t devid, char *sysdir, size_t len,
++			   const char **disk)
 +{
-+	char path[PATH_MAX], link[PATH_MAX];
++	char path[PATH_MAX], part[PATH_MAX + 16];
 +	char *slash;
-+	ssize_t n;
 +
-+	snprintf(path, sizeof(path), "/sys/class/block/%s/partition", kname);
-+	if (access(path, F_OK) != 0) {
-+		snprintf(disk, len, "%s", kname);
-+		return 0;
-+	}
-+	snprintf(path, sizeof(path), "/sys/class/block/%s", kname);
-+	n = readlink(path, link, sizeof(link) - 1);
-+	if (n <= 0)
++	snprintf(path, sizeof(path), "/sys/dev/block/%u:%u",
++		 major(devid), minor(devid));
++	snprintf(part, sizeof(part), "%s/partition", path);
++	if (access(part, F_OK) == 0)
++		strncat(path, "/..", sizeof(path) - strlen(path) - 1);
++	if (len < PATH_MAX || !realpath(path, sysdir))
 +		return -1;
-+	link[n] = '\0';
-+	slash = strrchr(link, '/');
-+	if (!slash)
-+		return -1;
-+	*slash = '\0';
-+	slash = strrchr(link, '/');
++	slash = strrchr(sysdir, '/');
 +	if (!slash || !slash[1])
 +		return -1;
-+	snprintf(disk, len, "%s", slash + 1);
++	*disk = slash + 1;
 +	return 0;
 +}
 +
-+static int erc_timeout_path(const char *disk, char *path, size_t len)
++static int erc_read_timeout(const char *sysdir)
 +{
-+	snprintf(path, len, "/sys/class/block/%s/device/timeout", disk);
-+	return access(path, W_OK);
-+}
++	char path[PATH_MAX + 32], buf[32];
 +
-+static int erc_read_timeout(const char *disk)
-+{
-+	char path[PATH_MAX], buf[32];
-+
-+	if (erc_timeout_path(disk, path, sizeof(path)) != 0)
-+		return -1;
++	snprintf(path, sizeof(path), "%s/device/timeout", sysdir);
 +	if (load_sys(path, buf, sizeof(buf)) != 0)
 +		return -1;
 +	return atoi(buf);
 +}
 +
-+static void erc_write_timeout(const char *disk, int seconds)
++static void erc_write_timeout(const char *sysdir, int seconds)
 +{
-+	char path[PATH_MAX], buf[32];
++	char path[PATH_MAX + 32], buf[32];
 +	int fd;
 +
-+	if (seconds <= 0 || erc_timeout_path(disk, path, sizeof(path)) != 0)
++	if (seconds <= 0)
 +		return;
++	snprintf(path, sizeof(path), "%s/device/timeout", sysdir);
 +	fd = open(path, O_WRONLY);
 +	if (fd < 0)
 +		return;
@@ -459,11 +449,11 @@ index 0000000..47bfef6
 + */
 +int erc_apply(dev_t devid, unsigned int deciseconds, int timeout)
 +{
-+	char disk[32], path[PATH_MAX], vpd[PATH_MAX];
-+	const char *kname = devid2kname(devid);
++	char sysdir[PATH_MAX], path[PATH_MAX + 32];
++	const char *disk;
 +	int fd, rv, raise_first;
 +
-+	if (!kname || erc_disk_kname(kname, disk, sizeof(disk)) < 0)
++	if (erc_disk_sysdir(devid, sysdir, sizeof(sysdir), &disk) < 0)
 +		return -1;
 +
 +	/*
@@ -472,9 +462,9 @@ index 0000000..47bfef6
 +	 * so that the timer never expires on a drive that is still within
 +	 * its limit.
 +	 */
-+	raise_first = timeout > 0 && timeout > erc_read_timeout(disk);
++	raise_first = timeout > 0 && timeout > erc_read_timeout(sysdir);
 +	if (raise_first)
-+		erc_write_timeout(disk, timeout);
++		erc_write_timeout(sysdir, timeout);
 +
 +	snprintf(path, sizeof(path), "/dev/%s", disk);
 +	fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -482,15 +472,15 @@ index 0000000..47bfef6
 +		return -1;
 +
 +	/* An ATA device behind libata or a SAT bridge has VPD page 89h. */
-+	snprintf(vpd, sizeof(vpd), "/sys/class/block/%s/device/vpd_pg89", disk);
-+	if (access(vpd, F_OK) == 0)
++	snprintf(path, sizeof(path), "%s/device/vpd_pg89", sysdir);
++	if (access(path, F_OK) == 0)
 +		rv = ata_set_erc(fd, deciseconds);
 +	else
 +		rv = scsi_set_rtl(fd, deciseconds * 100);
 +	close(fd);
 +
 +	if (timeout > 0 && !raise_first)
-+		erc_write_timeout(disk, timeout);
++		erc_write_timeout(sysdir, timeout);
 +	return rv;
 +}
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in

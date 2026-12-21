@@ -53,6 +53,18 @@ jobs:
       - name: build
         run: |
           for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
+      - name: static
+        run: |
+          mkdir -p out
+          cp -a fix st && make -C st clean >/dev/null
+          make -C st -j4 CXFLAGS=-DNO_LIBUDEV LDFLAGS=-static-pie mdadm
+          cp st/mdadm out/mdadm-erc
+          gcc -O2 -Wall -Wextra -static -o out/erc-probe ci/tools/erc-probe.c
+          file out/*; sha1sum out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mdadm-erc-static
+          path: out/
       - name: test-07monitor-erc
         run: |
           sudo modprobe raid456; modinfo scsi_debug | head -3
