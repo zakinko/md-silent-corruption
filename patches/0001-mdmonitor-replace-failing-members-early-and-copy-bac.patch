@@ -1,4 +1,4 @@
-From ef211416e446f1fed7df97907bfbb706d4002f3f Mon Sep 17 00:00:00 2001
+From 29d7432e90177128d460e96c19c463d30fdcc801 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:05:58 +0900
 Subject: [PATCH] mdmonitor: replace failing members early and copy back
@@ -35,11 +35,11 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.8.in          |  21 +-
  man/mdadm.conf.5.in     |  43 ++++
  mdadm.h                 |  18 ++
- mdmonitor.c             |  18 ++
+ mdmonitor.c             |  22 +-
  policy.c                |  20 ++
- replace.c               | 459 ++++++++++++++++++++++++++++++++++++++++
- tests/07monitor-replace | 119 +++++++++++
- 9 files changed, 749 insertions(+), 3 deletions(-)
+ replace.c               | 464 ++++++++++++++++++++++++++++++++++++++++
+ tests/07monitor-replace | 125 +++++++++++
+ 9 files changed, 763 insertions(+), 4 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -277,7 +277,7 @@ index baffb2bf..1a464ae7 100644
  
  extern void sysfs_rules_apply(char *devnm, struct mdinfo *dev, const struct supertype *st);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a709862..1d733d3c 100644
+index 4a709862..97c2cd91 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -85,6 +85,8 @@ enum event {
@@ -321,10 +321,21 @@ index 4a709862..1d733d3c 100644
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
  {
-@@ -951,6 +964,11 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -837,7 +850,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+ 	    (mse == NULL || (mse->percent == st->percent))) {
+ 		if ((st->active < st->raid) && st->spare == 0)
+ 			retval = 1;
+-		goto out;
++		goto replace;
+ 	}
+ 	if (st->utime == 0 && /* new array */
+ 	    mse->pattern && strchr(mse->pattern, '_') /* degraded */)
+@@ -951,6 +964,13 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	if ((st->active < st->raid) && st->spare == 0)
  		retval = 1;
  
++ replace:
++	/* SMART counters move without md noticing, so look every pass */
 +	if (!is_container) {
 +		replace_array = dev;
 +		replace_check(st->devnm, st->active < st->raid, replace_event);
@@ -366,10 +377,10 @@ index cd0e6391..ad6a88f4 100644
  	char **paths = NULL;
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..35b049f1
+index 00000000..675f2d15
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,464 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails, and copy back to the
@@ -534,7 +545,7 @@ index 00000000..35b049f1
 +{
 +	unsigned char cdb[16] = {0};
 +	unsigned char sense[RPL_SENSE_LEN] = {0};
-+	unsigned char *d = sense + SENSE_DESC_OFFSET;
++	const unsigned char *d = sense + SENSE_DESC_OFFSET;
 +
 +	cdb[0] = ATA_PASS_THROUGH_16;
 +	cdb[1] = ATA_PROT_NON_DATA << 1;
@@ -656,23 +667,28 @@ index 00000000..35b049f1
 +	unsigned char data[RPL_SECTOR];
 +	char disk[NAME_MAX];
 +	const char *rv = NULL;
-+	int fd, i;
++	int fd, i, failing = -1;
++	bool ata;
 +
 +	fd = open_whole_disk(drv->devid, disk, sizeof(disk));
 +	if (fd < 0)
 +		return NULL;
 +
-+	if (!is_ata(disk)) {
-+		if (scsi_ie_failing(fd) == 1)
-+			rv = "drive predicts failure";
-+		goto out;
-+	}
-+
-+	if (ata_smart_failing(fd) == 1) {
++	/*
++	 * A device that lists the ATA Information VPD page may still not
++	 * pass ATA commands through (scsi_debug lists it), so fall back to
++	 * the SCSI log page when the ATA status cannot be read.
++	 */
++	if (is_ata(disk))
++		failing = ata_smart_failing(fd);
++	ata = failing >= 0;
++	if (!ata)
++		failing = scsi_ie_failing(fd);
++	if (failing == 1) {
 +		rv = "drive predicts failure";
 +		goto out;
 +	}
-+	if (ata_smart_read_data(fd, data) < 0)
++	if (!ata || ata_smart_read_data(fd, data) < 0)
 +		goto out;
 +
 +	for (i = 0; i < RPL_NR_ATTRS; i++) {
@@ -831,10 +847,10 @@ index 00000000..35b049f1
 +}
 diff --git a/tests/07monitor-replace b/tests/07monitor-replace
 new file mode 100644
-index 00000000..3ecfcb10
+index 00000000..c7d0d964
 --- /dev/null
 +++ b/tests/07monitor-replace
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,125 @@
 +# The REPLACE line: the monitor starts a replacement for a member whose
 +# drive predicts its failure, and copies a rebuilt slot back to the disk
 +# at the slot's original position.  scsi_debug reports a predicted
@@ -910,9 +926,15 @@ index 00000000..3ecfcb10
 +grep -q ReplacementStarted $events && die "replacement started on a healthy array"
 +sdparm -q --set=DEXCPT=0,TEST=1,MRIE=6 $s1 || die "cannot set the IE mode page"
 +wait_event ReplacementStarted
++# The TEST bit may be seen by every scsi_debug disk, so follow the
++# member the event names rather than assuming it is $d1.
++f=$(awk '$1 == "ReplacementStarted" { print $3; exit }' $events)
++slot=$(role $f)
++case $slot in [0-2]) ;; *) die "event names $f, not a member (slot $slot)";; esac
 +check wait
-+[ "$(role $d3)" = 1 ] || die "spare did not take slot 1 (slot $(role $d3))"
-+grep -q faulty /sys/block/md0/md/dev-$d1/state || die "$d1 was not retired"
++sleep 1
++[ "$(role $d3)" = $slot ] || die "spare did not take slot $slot (slot $(role $d3))"
++grep -q faulty /sys/block/md0/md/dev-$f/state || die "$f was not retired"
 +stop_monitor
 +sdparm -q --set=TEST=0,MRIE=0 $s1
 +mdadm -S $md0
