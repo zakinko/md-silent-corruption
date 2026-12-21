@@ -317,12 +317,19 @@ nilfs_timeout_case() {
 		expect "nilfs-timeout: mkfs and mount" 1; nb_remove nbf0; return; }
 	# once to settle what the first fsync after mount adds, once to count
 	dd if=/dev/urandom of=/mnt/nf/e bs=4k count=1 conv=fsync 2>/dev/null
+	# nilfs2 writes its super block on some fsyncs and not others, so
+	# count three and take the fewest: a plain segment write and flush
+	n=
+	for t in 1 2 3; do
+		sync
+		sleep 1
+		a=$(nb_ios nbf0)
+		dd if=/dev/urandom of=/mnt/nf/f$t bs=4k count=1 conv=fsync 2>/dev/null
+		c=$(( $(nb_ios nbf0) - a ))
+		echo "a one-block fsync sent $c requests"
+		[ -z "$n" ] || [ $c -lt $n ] && n=$c
+	done
 	sync
-	sleep 1
-	a=$(nb_ios nbf0)
-	dd if=/dev/urandom of=/mnt/nf/f bs=4k count=1 conv=fsync 2>/dev/null
-	n=$(( $(nb_ios nbf0) - a ))
-	echo "a one-block fsync sent $n requests"
 	sleep 1
 	dmesg -c >/dev/null
 	echo $n > $CFS/nbf0/timeout_inject/interval
