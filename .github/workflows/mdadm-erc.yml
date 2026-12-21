@@ -55,7 +55,7 @@ jobs:
           for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
       - name: test-07monitor-erc
         run: |
-          modinfo scsi_debug | head -3
+          sudo modprobe raid456; modinfo scsi_debug | head -3
           d=$PWD/inst
           sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
           sudo mkdir -p /mnt/t

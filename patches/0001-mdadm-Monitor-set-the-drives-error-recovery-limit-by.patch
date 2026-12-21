@@ -1,4 +1,4 @@
-From 186686972950226bd5b155b97a897744674ade11 Mon Sep 17 00:00:00 2001
+From f0310a3014db0c63cff0bdf307b899815b79add5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -149,7 +149,7 @@ index 2556ce5..8ad49bb 100644
  	load_conffile();
 diff --git a/erc.c b/erc.c
 new file mode 100644
-index 0000000..8e81d95
+index 0000000..47bfef6
 --- /dev/null
 +++ b/erc.c
 @@ -0,0 +1,340 @@
@@ -460,7 +460,7 @@ index 0000000..8e81d95
 +int erc_apply(dev_t devid, unsigned int deciseconds, int timeout)
 +{
 +	char disk[32], path[PATH_MAX], vpd[PATH_MAX];
-+	char *kname = devid2kname(devid);
++	const char *kname = devid2kname(devid);
 +	int fd, rv, raise_first;
 +
 +	if (!kname || erc_disk_kname(kname, disk, sizeof(disk)) < 0)
