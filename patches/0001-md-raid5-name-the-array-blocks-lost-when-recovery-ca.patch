@@ -1,4 +1,4 @@
-From 60d62945bda39d4e7140c38a8df4cc51ea3dae34 Mon Sep 17 00:00:00 2001
+From e7f67c5d1ff83c835609388d7cbf017a88b8f7e1 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 05:55:50 +0900
 Subject: [PATCH] md/raid5: name the array blocks lost when recovery cannot
@@ -8,13 +8,15 @@ When recovery cannot read a block from a member that is in sync, and
 the array has no redundancy left to rebuild it from, the stripe cannot
 be rebuilt.  handle_failed_sync() then records a bad block on the
 member being rebuilt (or the replacement) and carries on.  Reads of the
-stripe's lost data blocks fail from then on, until those blocks are
-rewritten.  A hardware RAID controller calls this a puncture.
+stripe's lost data blocks fail from then on, and so do writes to them.
+A hardware RAID controller calls this a puncture.
 
-Nothing says which part of the array was lost.  The only message is
-"read error not correctable" with the sector on the member that failed
-to read, and the bad block lists in sysfs are per member too; turning
-either into a file system block needs the array geometry.  raid1 logs
+Nothing says which part of the array was lost.  When the array was
+already degraded as far as it can be, there is "read error not
+correctable" with the sector on the member that failed to read;
+otherwise there is no message at all.  The bad block lists in sysfs are
+per member too, and turning either into a file system block needs the
+array geometry.  raid1 logs
 "unrecoverable I/O read error for block" with the array sector when
 recovery finds a block it cannot read from any mirror.  raid10 logs
 "cannot recovery sector", but with an address on the member.
@@ -42,14 +44,15 @@ and data in one where the unreadable block is parity; a fourth disk was
 then added.  Recovery finishes, and the log names six array blocks.
 Each fails to read, the rest of the array reads, and reading the first
 16 MiB block by block finds exactly those six.  After failing and
-removing the unreadable member, they still fail to read.  A degraded
+removing the unreadable member, they still fail to read.  A 4 KiB
+write to one of them fails and leaves the bad blocks as they were; a
+write to a readable block of the same stripe succeeds.  A degraded
 four-disk raid6 rebuilding one member while two others cannot read the
 same two rows names the four lost data blocks, and reading finds
 exactly those four.  Without the patch the same runs name nothing.
 W=1/2/3 with gcc and clang, sparse and smatch report nothing new in
 raid5.c.  checkpatch --strict only notes the existing names In_sync,
 Faulty and R5_Insync.
-
 
  drivers/md/raid5.c | 39 +++++++++++++++++++++++++++++++++++++++
  1 file changed, 39 insertions(+)
