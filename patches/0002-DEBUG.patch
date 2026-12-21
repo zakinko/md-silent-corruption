@@ -1,0 +1,73 @@
+From 6f4ed96f192a41a7bdf626876cf066aebc4b7083 Mon Sep 17 00:00:00 2001
+From: t <t@t>
+Date: Tue, 22 Dec 2026 05:14:36 +0900
+Subject: [PATCH] DEBUG
+
+---
+ replace.c               | 9 ++++++++-
+ tests/07monitor-replace | 7 ++++++-
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/replace.c b/replace.c
+index 675f2d15..7755be91 100644
+--- a/replace.c
++++ b/replace.c
+@@ -129,8 +129,12 @@ static int rpl_sg_io(int fd, unsigned char *cdb, unsigned char cdb_len, int dir,
+ 	sg.dxferp = buf;
+ 	sg.timeout = RPL_SG_TIMEOUT_MS;
+ 
+-	if (ioctl(fd, SG_IO, &sg) < 0 || sg.host_status)
++	if (ioctl(fd, SG_IO, &sg) < 0 || sg.host_status) {
++		pr_err("DBG sg_io %02x errno=%d host=%d\n", cdb[0], errno, sg.host_status);
+ 		return -1;
++	}
++	pr_err("DBG sg_io %02x status=%d sb=%d s0=%02x s2=%02x s12=%02x\n", cdb[0],
++	       sg.masked_status, sg.sb_len_wr, sense[0], sense[2], sense[12]);
+ 	/* CHECK CONDITION is how CK_COND hands back the ATA registers */
+ 	if (sg.masked_status == CHECK_CONDITION && sg.sb_len_wr)
+ 		return 1;
+@@ -301,6 +305,7 @@ static const char *predict_failure(struct rpl_drive *drv, const struct replace_c
+ 	ata = failing >= 0;
+ 	if (!ata)
+ 		failing = scsi_ie_failing(fd);
++	pr_err("DBG %s ata=%d failing=%d\n", disk, ata, failing);
+ 	if (failing == 1) {
+ 		rv = "drive predicts failure";
+ 		goto out;
+@@ -399,6 +404,8 @@ void replace_check(char *devnm, bool degraded,
+ 		}
+ 
+ 	arr = rpl_array(devnm);
++	pr_err("DBG %s smart=%d copyback=%d spares=%d level=%d\n", devnm,
++	       rc->smart, rc->copyback, spares, sra->array.level);
+ 
+ 	for (dev = sra->devs; dev; dev = dev->next) {
+ 		int slot = dev->disk.raid_disk;
+diff --git a/tests/07monitor-replace b/tests/07monitor-replace
+index c7d0d964..d9ba6b54 100644
+--- a/tests/07monitor-replace
++++ b/tests/07monitor-replace
+@@ -42,7 +42,7 @@ chmod +x $prog
+ start_monitor() {
+ 	: > $events
+ 	echo "$1" > $conf
+-	mdadm --monitor --scan --delay=1 --config=$conf --program=$prog &
++	mdadm --monitor --scan --delay=1 --config=$conf --program=$prog 2>>$targetdir/replace-monitor.log &
+ 	mpid=$!
+ }
+ 
+@@ -58,6 +58,11 @@ wait_event() {
+ 		sleep 1
+ 	done
+ 	cat $events
++	cat $targetdir/replace-monitor.log
++	sdparm --page=ie $s1
++	command -v sg_logs >/dev/null && sg_logs --page=0x2f $s1
++	ls /sys/block/$d1/device | grep vpd
++	grep . /sys/block/md0/md/dev-*/state
+ 	die "no $1 event"
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
