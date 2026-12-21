@@ -158,6 +158,23 @@ run_two_case() {	# name level
 		$(dmesg | grep -q "md/raid$level:md0: $kept: not failing the last copy"; echo $?)
 	expect "$name: the kept member has bad blocks recorded" \
 		$([ "$nbb" -gt 0 ]; echo $?)
+	if [ "$nbb" -gt 0 ]; then
+		# write over the first recorded range through the array: the
+		# member has seen no write error, so it is sent the write, and
+		# a write that succeeds clears the bad block
+		set -- $(head -1 /sys/block/md0/md/dev-$kept/bad_blocks)
+		ms=$(($1 - $(cat /sys/block/md0/md/dev-$kept/offset)))
+		if [ $level = 1 ]; then as=$ms; else as=$(((ms / 128 * 2 + 1) * 128 + ms % 128)); fi
+		timeout 60 dd if=/dev/zero of=/dev/md0 bs=512 seek=$as count=$2 \
+			oflag=direct 2>/dev/null
+		brc=$?
+		sleep 1
+		echo "write over $1+$2 (array sector $as) rc=$brc; bad_blocks now:"
+		cat /sys/block/md0/md/dev-$kept/bad_blocks
+		expect "$name: a write over a recorded range succeeds" $brc
+		expect "$name: the range leaves the bad block list" \
+			$(! grep -q "^$1 " /sys/block/md0/md/dev-$kept/bad_blocks; echo $?)
+	fi
 	finish slow0 slow1 dust0 dust1
 }
 
