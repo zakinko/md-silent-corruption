@@ -1,7 +1,16 @@
-From 0f5d649f8b5c958b79414f96b56e777a48918449 Mon Sep 17 00:00:00 2001
+From a80da4bfe7f83a70ad62175316de0d607912aa5d Mon Sep 17 00:00:00 2001
+Message-ID: <a80da4bfe7f83a70ad62175316de0d607912aa5d.1797871641.git.zakinko@snowrabbit.org>
+In-Reply-To: <cover.1797871641.git.zakinko@snowrabbit.org>
+References: <cover.1797871641.git.zakinko@snowrabbit.org>
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 15 Dec 2026 22:21:13 +0900
-Subject: [PATCH 2/3] md/raid1: repair from the majority copy
+Subject: [PATCH 3/3] md/raid1: repair from the majority copy
+To: Song Liu <song@kernel.org>,
+    Yu Kuai <yukuai@fygo.io>
+Cc: Li Nan <magiclinan@didiglobal.com>,
+    Xiao Ni <xiao@kernel.org>,
+    linux-raid@vger.kernel.org,
+    zakinko@snowrabbit.org
 
 Repair takes the first readable copy as the primary, copies it over
 every copy that differs, and does not write the primary itself.  When
@@ -23,7 +32,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 23 insertions(+), 10 deletions(-)
 
 diff --git a/drivers/md/raid1.c b/drivers/md/raid1.c
-index 1844fc7e8dcf..eeaf431ee7d1 100644
+index 3c2b6fb7a43e..617d0243b7a5 100644
 --- a/drivers/md/raid1.c
 +++ b/drivers/md/raid1.c
 @@ -2241,8 +2241,11 @@ static bool r1_sync_bio_readable(struct r1bio *r1_bio, int i)

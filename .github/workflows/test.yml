@@ -38,7 +38,7 @@ jobs:
           # member and writes stale pages over a known bad block; the
           # test has to catch both
           - name: without-repair-fix
-            patches: '0001-*'
+            patches: '0002-*'
             expect_fail: four-way-first-bad-repair three-way-first-bad-repair two-way-badblock-repair
     name: ${{ matrix.name }}
     steps:
