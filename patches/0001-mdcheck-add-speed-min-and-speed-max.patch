@@ -1,4 +1,4 @@
-From 5bbe7acc84b7dcbb544a5f8e966d5b7bb8665b5c Mon Sep 17 00:00:00 2001
+From 7c5a679cd85d0c923cd04e9e67584d12ffe084b0 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:24:32 +0900
 Subject: [PATCH] mdcheck: add --speed-min and --speed-max
@@ -29,10 +29,10 @@ also runs from the installed suite.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile                            |   1 +
- misc/mdcheck.in                     | 105 +++++++++++++++-
+ misc/mdcheck.in                     | 105 ++++++++++++++-
  systemd/mdcheck_continue.service.in |   5 +-
- tests/19mdcheck-speed               | 178 ++++++++++++++++++++++++++++
- 4 files changed, 283 insertions(+), 6 deletions(-)
+ tests/19mdcheck-speed               | 191 ++++++++++++++++++++++++++++
+ 4 files changed, 296 insertions(+), 6 deletions(-)
  create mode 100644 tests/19mdcheck-speed
 
 diff --git a/Makefile b/Makefile
@@ -253,10 +253,10 @@ index 310afdf7..9729ebb7 100644
 +ExecStart=@MISCDIR@/mdcheck --start --duration ${MDADM_CHECK_DURATION} $MDADM_CHECK_OPTIONS
 diff --git a/tests/19mdcheck-speed b/tests/19mdcheck-speed
 new file mode 100644
-index 00000000..bd4fb2d9
+index 00000000..7f846d2d
 --- /dev/null
 +++ b/tests/19mdcheck-speed
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,191 @@
 +# mdcheck --speed-min/--speed-max set the array's own sync speed limits
 +# while its check runs, and put back what the array had before, on each
 +# of the ways a check ends: the window runs out, the check finishes, or
@@ -279,7 +279,12 @@ index 00000000..bd4fb2d9
 +saved=$targetdir/mdcheck-state.saved
 +rm -rf "$saved"
 +[[ -e "$state" ]] && mv "$state" "$saved"
++pid=
 +restore_state() {
++	if [[ -n "$pid" ]]; then
++		pkill -P "$pid"
++		kill "$pid"
++	fi 2>/dev/null
 +	rm -rf "$state"
 +	[[ -e "$saved" ]] && mv "$saved" "$state"
 +	rm -f "$log"
@@ -287,8 +292,9 @@ index 00000000..bd4fb2d9
 +log=$targetdir/mdcheck.log
 +trap restore_state EXIT
 +
++# mdcheck must not hold the test suite's lock if it outlives the test.
 +run_mdcheck() {
-+	INVOCATION_ID=t "$mdcheck" "$@" 2>> "$log"
++	INVOCATION_ID=t "$mdcheck" "$@" 2>> "$log" {lockfd}>&-
 +}
 +
 +# expect <md> <min|max> <value>: "(system)" matches any system value.
@@ -360,6 +366,7 @@ index 00000000..bd4fb2d9
 +expect_ours "900 (local)" "1000 (local)"
 +files "Speed_*" 2
 +wait $pid || die "mdcheck failed: $(cat $log)"
++pid=
 +expect_action idle
 +grep -q "pause checking $md0" "$log" || die "md0 was not paused: $(cat $log)"
 +grep -q "pause checking $md1" "$log" || die "md1 was not paused: $(cat $log)"
@@ -379,21 +386,23 @@ index 00000000..bd4fb2d9
 +files "Speed_*" 0
 +expect_own
 +
-+# 3. The checks finish, and mdcheck is stopped before its loop looks
-+#    again: cleanup() finds them idle and puts the limits back.  The
-+#    rate gives the loop's first pass time to see them running.
++# 3. The checks stop while mdcheck waits, and mdcheck is stopped before
++#    its loop looks again: cleanup() finds them idle and puts the limits
++#    back.
 +: > "$log"
-+run_mdcheck --speed-min 20000 --speed-max 20000 --duration "2 minutes" &
++run_mdcheck --speed-min 900 --speed-max 1000 --duration "2 minutes" &
 +pid=$!
-+for t in $(seq 30); do
-+	[[ "$(cat /sys/block/md0/md/sync_action)$(cat /sys/block/md1/md/sync_action)" = idleidle ]] && break
-+	sleep 1
-+done
-+expect_action idle
-+expect_ours "20000 (local)" "20000 (local)"
++sleep 3
++expect_action check
++expect_ours "900 (local)" "1000 (local)"
++echo idle > /sys/block/md0/md/sync_action
++echo idle > /sys/block/md1/md/sync_action
 +files "Speed_*" 2
++kids=$(pgrep -P $pid) || true
 +kill -TERM $pid
 +wait $pid
++kill $kids 2>/dev/null || true
++pid=
 +grep -q "finished checking\|pause checking" "$log" &&
 +	die "mdcheck did not end through cleanup(): $(cat $log)"
 +files "Checked_*" 0
@@ -413,8 +422,11 @@ index 00000000..bd4fb2d9
 +expect md1 min "(system)"
 +expect md0 max "1000 (local)"
 +expect md1 max "1000 (local)"
++kids=$(pgrep -P $pid) || true
 +kill -KILL $pid
 +wait $pid || true
++kill $kids 2>/dev/null || true
++pid=
 +files "Speed_*" 2
 +echo idle > /sys/block/md0/md/sync_action
 +echo idle > /sys/block/md1/md/sync_action
@@ -428,6 +440,7 @@ index 00000000..bd4fb2d9
 +files "Speed_*" 0
 +expect_own
 +wait $pid || die "mdcheck failed: $(cat $log)"
++pid=
 +expect_own
 +
 +for md in md0 md1; do
