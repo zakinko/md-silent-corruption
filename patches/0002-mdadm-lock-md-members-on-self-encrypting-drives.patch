@@ -1,4 +1,4 @@
-From 9807407c09e73d71e2f5b01d372f26f6c3a0f898 Mon Sep 17 00:00:00 2001
+From e66fb69064131f773763d60110f700f4c4221aab Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -1717,7 +1717,7 @@ index 00000000..a65a2d6c
 +exit 0
 diff --git a/tests/sed-shim.c b/tests/sed-shim.c
 new file mode 100644
-index 00000000..0f6a869b
+index 00000000..aae39cd8
 --- /dev/null
 +++ b/tests/sed-shim.c
 @@ -0,0 +1,247 @@
@@ -1733,7 +1733,7 @@ index 00000000..0f6a869b
 + *
 + * key= is the PIN mdadm sent, which is derived from the configured key and
 + * the drive's identity; the test works out what it should be.  Loop
-+ * devices report no identity, so with $SED_SHIM_ID set, reading a disk's
++ * devices report no identity, so with $SED_SHIM_ID non-empty, reading a disk's
 + * device/vpd_pg80 or device/vpd_pg83 in sysfs gives
 + * "serial:<$SED_SHIM_ID>:<disk>" and "wwn:<$SED_SHIM_ID>:<disk>", where
 + * <disk> is the disk's resolved sysfs directory.
@@ -1778,7 +1778,7 @@ index 00000000..0f6a869b
 +	const char *p;
 +	int fd;
 +
-+	if (!id || strncmp(path, "/sys/", 5) != 0)
++	if (!id || !*id || strncmp(path, "/sys/", 5) != 0)
 +		return -1;
 +	p = strstr(path, "/device/vpd_pg8");
 +	if (!p || (strcmp(p, "/device/vpd_pg80") && strcmp(p, "/device/vpd_pg83")))
