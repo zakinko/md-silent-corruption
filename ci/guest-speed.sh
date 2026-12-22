@@ -4,7 +4,7 @@
 insmod /mod/good/dm-write-check.ko
 mount -t configfs configfs /sys/kernel/config
 nb() {	# name mbps irqmode nsec
-	c=/sys/kernel/config/nullb/$1; mkdir $c
+	local c=/sys/kernel/config/nullb/$1; mkdir $c
 	echo 1024 > $c/size; echo 4096 > $c/blocksize; echo 1 > $c/memory_backed
 	echo $3 > $c/irqmode; echo $4 > $c/completion_nsec
 	[ $2 = 0 ] || echo $2 > $c/mbps
@@ -15,6 +15,7 @@ wc_opts="0"
 fill() { dd if=/dev/zero of=$1 bs=1M oflag=direct 2>/dev/null; }
 busy() { awk '/^cpu /{print $2+$3+$4+$7+$8, $2+$3+$4+$5+$6+$7+$8}' /proc/stat; }
 run() {	# label dev
+	local p x rw bs qd b0 b1
 	for p in write:1M:8 randwrite:4k:32 read:1M:8 randread:4k:32; do
 		rw=${p%%:*}; x=${p#*:}; bs=${x%:*}; qd=${x#*:}
 		b0=$(busy)
@@ -30,13 +31,15 @@ run() {	# label dev
 	done
 }
 integ() {	# dev mode(J|B) name
+	local o
 	dd if=/dev/zero of=$1 bs=1M count=1 oflag=direct 2>/dev/null
 	integritysetup format -q --no-wipe --integrity crc32c --sector-size 4096 $1 >/dev/null 2>/t/err || cat /t/err
-	o=; [ $2 = B ] && o=--integrity-bitmap-mode
+	[ $2 = B ] && o=--integrity-bitmap-mode
 	integritysetup open --integrity crc32c $o $1 $3 2>/t/err || { cat /t/err; expect "integrity $2" 1; }
 	fill $(node $3)
 }
 one() {	# label dev
+	local x
 	fill $2; run "$1 bare" $2
 	create wcx "$(wc_table $2)"; fill $(node wcx)
 	run "$1 write-check" $(node wcx)
@@ -57,7 +60,7 @@ one virtio /dev/vda
 echo "--- raid5 of three 500 MB/s disks"
 n1=$(nbdev ssd1) n2=$(nbdev ssd2) n3=$(nbdev ssd3)
 r5() {	# label members
-	l=$1; shift
+	local l=$1; shift
 	mdadm --create /dev/md0 --run --assume-clean -l5 -n3 -c64 --bitmap=none -e1.2 "$@" >/t/err 2>&1 || cat /t/err
 	echo 4096 > /sys/block/md0/md/stripe_cache_size
 	fill /dev/md0

@@ -10,7 +10,7 @@ for i in a b c d; do create fk$i "$(fk_table /dev/vd$i good)"; done
 
 # build a stack of disks, with the layer or without; sets $m
 stack() {	# with|without letters...
-	w=$1; shift
+	local i w=$1; shift
 	for i; do
 		if [ $w = with ]; then
 			create wc$i "$(wc_table "$(node fk$i)")"
@@ -20,13 +20,14 @@ stack() {	# with|without letters...
 		fi
 	done
 }
-unstack() { for i; do dms remove wc$i 2>/dev/null; done; m=; }
-wipe() { for i; do dd if=/dev/zero of=/dev/vd$i bs=1M oflag=direct 2>/dev/null; done; m=; }
+unstack() { local i; for i; do dms remove wc$i 2>/dev/null; done; m=; }
+wipe() { local i; for i; do dd if=/dev/zero of=/dev/vd$i bs=1M oflag=direct 2>/dev/null; done; m=; }
 mdc() { mdadm --create "$@" --run --assume-clean -e1.2 $m >/t/err 2>&1 || { cat /t/err; expect "mdadm create" 1; }; }
 mda() { mdadm --assemble "$1" --run $m >/t/err 2>&1 || { cat /t/err; expect "mdadm assemble" 1; }; }
 mds() { mdadm --stop "$1" >/dev/null 2>&1; }
 
 raid5() {	# with|without corrupt|drop
+	local bad
 	echo "--- raid5, $1 the layer, one disk: $2"
 	wipe a b c
 	stack $1 a b c
@@ -84,12 +85,15 @@ for max in 20 100000; do
 	mdc /dev/md0 -l1 -n2 --bitmap=none
 	echo $max > /sys/block/md0/md/max_read_errors
 	fk a corrupt; ddw /t/p2 /dev/md0 bs=4k; fk a good
+	# reads that md balances over both disks
+	is "raid1 max_read_errors=$max: right data" "$(differ /dev/md0 /t/p2)" -eq 0
+	echo "RESULT raid1 max_read_errors=$max: after reading: mismatch $(stat wca mismatch), degraded $(cat /sys/block/md0/md/degraded)"
 	verify wca
-	n=$(stat wca mismatch)
+	found=$(stat wca mismatch)
 	md_action md0 check
 	verify wca
-	echo "RESULT raid1 max_read_errors=$max: mismatch $n, bad now $(stat wca bad), degraded $(cat /sys/block/md0/md/degraded)"
-	is "raid1 max_read_errors=$max: right data" "$(differ /dev/md0 /t/p2)" -eq 0
+	echo "RESULT raid1 max_read_errors=$max: mismatch $found, bad now $(stat wca bad), degraded $(cat /sys/block/md0/md/degraded)"
+	is "raid1 max_read_errors=$max: right data after check" "$(differ /dev/md0 /t/p2)" -eq 0
 	if [ $max = 100000 ]; then
 		is "raid1 with the limit raised: mended" "$(stat wca bad)" -eq 0
 		is "raid1 with the limit raised: disk kept" "$(cat /sys/block/md0/md/degraded)" -eq 0
@@ -166,7 +170,7 @@ unstack a; wc_opts=$wc_save
 
 echo "--- what may look like corruption but is not"
 fioq() {	# name args...
-	x=$1; shift
+	local r x=$1; shift
 	fio --name=$x --direct=1 --ioengine=libaio --time_based --output=/t/fio.$x "$@"; r=$?
 	[ $r = 0 ] || tail -20 /t/fio.$x
 	expect "fio $x" $r
@@ -184,6 +188,7 @@ bitmap() {
 	mds /dev/md0; unstack a b; wc_opts=$wc_save
 }
 clean() {	# module directory
+	local r n c i l fs fpid
 	wc_opts="6 max_blocks 65536 verify_delay_ms 0 idle_ms 0"
 	wipe a; stack with a; d=$(node wca)
 	wct flipw $d 4000; r=$?

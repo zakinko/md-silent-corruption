@@ -4,7 +4,7 @@ ip link set lo up
 A=ipv4:127.0.0.1:7788 B=ipv4:127.0.0.2:7788
 dstate() { drbdsetup dstate $1 2>/dev/null; }
 wait_sync() {
-	n=0
+	local s n=0
 	while :; do
 		s="$(drbdsetup cstate $A $B 2>/dev/null) $(dstate 0)"
 		[ "$s" = "Connected UpToDate/UpToDate" ] && return 0
@@ -18,13 +18,14 @@ conn() {
 }
 disconn() { drbdsetup disconnect $A $B; drbdsetup disconnect $B $A 2>/dev/null; sleep 1; }
 wait_verify() {
-	sleep 1; n=0
+	local n=0; sleep 1
 	while grep -q ' cs:Verify' /proc/drbd; do
 		n=$((n + 1)); [ $n -gt 60 ] && { expect "drbd verify ends" 1; return; }; sleep 1
 	done
 }
 oos() { grep -A1 '^ *0: ' /proc/drbd | grep -o 'oos:[0-9]*'; }
 drbd_up() {	# with|without on-io-error
+	local n
 	wipe a b c d
 	stack $1 a b; mdc /dev/md10 -l0 -n2 -c64
 	m=; stack $1 c d; mdc /dev/md11 -l0 -n2 -c64
@@ -45,7 +46,7 @@ drbd_down() {
 	unstack a b c d
 }
 drbd_case() {	# with|without on-io-error disk
-	t="$1 the layer, on-io-error=$2, disk $3"
+	local i n bad t="$1 the layer, on-io-error=$2, disk $3"
 	echo "--- drbd over raid0, $t corrupts"
 	drbd_up $1 $2 || { expect "drbd set up" 1; dmesg | tail -20; drbd_down; return; }
 	ddw /t/p1 /dev/drbd0 bs=1M

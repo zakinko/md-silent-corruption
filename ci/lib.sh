@@ -10,6 +10,7 @@ is() {		# description got op want
 }
 dms() { dmsetup --noudevsync --noudevrules "$@"; }
 node() {	# dm name -> /dev/dm-N
+	local d
 	for d in /sys/block/dm-*; do
 		[ "$(cat $d/dm/name)" = "$1" ] && { echo "/dev/${d##*/}"; return; }
 	done
@@ -22,7 +23,7 @@ swap() {	# name table
 }
 # the "disk": dm-flakey, which can be told to misbehave
 fk_table() {	# dev mode
-	n=$(secs "$1")
+	local n=$(secs "$1")
 	case $2 in
 	good)	 echo "0 $n flakey $1 0 1 0" ;;
 	corrupt) echo "0 $n flakey $1 0 0 1 5 corrupt_bio_byte 100 w 90 0" ;;
@@ -33,17 +34,17 @@ fk_table() {	# dev mode
 }
 fk() { swap "fk$1" "$(fk_table "/dev/vd$1" "$2")"; }
 wc_opts="6 max_blocks 65536 verify_delay_ms 2000 idle_ms 100"
-wc_table() { n=$(secs "$1"); echo "0 $n write-check $1 0 $wc_opts"; }
+wc_table() { local n=$(secs "$1"); echo "0 $n write-check $1 0 $wc_opts"; }
 stat() {	# dm name, field
 	dms status "$1" | tr ' ' '\n' | grep -A1 "^$2\$" | tail -1
 }
 verify() { dms message "$1" 0 verify; }
 ddw() {		# file dev dd-args
-	i=$1 o=$2; shift 2
+	local i=$1 o=$2; shift 2
 	dd if="$i" of="$o" oflag=direct conv=notrunc "$@" 2>/dev/null
 }
 ddr() {
-	i=$1 o=$2; shift 2
+	local i=$1 o=$2; shift 2
 	dd if="$i" of="$o" iflag=direct "$@" 2>/dev/null
 }
 # bytes of <dev> that differ from <file>
@@ -53,13 +54,14 @@ differ() {
 	cmp -l "$2" /t/back 2>/dev/null | wc -l
 }
 kernel_clean() {
+	local r
 	dmesg | grep -E 'BUG:|WARNING:|INFO: (possible|task|rcu)|KASAN|UBSAN|Oops|soft lockup' && r=1 || r=0
 	expect "$1: kernel log is clean" $r
 }
 md_action() {	# mdN action
 	echo "$2" > "/sys/block/$1/md/sync_action"
 	sleep 1
-	n=0
+	local n=0
 	while [ "$(cat "/sys/block/$1/md/sync_action")" != idle ]; do
 		n=$((n + 1)); [ $n -gt 120 ] && { expect "$2 on $1 ends" 1; return; }
 		sleep 1
