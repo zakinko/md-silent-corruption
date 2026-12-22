@@ -1,4 +1,4 @@
-From 955b1c0b059cf17c79053c181e5914ac8f79a4f0 Mon Sep 17 00:00:00 2001
+From 9b841728c92eea41439f3f4ea12cb9a18cca1953 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -239,7 +239,7 @@ index 2556ce5..ef159b5 100644
  	load_conffile();
 diff --git a/erc.c b/erc.c
 new file mode 100644
-index 0000000..9c403a4
+index 0000000..6c4850c
 --- /dev/null
 +++ b/erc.c
 @@ -0,0 +1,873 @@
@@ -920,7 +920,7 @@ index 0000000..9c403a4
 + * @buf: receives the World Wide Name the kernel reports (device/wwid), or
 + *	an empty string if there is none.
 + */
-+void erc_disk_ident(dev_t devid, char *buf, size_t len)
++void erc_disk_ident(dev_t devid, char *buf, int len)
 +{
 +	char sysdir[PATH_MAX], path[PATH_MAX + 32];
 +	const char *disk;
@@ -1251,7 +1251,7 @@ index a5b3f32..f341613 100644
  .SH SEE ALSO
  .BR mdadm (8),
 diff --git a/mdadm.h b/mdadm.h
-index baffb2b..50d809c 100644
+index baffb2b..ef7478c 100644
 --- a/mdadm.h
 +++ b/mdadm.h
 @@ -1583,6 +1583,38 @@ extern char *conf_get_program(void);
@@ -1283,7 +1283,7 @@ index baffb2b..50d809c 100644
 +extern int erc_whole_disk(dev_t devid, dev_t *disk);
 +extern void erc_raise_timer(dev_t devid, int timeout);
 +extern int erc_verify(dev_t devid, unsigned int deciseconds, int *held);
-+extern void erc_disk_ident(dev_t devid, char *buf, size_t len);
++extern void erc_disk_ident(dev_t devid, char *buf, int len);
 +extern bool erc_was_clamped(void);
 +#define ERC_GENTLE	(1)	/* leave a drive in Standby asleep */
 +#define ERC_LOWER	(2)	/* the command timer may be lowered */
@@ -1294,7 +1294,7 @@ index baffb2b..50d809c 100644
  extern bool conf_get_probing_ddf_extended(void);
  extern bool conf_get_imsm_disable_orom(void);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a70986..86bf1cb 100644
+index 4a70986..4b04d54 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -61,6 +61,7 @@ struct state {
@@ -1762,7 +1762,7 @@ index 4a70986..86bf1cb 100644
 +
 +		if (d->want == 0)
 +			continue;
-+		erc_disk_ident(d->disk, ident, sizeof(ident));
++		erc_disk_ident(d->disk, ident, (int)sizeof(ident));
 +		if (d->ident[0] && ident[0] && strcmp(d->ident, ident) != 0) {
 +			int want = d->want;
 +
