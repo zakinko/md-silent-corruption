@@ -1,4 +1,4 @@
-From 2bf742bb3ff0192e3d85bff5eb0cf77221fec80f Mon Sep 17 00:00:00 2001
+From bf2274e33ca82c3361f4f7fb74c8d914642b3a40 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -53,13 +53,13 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  erc.c               | 961 ++++++++++++++++++++++++++++++++++++++++++++
  man/mdadm.conf.5.in | 145 +++++++
  mdadm.h             |  45 +++
- mdmonitor.c         | 702 +++++++++++++++++++++++++++++++-
+ mdmonitor.c         | 707 +++++++++++++++++++++++++++++++-
  mdstat.c            |  19 +-
  mdstat.h            |   1 +
  tests/07monitor-erc | 245 +++++++++++
  udev.c              |   8 +-
  udev.h              |   2 +-
- 11 files changed, 2275 insertions(+), 14 deletions(-)
+ 11 files changed, 2280 insertions(+), 14 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -1461,7 +1461,7 @@ index baffb2b..dad99a6 100644
  extern bool conf_get_probing_ddf_extended(void);
  extern bool conf_get_imsm_disable_orom(void);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a70986..cb71c2f 100644
+index 4a70986..3ec0613 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -61,6 +61,7 @@ struct state {
@@ -1634,7 +1634,7 @@ index 4a70986..cb71c2f 100644
  	EVENT_TEST_MESSAGE
  	};
  	unsigned int i;
-@@ -749,6 +812,630 @@ static void alert(const enum event event_enum, const char *description, const ui
+@@ -749,6 +812,635 @@ static void alert(const enum event event_enum, const char *description, const ui
  		log_event_to_syslog(&data);
  }
  
@@ -1750,14 +1750,10 @@ index 4a70986..cb71c2f 100644
 +	return ts.tv_sec;
 +}
 +
-+static void erc_alert(bool failed, dev_t disk, const char *fmt, ...)
++static void erc_alert(bool failed, dev_t disk, const char *msg)
 +{
-+	char dev[80], msg[256];
-+	va_list ap;
++	char dev[80];
 +
-+	va_start(ap, fmt);
-+	vsnprintf(msg, sizeof(msg), fmt, ap);
-+	va_end(ap);
 +	snprintf(dev, sizeof(dev), "/dev/%s", erc_disk_name(disk));
 +	alert(failed ? EVENT_ERC_FAILED : EVENT_ERC_WARNING, msg, 0, dev,
 +	      NULL);
@@ -1869,9 +1865,12 @@ index 4a70986..cb71c2f 100644
 +		rv = erc_apply(d->disk, 0, p->degraded_timeout,
 +			       flags | ERC_PATIENT, &d->sct);
 +		if (rv == 0 && !d->refuse_told) {
-+			erc_alert(false, d->disk,
-+				  "refused an error recovery limit of %u deciseconds; error recovery control is turned off instead",
-+				  p->degraded);
++			char msg[160];
++
++			snprintf(msg, sizeof(msg),
++				 "refused an error recovery limit of %u deciseconds; error recovery control is turned off instead",
++				 p->degraded);
++			erc_alert(false, d->disk, msg);
 +			d->refuse_told = true;
 +		}
 +	}
@@ -2031,6 +2030,7 @@ index 4a70986..cb71c2f 100644
 +		for (j = 0; j < erc_ndisks; j++) {
 +			struct erc_disk *d = &erc_disks[j];
 +			unsigned int ds;
++			char msg[160];
 +			bool refresh, refused = false;
 +			int rv, held;
 +
@@ -2094,9 +2094,10 @@ index 4a70986..cb71c2f 100644
 +					       (refresh ? ERC_GENTLE : 0),
 +					       &d->sct);
 +			if (erc_was_clamped() && !d->clamp_told) {
-+				erc_alert(false, d->disk,
-+					  "a SCSI recovery time limit holds at most 65535 ms; using that for %u deciseconds",
-+					  ds);
++				snprintf(msg, sizeof(msg),
++					 "a SCSI recovery time limit holds at most 65535 ms; using that for %u deciseconds",
++					 ds);
++				erc_alert(false, d->disk, msg);
 +				d->clamp_told = true;
 +			}
 +			if (rv == 2)
@@ -2110,18 +2111,22 @@ index 4a70986..cb71c2f 100644
 +					d->applied = 0;
 +					continue;
 +				}
-+				if (!d->refuse_told && d->want == 2)
-+					erc_alert(true, d->disk,
-+						  "refused the degraded limit of %u deciseconds and turning error recovery control off; it may still hold a short limit",
-+						  ds);
-+				else if (!d->refuse_told && rv == 4)
-+					erc_alert(false, d->disk,
-+						  "took a read recovery limit of %u deciseconds but refused it for writes; its write limit is left at whatever it had",
-+						  ds);
-+				else if (!d->refuse_told)
-+					erc_alert(false, d->disk,
-+						  "refused an error recovery limit of %u deciseconds; it is left at whatever limit it had",
-+						  ds);
++				if (!d->refuse_told && d->want == 2) {
++					snprintf(msg, sizeof(msg),
++						 "refused the degraded limit of %u deciseconds and turning error recovery control off; it may still hold a short limit",
++						 ds);
++					erc_alert(true, d->disk, msg);
++				} else if (!d->refuse_told && rv == 4) {
++					snprintf(msg, sizeof(msg),
++						 "took a read recovery limit of %u deciseconds but refused it for writes; its write limit is left at whatever it had",
++						 ds);
++					erc_alert(false, d->disk, msg);
++				} else if (!d->refuse_told) {
++					snprintf(msg, sizeof(msg),
++						 "refused an error recovery limit of %u deciseconds; it is left at whatever limit it had",
++						 ds);
++					erc_alert(false, d->disk, msg);
++				}
 +				d->refuse_told = true;
 +				refused = true;
 +				rv = 1;
@@ -2265,7 +2270,7 @@ index 4a70986..cb71c2f 100644
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
  {
-@@ -947,6 +1634,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -947,6 +1639,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	st->failed = array.failed_disks;
  	st->utime = array.utime;
  	st->raid = array.raid_disks;
