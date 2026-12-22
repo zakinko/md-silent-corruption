@@ -1,4 +1,4 @@
-From e02336daf0a62a7301978bcc0b8848f983597561 Mon Sep 17 00:00:00 2001
+From f214f6a1ef6c22e46c029b473e89ac091da47657 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -78,9 +78,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.c             |   14 +-
  mdadm.h             |   10 +
  sed.c               | 1464 +++++++++++++++++++++++++++++++++++++++++++
- tests/06sed         |  391 ++++++++++++
+ tests/06sed         |  395 ++++++++++++
  tests/sed-shim.c    |  348 ++++++++++
- 15 files changed, 2453 insertions(+), 6 deletions(-)
+ 15 files changed, 2457 insertions(+), 6 deletions(-)
  create mode 100644 sed.c
  create mode 100644 tests/06sed
  create mode 100644 tests/sed-shim.c
@@ -591,7 +591,7 @@ index baffb2bf..687b11f1 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..10e9eff7
+index 00000000..68a6b0f6
 --- /dev/null
 +++ b/sed.c
 @@ -0,0 +1,1464 @@
@@ -2024,7 +2024,7 @@ index 00000000..10e9eff7
 +		memcpy(info.uuid, ident->uuid, sizeof(info.uuid));
 +	snprintf(info.name, sizeof(info.name), "%s", ident->name);
 +	if (!sed_find(&st, &info)) {
-+		pr_err("SED: no SED line names that array\n");
++		pr_err("SED: no SED line names that array; give --uuid for a line with uuid= and --name for one with name=\n");
 +		return -1;
 +	}
 +	if (sed_find(&st, &info)->keycommand && !ident->uuid_set) {
@@ -2061,10 +2061,10 @@ index 00000000..10e9eff7
 +}
 diff --git a/tests/06sed b/tests/06sed
 new file mode 100644
-index 00000000..1b3d5eae
+index 00000000..bc716124
 --- /dev/null
 +++ b/tests/06sed
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,395 @@
 +set -x -e
 +
 +# SED line: Opal locking range per member, through a stand-in for the
@@ -2184,7 +2184,11 @@ index 00000000..1b3d5eae
 +! grep -q -- "$pin" $targetdir/stderr || die "PIN on stderr"
 +# ... and, for a drive whose superblock is gone, from the array named
 +uuid=$($mdadm -E $dev0 | sed -n 's/^ *Array UUID : //p')
-+pin=$(LD_PRELOAD=$shim $mdadm --sed-pin --uuid=$uuid --config=$conf $dev5)
++! LD_PRELOAD=$shim $mdadm --sed-pin --uuid=$uuid --config=$conf $dev5 2>$targetdir/stderr ||
++	die "--sed-pin --uuid matched a name= line"
++said "give --uuid for a line with uuid= and --name for one with name="
++echo "SED uuid=$uuid keyfile=$key" > $targetdir/sed-uuid.conf
++pin=$(LD_PRELOAD=$shim $mdadm --sed-pin --uuid=$uuid --config=$targetdir/sed-uuid.conf $dev5)
 +[ "$pin" = "$(pin_text $dev5)" ] || die "--sed-pin --uuid printed $pin"
 +pin=$(LD_PRELOAD=$shim $mdadm --sed-pin --name=sedt --config=$conf $dev5)
 +[ "$pin" = "$(pin_text $dev5)" ] || die "--sed-pin --name printed $pin"
