@@ -85,8 +85,9 @@ for max in 20 100000; do
 	mdc /dev/md0 -l1 -n2 --bitmap=none
 	echo $max > /sys/block/md0/md/max_read_errors
 	fk b corrupt; ddw /t/p2 /dev/md0 bs=4k; fk b good
-	# reads that md balances over both disks; it counts one error a bio
-	[ $max = 20 ] && ddr /dev/md0 /dev/null bs=4k count=2048
+	# have md read from the bad one; it counts one error a bio
+	echo writemostly > /sys/block/md0/md/dev-$(basename $(node wca))/state
+	ddr /dev/md0 /dev/null bs=4k count=2048
 	is "raid1 max_read_errors=$max: right data" "$(differ /dev/md0 /t/p2)" -eq 0
 	echo "RESULT raid1 max_read_errors=$max: after reading: mismatch $(stat wcb mismatch), degraded $(cat /sys/block/md0/md/degraded)"
 	verify wcb
