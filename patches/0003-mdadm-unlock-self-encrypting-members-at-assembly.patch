@@ -1,0 +1,1210 @@
+From c71e87f09dc3b6c35bd9124771f6a2005ffc54cc Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 21:19:14 +0900
+Subject: [PATCH 3/5] mdadm: unlock self-encrypting members at assembly
+
+Unlock the locking range of a member whose array has a SED line when it is
+assembled, arrives through incremental assembly or is re-added, and save
+the PIN in the kernel for resume.  A member that stays locked is left out
+as a missing one is, since md would only fail it on the first read.
+
+Only arrays named by an ARRAY line, --uuid or --name, or of this homehost
+are unlocked, so that a disk is not unlocked just by being plugged in.
+
+Every PIN a drive refuses uses up one of its tries, so a refusal is kept
+in MAP_DIR as a hash of the PIN, and udev's next run does not send it
+again.  A status that does not speak of the PIN is not kept.
+
+--update=uuid and name are refused, as the SED line finds the array by
+them.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Assemble.c           |  22 ++
+ Incremental.c        |  12 +
+ Manage.c             |  59 +++++
+ man/mdadm.conf.5.in  |  71 ++++++
+ mdadm.h              |   7 +
+ sed.c                | 584 +++++++++++++++++++++++++++++++++++++++++++
+ tests/06sed-assemble | 283 +++++++++++++++++++++
+ 7 files changed, 1038 insertions(+)
+ create mode 100644 tests/06sed-assemble
+
+diff --git a/Assemble.c b/Assemble.c
+index 0b3e863f..245676f6 100644
+--- a/Assemble.c
++++ b/Assemble.c
+@@ -651,6 +651,18 @@ static int load_devices(struct devs *devices, char *devmap,
+ 
+ 		if (tmpdev->used != 1)
+ 			continue;
++		/*
++		 * Unlocked if the array is named or of this homehost, as in
++		 * Incremental().  A member left locked is a missing one, and
++		 * --run and --force decide the rest.
++		 */
++		if (sed_assemble_member(devname, st, ident->uuid_set || ident->name[0],
++					c->homehost)) {
++			pr_err("%s could not be unlocked - leaving it out of %s\n",
++			       devname, mddev);
++			tmpdev->used = 2;
++			continue;
++		}
+ 		/* looks like a good enough match to update the super block if needed */
+ 		if (c->update) {
+ 			/* prepare useful information in info structures */
+@@ -687,6 +699,16 @@ static int load_devices(struct devs *devices, char *devmap,
+ 				goto error;
+ 			}
+ 			tst->ss->getinfo_super(tst, content, devmap + devcnt * content->array.raid_disks);
++			/* the SED line finds the array by them */
++			if ((c->update == UOPT_UUID || c->update == UOPT_NAME) &&
++			    sed_forbid(tst, content, devname,
++				       "the array has a SED line, which names it by its UUID or name; --update=uuid or name would leave its members out of it")) {
++				close(dfd);
++				tst->ss->free_super(tst);
++				free(tst);
++				*stp = st;
++				goto error;
++			}
+ 
+ 			memcpy(content->uuid, ident->uuid, 16);
+ 			strcpy(content->name, ident->name);
+diff --git a/Incremental.c b/Incremental.c
+index 40611387..cd5a4fa0 100644
+--- a/Incremental.c
++++ b/Incremental.c
+@@ -244,6 +244,18 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
+ 	if (trustworthy == LOCAL_ANY)
+ 		trustworthy = LOCAL;
+ 
++	/*
++	 * Only a member of an array this host knows, by an ARRAY line or its
++	 * homehost, is unlocked: the superblock that names the array is not
++	 * locked and can be written onto any device.
++	 */
++	if (sed_assemble_member(devname, st, trustworthy != FOREIGN, NULL)) {
++		pr_err("%s could not be unlocked - not adding it to an array\n",
++		       devname);
++		rv = 1;
++		goto out;
++	}
++
+ 	name_to_use = info.name;
+ 	if (name_to_use[0] == 0 && is_container(info.array.level)) {
+ 		name_to_use = info.text_version;
+diff --git a/Manage.c b/Manage.c
+index a299306f..22f69c38 100644
+--- a/Manage.c
++++ b/Manage.c
+@@ -784,6 +784,45 @@ out:
+ 	return rv;
+ }
+ 
++/*
++ * The array open on @fd as getinfo_super() gives it, from the superblock of
++ * an in-sync member.
++ */
++static int sed_array_info(int fd, struct supertype *tst, struct mdinfo *info)
++{
++	mdu_disk_info_t disc;
++	int j;
++
++	for (j = 0; j < tst->max_devs; j++) {
++		struct supertype *st;
++		char *dev;
++		int dfd, rv;
++
++		disc.number = j;
++		if (md_get_disk_info(fd, &disc) ||
++		    (disc.major == 0 && disc.minor == 0) || !(disc.state & (1 << MD_DISK_SYNC)))
++			continue;
++		dev = map_dev(disc.major, disc.minor, 1);
++		if (!dev)
++			continue;
++		dfd = dev_open(dev, O_RDONLY);
++		if (!is_fd_valid(dfd))
++			continue;
++		st = dup_super(tst);
++		rv = st->ss->load_super(st, dfd, NULL);
++		close_fd(&dfd);
++		if (rv == 0) {
++			memset(info, 0, sizeof(*info));
++			st->ss->getinfo_super(st, info, NULL);
++			st->ss->free_super(st);
++		}
++		free(st);
++		if (rv == 0)
++			return 0;
++	}
++	return -1;
++}
++
+ int Manage_add(int fd, int tfd, struct mddev_dev *dv,
+ 	       struct supertype *tst, mdu_array_info_t *array,
+ 	       int force, int verbose, char *devname,
+@@ -1413,6 +1452,7 @@ int Manage_subdevs(char *devname, int fd,
+ 	int count = 0; /* number of actions taken */
+ 	struct mdinfo info;
+ 	struct mdinfo devinfo;
++	struct mdinfo ainfo;
+ 	int frozen = 0;
+ 	int busy = 0;
+ 	int raid_slot = -1;
+@@ -1603,6 +1643,23 @@ int Manage_subdevs(char *devname, int fd,
+ 				goto abort;
+ 			}
+ 
++			/*
++			 * A returning member is unlocked once, here, for both
++			 * ways of re-adding it: one left locked would be failed
++			 * again at once, and going on to add it as new would
++			 * overwrite its superblock.  Only a member whose
++			 * superblock names this array is unlocked, and with no
++			 * member to read the array's UUID from, none is.
++			 */
++			if (rdev != 0 && dv->disposition != 'S' && dv->disposition != 'j' &&
++			    dv->disposition != 'c' && !tst->ss->external && sed_configured() &&
++			    sed_array_info(fd, tst, &ainfo) == 0 &&
++			    sed_readd_member(dv->devname, tst, ainfo.uuid)) {
++				pr_err("%s could not be unlocked, so it is not added\n",
++				       dv->devname);
++				goto abort;
++			}
++
+ 			/* Let's first try to write re-add to sysfs */
+ 			if (rdev != 0 && (dv->disposition == 'A' || dv->disposition == 'F')) {
+ 				sysfs_init_dev(&devinfo, rdev);
+@@ -1725,6 +1782,7 @@ int Manage_subdevs(char *devname, int fd,
+ 	free(tst);
+ 	if (frozen > 0)
+ 		sysfs_set_str(&info, NULL, "sync_action", "idle");
++	sed_end();
+ 	if (test && count == 0)
+ 		return 2;
+ 	return 0;
+@@ -1733,6 +1791,7 @@ abort:
+ 	free(tst);
+ 	if (frozen > 0)
+ 		sysfs_set_str(&info, NULL, "sync_action", "idle");
++	sed_end();
+ 	return !test && busy ? 2 : 1;
+ }
+ 
+diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
+index f4c61f83..807b6678 100644
+--- a/man/mdadm.conf.5.in
++++ b/man/mdadm.conf.5.in
+@@ -736,6 +736,77 @@ can be read without the key, though, so a device made to report a stolen
+ drive's identity as well as carry its superblock would be sent that
+ drive's PIN.  Whoever can read the key file or run the key command can
+ work out the PIN of every drive whose identity they know.
++.IP
++When the array is assembled, or a member is re\-added, its range is
++unlocked and the PIN handed to the kernel so that the range is unlocked
++again on resume (IOC_OPAL_SAVE: the kernel keeps the PIN until the disk
++goes away).  The range stays unlocked until the drive loses power: a warm
++reboot, kexec or
++.B \-\-stop
++does not lock it again.  Assembly and incremental assembly do this only
++for an array named by an
++.B ARRAY
++line or by
++.B \-\-uuid
++or
++.BR \-\-name ,
++or of this homehost; listing its devices on the command line does not name
++it.  That keeps a disk from being unlocked only because it was plugged in;
++it is no defence against a disk made to look like a member, as a copied
++superblock passes it, and incremental assembly counts an array whose name
++starts with
++.B any:
++as local.
++.B \-\-update=uuid
++and
++.B \-\-update=name
++are refused, as the
++.B SED
++line finds the array by them.
++.IP
++A member that cannot be unlocked is left out of the array, as a missing
++device would be, and
++.B \-\-run
++and
++.B \-\-force
++decide as usual whether the array starts without it.
++After unlocking,
++.I mdadm
++reads the range back and warns when it does not cover the data the array
++uses; if the start of the data area then cannot be read, the member is
++left out.  A member whose drive has Locking off is left as it is, with a
++warning, as its data can be read without the key; this is how members
++added before the array had a
++.B SED
++line, or before the line named it, are found, and they are set up when
++they are added again.
++A disk without Opal, a device whose driver has no sed\-opal ioctls and that
++reports no drive identity (virtio\-blk, loop, md, dm), or a SATA disk while
++libata's
++.B allow_tpm
++is 0, has nothing
++.I mdadm
++can unlock;
++.I mdadm
++says so once and assembles it as it is if the start of its data area
++reads, and leaves it out otherwise, as a SATA drive locked behind
++.B allow_tpm=0
++would be.
++.IP
++Each PIN a drive refuses uses up one of its tries (the TryLimit of its
++authority), and when they run out the drive accepts no PIN, even the
++right one, until it is power cycled.
++.I mdadm
++says so when a drive refuses, and does not give that drive that PIN again
++until the key changes, the machine is rebooted, or
++.B sed\-refused
++beside the map file (by default in
++.BR /run/mdadm ,
++which a reboot empties) is removed; find out why first.  A wrong key
++therefore costs one try at every boot, and a warm reboot does not give
++tries back.  The file holds a one\-way hash of each refused PIN, not the
++PIN.  A drive that answers Authority Locked Out has run out of tries,
++which says nothing of the PIN; it is not recorded, and needs a power cycle.
+ 
+ .TP
+ .B PROBING
+diff --git a/mdadm.h b/mdadm.h
+index a26ab5c4..17178f7f 100644
+--- a/mdadm.h
++++ b/mdadm.h
+@@ -1431,6 +1431,13 @@ extern void sysfsline(char *line);
+ extern void sedline(char *line);
+ extern int sed_print_pin(char *devname, struct mddev_ident *ident);
+ extern void sed_forget_keys(void);
++extern bool sed_configured(void);
++extern int sed_assemble_member(char *devname, struct supertype *type, bool named,
++			       char *homehost);
++extern int sed_readd_member(char *devname, struct supertype *type, const int *array_uuid);
++extern int sed_forbid(const struct supertype *st, struct mdinfo *info, const char *devname,
++		      const char *why);
++extern void sed_end(void);
+ 
+ #if __GNUC__ < 3
+ struct stat64;
+diff --git a/sed.c b/sed.c
+index b7faf896..a0f61c52 100644
+--- a/sed.c
++++ b/sed.c
+@@ -751,6 +751,160 @@ void sed_forget_keys(void)
+ 	sed_keep_keys = false;
+ }
+ 
++/* Names of the TCG method status codes, as in opal_errors[] in block/sed-opal.c */
++static const char * const sed_status_names[] = {
++	"Success", "Not Authorized", "Unknown Error", "SP Busy", "SP Failed",
++	"SP Disabled", "SP Frozen", "No Sessions Available", "Uniqueness Conflict",
++	"Insufficient Space", "Insufficient Rows", "Invalid Function",
++	"Invalid Parameter", "Invalid Reference", "Unknown Error",
++	"TPER Malfunction", "Transaction Failure", "Response Overflow",
++	"Authority Locked Out",
++};
++
++/*
++ * sed_ioctl() in the kernel returns -1 with errno for its own errors, and
++ * the drive's method status, a positive number, when the drive refused.
++ */
++#define SED_NOT_AUTHORIZED 1
++#define SED_AUTHORITY_LOCKED_OUT 0x12
++
++/*
++ * Every PIN a drive refuses counts against its TryLimit, and when that
++ * runs out the authority is locked out until the drive is power cycled
++ * (or for good, by the drive's settings): Tries counts every failed
++ * authentication and is reset only by a successful one (TCG Core 2.01,
++ * 5.3.4.1.1.2).  So a PIN a drive refused is not sent again, by this run
++ * or by another, such as the next one udev starts.
++ *
++ * What is kept is a one-way tag of the PIN, never the PIN.  The PIN is
++ * derived from the key and the drive's identity, so the tag stands for
++ * this drive and this key: a new key gives a new PIN, which is tried.
++ * Removing the file forgets every refusal.  MDADM_SED_REFUSED names
++ * another file, for the test suite.
++ */
++static const char *sed_refused_file(void)
++{
++	const char *e = getenv("MDADM_SED_REFUSED");
++
++	return e && *e == '/' ? e : MAP_DIR "/sed-refused";
++}
++
++#define SED_REFUSED_FILE sed_refused_file()
++
++struct sed_refused {
++	struct sed_refused *next;
++	char tag[33];
++};
++
++static struct sed_refused *sed_refused_list;
++
++static void sed_refusal_tag(const struct opal_key *key, char tag[33])
++{
++	static const char label[] = "mdadm-sed-refused";
++	unsigned char md[32];
++	struct sed_sha256 s;
++	int i;
++
++	sed_sha256_init(&s);
++	sed_sha256_update(&s, label, sizeof(label));
++	sed_sha256_update(&s, key->key, key->key_len);
++	sed_sha256_final(&s, md);
++	for (i = 0; i < 16; i++)
++		snprintf(tag + 2 * i, 3, "%02x", md[i]);
++	sed_wipe(md, sizeof(md));
++	sed_wipe(&s, sizeof(s));
++}
++
++static bool sed_pin_refused(const struct opal_key *key)
++{
++	const struct sed_refused *f;
++	char tag[33], line[64];
++	bool found = false;
++	FILE *fp;
++	int fd;
++
++	sed_refusal_tag(key, tag);
++	for (f = sed_refused_list; f; f = f->next)
++		if (strcmp(f->tag, tag) == 0)
++			return true;
++	fd = open(SED_REFUSED_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++	if (fd < 0)
++		return false;
++	fp = fdopen(fd, "r");
++	if (!fp) {
++		close(fd);
++		return false;
++	}
++	while (!found && fgets(line, sizeof(line), fp))
++		found = strncmp(line, tag, 32) == 0 && line[32] == '\n';
++	fclose(fp);
++	return found;
++}
++
++static void sed_record_refusal(const struct opal_key *key)
++{
++	struct sed_refused *f = xcalloc(1, sizeof(*f));
++	int fd;
++
++	sed_refusal_tag(key, f->tag);
++	f->next = sed_refused_list;
++	sed_refused_list = f;
++	f->tag[32] = '\n';
++	if (!getenv("MDADM_SED_REFUSED"))
++		mkdir(MAP_DIR, 0755);
++	fd = open(SED_REFUSED_FILE, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
++	if (fd < 0 || write(fd, f->tag, 33) != 33)
++		pr_err("SED: cannot record the refusal in %s: %s\n", SED_REFUSED_FILE,
++		       strerror(errno));
++	if (fd >= 0)
++		close(fd);
++	f->tag[32] = '\0';
++}
++
++/*
++ * @key: the PIN the drive was given, when Not Authorized means that it
++ * refused that PIN.  NULL for a call that has none, and for one made after
++ * the drive accepted the same PIN: Not Authorized is then about what was
++ * asked for, and recording it would keep a good PIN from being used.
++ */
++static void sed_report(int rv, const char *what, const char *devname,
++		       const struct opal_key *key)
++{
++	/*
++	 * Authority Locked Out says that the tries ran out, not whether this
++	 * PIN was right (TCG Core 2.01, 5.1.5.15), so it is not recorded.
++	 */
++	if (rv == SED_AUTHORITY_LOCKED_OUT) {
++		pr_err("SED: %s is locked out (Authority Locked Out): its tries have run out, and it accepts no PIN, even the right one, until it is power cycled\n",
++		       devname);
++		return;
++	}
++	if (key && rv == SED_NOT_AUTHORIZED) {
++		sed_record_refusal(key);
++		pr_err("SED: %s refused the PIN (Not Authorized). Each refusal uses up one of the drive's tries, and when they run out it accepts no PIN until it is power cycled; check the key before trying again. mdadm does not give this drive this PIN again until the key changes or %s is removed.\n",
++		       devname, SED_REFUSED_FILE);
++		return;
++	}
++	if (rv > 0)
++		pr_err("SED: %s failed on %s: TCG status %d (%s)\n", what, devname, rv,
++		       rv == 0x3f ? "Failed" :
++		       rv < (int)ARRAY_SIZE(sed_status_names) ? sed_status_names[rv] :
++		       "unknown");
++	else
++		pr_err("SED: %s failed on %s: %s\n", what, devname, strerror(errno));
++}
++
++static int sed_ioctl(int fd, unsigned long cmd, void *arg, const char *what,
++		     const char *devname, const struct opal_key *key)
++{
++	int rv = ioctl(fd, cmd, arg);
++
++	if (rv == 0)
++		return 0;
++	sed_report(rv, what, devname, key);
++	return -1;
++}
++
+ struct sed_where {
+ 	char disk[64];			/* sysfs directory of the whole disk */
+ 	unsigned int lr;
+@@ -1026,11 +1180,219 @@ static int sed_derive_pin(const struct sed_where *w, const char *devname,
+ 	return 0;
+ }
+ 
++/*
++ * The kernel's ENOTSUPP (include/linux/errno.h), which sed_ioctl() returned
++ * for a disk without Opal up to v6.5; userspace headers do not have it.
++ */
++#define SED_ENOTSUPP 524
++
++/*
++ * A disk without Opal, or SATA when libata.allow_tpm is 0, gets ENOTSUPP
++ * from sed_ioctl() up to v6.5 and EOPNOTSUPP from v6.6; a driver that has
++ * no sed-opal ioctls at all answers ENOTTY.  This is for ioctls every
++ * kernel since v4.11 has, so ENOTTY cannot mean an older kernel here.
++ * Such a member has nothing to unlock: say so once.
++ */
++static bool sed_no_opal(int err, const char *devname)
++{
++	static bool said;
++
++	if (err != EOPNOTSUPP && err != SED_ENOTSUPP && err != ENOTTY)
++		return false;
++	if (!said)
++		pr_err("SED: %s has no Opal locking (SATA needs libata.allow_tpm=1), so it is not unlocked\n",
++		       devname);
++	said = true;
++	return true;
++}
++
++/*
++ * @assembling: a disk without Opal has nothing to unlock and is let
++ * through, with 1 returned; this is what an mdadm built against headers
++ * without IOC_OPAL_GET_STATUS finds out here rather than in
++ * sed_drive_state().
++ * @record: a refusal is the drive refusing the PIN.  Not so when it took
++ * the same PIN just before, nor when its state could not be read: a drive
++ * with Locking off has its Locking SP Manufactured-Inactive, to which no
++ * session can be opened (Opal SSC 2.01, 5.2.2.3.1), so the PIN is never
++ * checked, and the status it fails with is not specified.
++ * @status: set to the drive's TCG status when it turned the unlock down.
++ */
++static int sed_unlock(int fd, const struct opal_key *key, const char *devname,
++		      bool assembling, bool record, int *status)
++{
++	struct opal_lock_unlock lk = {0};
++	int rv = 0, ret;
++
++	*status = 0;
++	lk.session.who = OPAL_ADMIN1;
++	lk.session.opal_key = *key;
++	lk.l_state = OPAL_RW;
++	/* IOC_OPAL_SAVE keeps the key in the kernel so that the range is
++	 * unlocked again on resume (opal_unlock_from_suspend()).
++	 */
++	ret = ioctl(fd, IOC_OPAL_LOCK_UNLOCK, &lk);
++	if (ret < 0 && assembling && sed_no_opal(errno, devname)) {
++		rv = 1;
++		goto out;
++	}
++	if (ret) {
++		sed_report(ret, "unlock", devname, record ? key : NULL);
++		*status = ret > 0 ? ret : 0;
++		rv = -1;
++	} else if (sed_ioctl(fd, IOC_OPAL_SAVE, &lk, "save key for resume", devname, NULL)) {
++		rv = -1;
++	}
++out:
++	sed_wipe(&lk, sizeof(lk));
++	return rv;
++}
++
+ #if defined(IOC_OPAL_GET_STATUS) && defined(IOC_OPAL_GET_GEOMETRY) && \
+ 	defined(IOC_OPAL_GET_LR_STATUS) && defined(IOC_OPAL_REVERT_LSP)
+ #define SED_CAN_PROVISION 1
+ #endif
+ 
++enum sed_state { SED_ST_ON, SED_ST_OFF, SED_ST_NO_OPAL, SED_ST_UNKNOWN };
++
++/*
++ * Whether the drive has Locking on.  A member whose drive has Locking off
++ * has nothing to unlock: it was put in an array before the array got a
++ * SED line, or the line did not name the array when it was created.
++ *
++ * IOC_OPAL_GET_STATUS came in v6.1; an older kernel answers ENOTTY, and
++ * so does an mdadm built without it, and the state is then unknown.
++ */
++static enum sed_state sed_drive_state(int fd, const char *devname)
++{
++#ifdef IOC_OPAL_GET_STATUS
++	struct opal_status status = {0};
++
++	if (ioctl(fd, IOC_OPAL_GET_STATUS, &status) == 0) {
++		/* no flags at all is how opal_get_status() says it could not ask */
++		if (!(status.flags & OPAL_FL_SUPPORTED))
++			return SED_ST_UNKNOWN;
++		return (status.flags & OPAL_FL_LOCKING_ENABLED) ? SED_ST_ON : SED_ST_OFF;
++	}
++	if (errno != ENOTTY && sed_no_opal(errno, devname))
++		return SED_ST_NO_OPAL;
++#else
++	(void)fd;
++	(void)devname;
++#endif
++	return SED_ST_UNKNOWN;
++}
++
++/*
++ * After unlocking: warn, and return true, when the member's range does not
++ * cover what the array uses, as after a reshape moved the data offset in
++ * an older mdadm, or a range set up by hand.
++ */
++static bool sed_check_range(int fd, const struct opal_key *key, const struct sed_where *w,
++			    const struct mdinfo *info, const char *devname)
++{
++#ifdef SED_CAN_PROVISION
++	bool bad = false;
++	struct opal_geometry geo = {0};
++	struct opal_lr_status lr = {0};
++	unsigned long long start_s, used_s, rs, re;
++	unsigned int lbs;
++	int ss, ret;
++
++	if (ioctl(fd, IOC_OPAL_GET_GEOMETRY, &geo) == 0 && geo.logical_block_size)
++		lbs = geo.logical_block_size;
++	else if (ioctl(fd, BLKSSZGET, &ss) == 0 && ss > 0)
++		lbs = (unsigned int)ss;
++	else
++		return false;
++	lr.session.who = OPAL_ADMIN1;
++	lr.session.opal_key = *key;
++	/* it came in v6.4; mdadm may have been built with newer headers */
++	ret = ioctl(fd, IOC_OPAL_GET_LR_STATUS, &lr);
++	if (ret) {
++		if (ret > 0 || errno != ENOTTY)
++			sed_report(ret, "read locking range", devname, NULL);
++		goto out;
++	}
++	start_s = w->part_start + info->data_offset;
++	if (info->array.level > 0 && !(info->disk.state & (1 << MD_DISK_JOURNAL)))
++		used_s = start_s + info->component_size;
++	else
++		used_s = w->part_start + w->sectors;
++	/* 512-byte sectors, without wrapping */
++	if (lr.range_start > ULLONG_MAX / lbs ||
++	    lr.range_length > ULLONG_MAX / lbs - lr.range_start) {
++		rs = 1;
++		re = 0;
++	} else {
++		rs = lr.range_start * lbs / 512;
++		re = (lr.range_start + lr.range_length) * lbs / 512;
++	}
++	bad = !lr.RLE || !lr.WLE || rs > start_s || re < used_s;
++	if (bad)
++		pr_err("SED: locking range %u of %s does not cover the data from sector %llu to %llu; part of it is readable without the key\n",
++		       w->lr, devname, start_s, used_s);
++out:
++	sed_wipe(&lr, sizeof(lr));
++	return bad;
++#else
++	(void)fd;
++	(void)key;
++	(void)w;
++	(void)info;
++	(void)devname;
++	return false;
++#endif
++}
++
++/*
++ * Whether the start of the member's data area can be read: a locked
++ * range fails the read.  O_DIRECT, so that the answer comes from the
++ * drive and not from pages cached before it was locked.
++ */
++static bool sed_data_readable(const struct mdinfo *info, char *devname)
++{
++	void *buf;
++	bool ok;
++	int fd;
++
++	/* takes "major:minor" too, as spares come from --monitor and policy */
++	fd = dev_open(devname, O_RDONLY | O_DIRECT | O_CLOEXEC);
++	if (!is_fd_valid(fd))
++		return false;
++	if (posix_memalign(&buf, 4096, 4096)) {
++		close(fd);
++		return false;
++	}
++	ok = pread(fd, buf, 4096, (off_t)(info->data_offset * 512)) == 4096;
++	free(buf);
++	close(fd);
++	return ok;
++}
++
++/* Whether the drive reports an identity a PIN could be derived from. */
++static bool sed_has_identity(const struct sed_where *w, const char *devname)
++{
++	unsigned char serial[1024], ids[1024];
++	size_t slen, ilen;
++
++	return sed_scsi_id(w->disk, serial, &slen, ids, &ilen) == 0 ||
++	       sed_nvme_id(w->disk, devname, serial, &slen, ids, &ilen) == 0;
++}
++
++/*
++ * A member without Opal the kernel can reach is assembled as it is, if it
++ * reads: a SATA drive behind libata.allow_tpm=0 may still be locked.
++ */
++static int sed_pass_no_opal(const struct mdinfo *info, char *devname)
++{
++	if (sed_data_readable(info, devname))
++		return 0;
++	pr_err("SED: %s cannot be read and mdadm cannot reach its Opal locking to unlock it; a SATA drive needs libata.allow_tpm=1\n",
++	       devname);
++	return -1;
++}
++
+ /*
+  * The PIN of the member's drive in @key: from the array's SED line and
+  * what the drive reports.
+@@ -1051,6 +1413,22 @@ static int sed_key_for(struct sed_rule *r, const struct supertype *st, struct md
+ 	return 0;
+ }
+ 
++/* The same, but not a PIN the drive has refused. */
++static int sed_member_pin(struct sed_rule *r, const struct supertype *st,
++			  struct mdinfo *info, const struct sed_where *w,
++			  const char *devname, struct opal_key *key)
++{
++	if (sed_key_for(r, st, info, w, devname, key))
++		return -1;
++	if (sed_pin_refused(key)) {
++		pr_err("SED: %s refused this PIN before, so it is not given it again; check the key, then remove %s\n",
++		       devname, SED_REFUSED_FILE);
++		sed_wipe(key, sizeof(*key));
++		return -1;
++	}
++	return 0;
++}
++
+ /*
+  * Load the superblock of the member open on @fd.  @type is the metadata
+  * type the caller settled on, or NULL to guess it.
+@@ -1078,6 +1456,166 @@ static int sed_load_member(int fd, struct supertype *type, struct supertype **st
+ 	return rv;
+ }
+ 
++/* Unlock the member open on @fd, or let it through when it has no lock. */
++static int sed_unlock_member(int fd, const struct supertype *st, struct mdinfo *info,
++			     char *devname)
++{
++	struct sed_rule *r = sed_find(st, info);
++	enum sed_state state;
++	struct sed_where w;
++	struct opal_key key;
++	int rv, status;
++
++	if (!r)
++		return 0;
++	state = sed_drive_state(fd, devname);
++	if (state == SED_ST_NO_OPAL)
++		return sed_pass_no_opal(info, devname);
++	if (state == SED_ST_OFF) {
++		pr_err("SED: %s has Opal locking off though a SED line names its array, so its data is readable without the key; add it to the array again to lock it\n",
++		       devname);
++		return 0;
++	}
++	if (sed_locate(fd, devname, &w))
++		return -1;
++	/*
++	 * Without IOC_OPAL_GET_STATUS, or on a driver without the sed-opal
++	 * ioctls (virtio-blk, loop, md, dm answer ENOTTY or EINVAL), a device
++	 * that reports no identity has no Opal for mdadm: no PIN could be
++	 * derived for it in the first place.
++	 */
++	if (state == SED_ST_UNKNOWN && !sed_has_identity(&w, devname)) {
++		sed_no_opal(EOPNOTSUPP, devname);
++		return sed_pass_no_opal(info, devname);
++	}
++	/* no core dump with a key or PIN in it */
++	sed_hold_keys();
++	rv = sed_member_pin(r, st, info, &w, devname, &key);
++	if (rv)
++		goto out;
++	key.lr = (__u8)w.lr;
++	rv = sed_unlock(fd, &key, devname, true, state == SED_ST_ON, &status);
++	if (rv > 0) {
++		rv = sed_pass_no_opal(info, devname);
++	} else if (rv == 0) {
++		/* a range in the wrong place may lock the data instead */
++		if (sed_check_range(fd, &key, &w, info, devname) &&
++		    !sed_data_readable(info, devname)) {
++			pr_err("SED: %s cannot be read after unlocking, so it is left out\n",
++			       devname);
++			rv = -1;
++		}
++	} else if (status && state == SED_ST_UNKNOWN) {
++		/*
++		 * Not known to be locked: a drive with Locking off reads.  One
++		 * that does not was locked, so the refusal was of the PIN after
++		 * all.
++		 */
++		if (sed_data_readable(info, devname)) {
++			pr_err("SED: %s reads without being unlocked; the kernel cannot say whether its Locking is on, so take it to be off\n",
++			       devname);
++			rv = 0;
++		} else if (status == SED_NOT_AUTHORIZED) {
++			sed_report(status, "unlock", devname, &key);
++		}
++	}
++out:
++	sed_wipe(&key, sizeof(key));
++	sed_release_keys();
++	return rv;
++}
++
++/**
++ * sed_readd_member() - unlock a member returning to its array.
++ * @devname: the member device.
++ * @type: the metadata type of the array.
++ * @array_uuid: the array's UUID, from getinfo_super(); a device whose
++ * superblock names another array is left as it is.
++ *
++ * Return: 0 on success or nothing to do, -1 on failure.
++ */
++int sed_readd_member(char *devname, struct supertype *type, const int *array_uuid)
++{
++	struct supertype *st;
++	struct mdinfo info;
++	int fd, rv = 0;
++
++	fd = dev_open(devname, O_RDONLY);
++	if (!is_fd_valid(fd)) {
++		pr_err("SED: cannot open %s: %s\n", devname, strerror(errno));
++		return -1;
++	}
++	if (sed_load_member(fd, type, &st, &info) == 0) {
++		if (memcmp(info.uuid, array_uuid, sizeof(info.uuid)) == 0)
++			rv = sed_unlock_member(fd, st, &info, devname);
++		st->ss->free_super(st);
++		free(st);
++	}
++	close(fd);
++	return rv;
++}
++
++/**
++ * sed_configured() - whether mdadm.conf has any SED line.
++ *
++ * Return: true if it has.
++ */
++bool sed_configured(void)
++{
++	load_conffile();
++	return sed_rules != NULL;
++}
++
++/**
++ * sed_assemble_member() - unlock a member found for assembly.
++ * @devname: the member device.
++ * @type: the metadata type chosen for the array.
++ * @named: the array was named by an ARRAY line or on the command line.
++ * @homehost: this host's homehost, which an unnamed array must carry.
++ *
++ * Return: 0 on success or nothing to do, -1 on failure.
++ */
++int sed_assemble_member(char *devname, struct supertype *type, bool named,
++			char *homehost)
++{
++	struct supertype *st;
++	struct mdinfo info;
++	int fd, rv = 0;
++
++	/* nothing changes for a configuration without SED lines */
++	load_conffile();
++	if (!sed_rules)
++		return 0;
++	fd = dev_open(devname, O_RDONLY);
++	if (!is_fd_valid(fd)) {
++		pr_err("SED: cannot open %s: %s\n", devname, strerror(errno));
++		return -1;
++	}
++	if (sed_load_member(fd, type, &st, &info))
++		goto out;
++	if (!named && !(homehost && st->ss->match_home(st, homehost) == 1) &&
++	    sed_find(st, &info)) {
++		/*
++		 * Keeps mdadm from unlocking a disk only because it was
++		 * plugged in.  It is no more than that: the name and UUID
++		 * sit in the superblock, which is not locked, and a copy of
++		 * it passes, as does a name starting "any:", which
++		 * Incremental counts as local.  What such a disk gets is the
++		 * PIN derived for its own identity, not another drive's.
++		 */
++		pr_err("SED: %s is not unlocked, as its array is neither named by an ARRAY line, --uuid or --name nor of this homehost\n",
++		       devname);
++		rv = -1;
++	} else {
++		rv = sed_unlock_member(fd, st, &info, devname);
++	}
++	st->ss->free_super(st);
++	free(st);
++out:
++	close(fd);
++	return rv;
++}
++
+ /* The array --sed-pin was given on the command line, as @info. */
+ static int sed_named_array(struct mddev_ident *ident, const struct supertype *st,
+ 			   struct mdinfo *info)
+@@ -1173,3 +1711,49 @@ out:
+ 	close(fd);
+ 	return rv;
+ }
++
++/**
++ * sed_forbid() - refuse to use a member of an array that has a SED line.
++ * @st: the member's metadata, loaded.
++ * @info: from getinfo_super() on @st.
++ * @devname: the member device.
++ * @why: what is refused and why, for the message.
++ *
++ * Return: 0 when the array has no SED line, -1 (with a message) when it has.
++ */
++int sed_forbid(const struct supertype *st, struct mdinfo *info, const char *devname,
++	       const char *why)
++{
++	load_conffile();
++	if (!sed_rules || st->ss->external || !sed_find(st, info))
++		return 0;
++	pr_err("SED: %s: %s\n", devname, why);
++	return -1;
++}
++
++/**
++ * sed_end() - forget what one operation kept.
++ *
++ * mdadm --monitor moves spares from a process that never exits, so what is
++ * kept "for this run" is dropped here instead: the keys and whether a key
++ * command failed, the refusals held in memory (the file, which the user
++ * may have removed, is read again) and the locks on disks set up.
++ */
++void sed_end(void)
++{
++	struct sed_refused *f;
++	struct sed_rule *r;
++
++	for (r = sed_rules; r; r = r->next) {
++		sed_wipe(&r->cache, sizeof(r->cache));
++		r->cached = false;
++		r->failed = false;
++	}
++	while (sed_refused_list) {
++		f = sed_refused_list;
++		sed_refused_list = f->next;
++		free(f);
++	}
++	sed_keep_keys = false;
++	sed_release_keys();
++}
+diff --git a/tests/06sed-assemble b/tests/06sed-assemble
+new file mode 100644
+index 00000000..064b61cb
+--- /dev/null
++++ b/tests/06sed-assemble
+@@ -0,0 +1,283 @@
++# SED line: members are unlocked when their array is assembled or they are
++# re-added, and what happens when they cannot be.
++
++. tests/env-sed
++
++# an array made without a SED line; the shim is told what its drives say
++remake() {
++	mdadm -CR /dev/md/sedt -e1.2 -l1 -n2 --bitmap=internal --assume-clean \
++		--config=$none $dev0 $dev1
++	stop /dev/md/sedt
++	uuid=$($mdadm -E $dev0 | sed -n 's/^ *Array UUID : //p')
++	fresh
++}
++# assemble with the shim, drives with Locking on unless told otherwise
++asm() {
++	fresh
++	SED_SHIM_FLAGS=${SED_SHIM_FLAGS-7} LD_PRELOAD=$shim \
++		mdadm -A /dev/md/sedt --config=$conf "$@" $dev0 $dev1
++}
++incr() {
++	SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm -I --config=$conf "$@"
++}
++both_in() {
++	in_use $dev0 && in_use $dev1 || { cat /proc/mdstat; die "a member was left out"; }
++	stop /dev/md/sedt
++}
++# dev1 was left out, and the array runs without it
++one_left_out() {
++	said "$dev1 could not be unlocked - leaving it out"
++	in_use $dev0 || die "array not started without $dev1"
++	not_running $dev1
++	stop /dev/md/sedt
++	remake
++}
++remake
++
++# 1. unlock, each drive with its own PIN, and never set up
++asm
++for d in $dev0 $dev1; do
++	expect "^$d lock-unlock lr=1 state=2 key=ok"
++	expect "^$d save lr=1 state=2 key=ok"
++done
++[ "$(pin_of $dev0)" != "$(pin_of $dev1)" ] || die "two disks share a PIN"
++# the configured key itself is never sent, nor printed
++reject "key=$(printf %s "$secret" | perl -ne 'print unpack("H*", $_)')"
++reject "take-ownership\|activate\|lr-setup\|revert"
++! grep -q -- "$secret\|$(pin_text $dev0)" $targetdir/stderr || die "key or PIN on stderr"
++both_in
++# the same with the PIN in the kernel only
++SED_SHIM_FAIL=save@$dev1 asm --run
++said "save key for resume failed on $dev1"
++unrecorded "of a save"
++one_left_out
++# a disk that only carries a member's superblock is a different drive, and is
++# sent a different PIN; a disk that reports no identity none
++SED_SHIM_ID=disk-b asm
++grep -q "^$dev0 lock-unlock lr=1 state=2 key=$(pin_of $dev0 "$secret" disk-b)" $log ||
++	{ cat $log; die "PIN not derived from the drive"; }
++reject "key=$(pin_of $dev0)"
++both_in
++! SED_SHIM_ID= asm || die "assembled without a drive identity"
++said "no serial number"
++reject "key="
++not_running $dev0
++
++# 2. drives that have nothing to unlock
++SED_SHIM_FLAGS=3 asm
++expect "^$dev0 get-status"
++reject "lock-unlock"
++said "has Opal locking off though a SED line names its array"
++both_in
++# kernels up to 6.5 say ENOTSUPP for a disk without Opal, later ones EOPNOTSUPP
++for e in 1 524; do
++	SED_SHIM_NOOPAL=$e asm
++	said "has no Opal locking"
++	reject "lock-unlock\|key="
++	both_in
++done
++# a driver without the sed-opal ioctls (virtio-blk, loop, md, dm) and no
++# drive identity
++SED_SHIM_ID= SED_SHIM_OLDKERNEL=22 asm
++said "has no Opal locking"
++reject "lock-unlock\|key="
++both_in
++# ... unless it does not read, as a locked SATA drive behind allow_tpm=0
++SED_SHIM_NOOPAL=1 SED_SHIM_LOCKED=$dev1 asm --run
++said "a SATA drive needs libata.allow_tpm=1"
++one_left_out
++
++# 3. a kernel before 6.1 cannot say whether Locking is on: unlock all the
++#    same, without warning of the ioctls it does not have
++SED_SHIM_OLDKERNEL=1 asm
++expect "^$dev0 lock-unlock lr=1 state=2 key=ok"
++expect "^$dev1 lock-unlock lr=1 state=2 key=ok"
++unsaid "read locking range\|get geometry"
++both_in
++# ... a drive that turns it down but reads has Locking off; that is no
++# refusal of the PIN
++SED_SHIM_OLDKERNEL=1 SED_SHIM_FAIL=lock-unlock@$dev0 asm
++said "so take it to be off"
++unrecorded "from a drive whose state is unknown"
++both_in
++# ... but one that does not read was locked, so the PIN was refused
++SED_SHIM_OLDKERNEL=1 SED_SHIM_FAIL=lock-unlock@$dev1 SED_SHIM_LOCKED=$dev1 asm --run
++said "refused the PIN (Not Authorized)"
++[ -s $refused ] || die "no refusal kept for a drive that was locked"
++one_left_out
++# a kernel that could not ask the drive answers with no flags: the same
++SED_SHIM_FLAGS=0 asm
++expect "^$dev0 lock-unlock lr=1 state=2 key=ok"
++both_in
++
++# 4. a refused PIN is not sent again, by this run or the next; other
++#    failures say nothing of the PIN
++SED_SHIM_FAIL=lock-unlock@$dev1 asm --run
++said "$dev1 refused the PIN (Not Authorized)"
++! grep -q -- "$(pin_text $dev1)\|$(pin_of $dev1)" $refused || die "PIN kept in $refused"
++stop /dev/md/sedt
++cp $refused $targetdir/sed-refused.saved
++remake
++cp $targetdir/sed-refused.saved $refused
++incr $dev0
++! incr $dev1 || die "incremental took a member that refused the PIN"
++said "$dev1 refused this PIN before"
++reject "^$dev1 lock-unlock"
++not_running $dev1
++# another key is another PIN, which is tried
++printf '%s\n' "$secret2" > $key
++incr $dev1
++PIN_KEY=$secret2 expect "^$dev1 lock-unlock lr=1 state=2 key=ok"
++printf '%s\n' "$secret" > $key
++mdadm -Ss
++remake
++SED_SHIM_FAIL=lock-unlock@$dev1=18 asm --run
++said "$dev1 is locked out (Authority Locked Out)"
++unrecorded "Authority Locked Out"
++one_left_out
++for s in 3 12 63 -5; do
++	SED_SHIM_FAIL=lock-unlock@$dev1=$s asm --run
++	said "unlock failed on $dev1"
++	unrecorded "status $s"
++	one_left_out
++done
++# the file is not followed when it is a link, and that is said
++fresh
++: > $targetdir/sed-victim
++ln -s $targetdir/sed-victim $refused
++! SED_SHIM_FAIL=lock-unlock@$dev0 incr $dev0 || die "incremental took a member left locked"
++said "cannot record the refusal in $refused"
++[ ! -s $targetdir/sed-victim ] || die "wrote through a link"
++rm -f $refused $targetdir/sed-victim
++not_running $dev0
++
++# 5. incremental: each member is unlocked as it arrives, or not taken
++fresh
++! SED_SHIM_FAIL=lock-unlock incr $dev0 || die "incremental took a member left locked"
++not_running $dev0
++rm -f $refused
++incr $dev0
++incr $dev1
++expect "^$dev0 lock-unlock lr=1 state=2 key=ok"
++expect "^$dev1 lock-unlock lr=1 state=2 key=ok"
++mdadm -Ss
++# an array neither in mdadm.conf nor of this homehost is not unlocked
++fresh
++! incr --homehost=elsewhere $dev0 || die "incremental unlocked a member of a foreign array"
++said "neither named by an ARRAY line, --uuid or --name nor of this homehost"
++reject "key="
++not_running $dev0
++# ... and is once an ARRAY line names it
++echo "ARRAY /dev/md/sedt UUID=$uuid" >> $conf
++incr --homehost=elsewhere $dev0
++expect "^$dev0 lock-unlock lr=1 state=2 key=ok"
++mdadm -Ss
++echo "SED name=/dev/md/sedt keyfile=$key" > $conf
++remake
++
++# 6. after unlocking, a range that does not cover the data is reported
++for r in "0 0" "0 100" "99999 99999999999" "18446744073709551615 8" \
++	 "0 18446744073709551615" "8 18446744073709551615"; do
++	SED_SHIM_LR=$r asm
++	said "does not cover the data"
++	both_in
++done
++SED_SHIM_LR="0 99999999999" asm
++unsaid "does not cover"
++both_in
++# in blocks of 4096 bytes: 4 GiB from the start covers, 4 MiB does not
++SED_SHIM_LBS=4096 SED_SHIM_LR="0 1048576" asm
++unsaid "does not cover"
++both_in
++SED_SHIM_LBS=4096 SED_SHIM_LR="0 1024" asm
++said "does not cover the data"
++both_in
++# a range in the wrong place whose member then does not read is left out
++SED_SHIM_LR="0 0" SED_SHIM_LOCKED=$dev1 asm --run
++said "cannot be read after unlocking"
++one_left_out
++
++# 7. a key command that failed is not run again for the next member, and
++#    one started with stdout closed still gets the pipe as stdout
++echo "SED name=/dev/md/sedt keycommand=$cmd" > $conf
++printf '#!/bin/sh\nprintf x >> %s\nexit 3\n' $targetdir/sed-kc.n > $cmd
++chmod 700 $cmd
++rm -f $targetdir/sed-kc.n
++! asm || die "key command failed, assembled"
++[ "$(cat $targetdir/sed-kc.n)" = x ] || die "failed key command run more than once"
++printf '#!/bin/sh\nprintf x >> %s\nprintf %%s %s\n' $targetdir/sed-kc.n "$secret" > $cmd
++rm -f $targetdir/sed-kc.n
++asm >&-
++expect "^$dev0 lock-unlock lr=1 state=2 key=ok"
++expect "^$dev1 lock-unlock lr=1 state=2 key=ok"
++[ "$(cat $targetdir/sed-kc.n)" = x ] || die "key command run more than once for an array"
++both_in
++echo "SED name=/dev/md/sedt keyfile=$key" > $conf
++
++# 8. two SED lines for one array: no key is read
++echo "SED uuid=$uuid keyfile=$key" >> $conf
++! asm || die "assembled with two SED lines"
++said "more than one SED line"
++reject "key="
++echo "SED name=/dev/md/sedt keyfile=$key" > $conf
++
++# 9. the SED line finds the array by its UUID or name, so neither is changed
++for u in uuid name; do
++	! asm --update=$u || die "--update=$u on an array with a SED line"
++	said "would leave its members out of it"
++	not_running $dev0
++done
++# the homehost is no part of it
++asm --homehost=elsewhere --update=homehost --uuid=$uuid
++expect "^$dev1 lock-unlock lr=1 state=2 key=ok"
++both_in
++asm --uuid=$uuid
++expect "^$dev1 lock-unlock lr=1 state=2 key=ok"
++both_in
++remake
++
++# 10. re-add: the returning member is unlocked, not set up
++fresh
++asm
++mdadm /dev/md/sedt --fail $dev1 --remove $dev1
++fresh
++! SED_SHIM_FAIL=lock-unlock SED_SHIM_FLAGS=7 LD_PRELOAD=$shim \
++	mdadm --manage /dev/md/sedt --config=$conf --re-add $dev1 || die "re-added a locked member"
++said "$dev1 could not be unlocked, so it is not added"
++not_running $dev1
++$mdadm -E $dev1 | grep -q "$uuid" || die "superblock of a locked member overwritten"
++fresh
++SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm --manage /dev/md/sedt --config=$conf --re-add $dev1
++expect "^$dev1 lock-unlock lr=1 state=2 key=ok"
++reject "lr-setup\|take-ownership"
++synced /dev/md/sedt
++# a device whose superblock names another array is not sent a PIN
++mdadm /dev/md/sedt --fail $dev1 --remove $dev1
++mdadm -CR /dev/md/other -e1.2 -l1 -n2 --assume-clean --config=$none $dev3 $dev4
++stop /dev/md/other
++fresh
++! SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm --manage /dev/md/sedt --config=$conf \
++	--re-add $dev3 || die "re-added a member of another array"
++reject "key="
++stop /dev/md/sedt
++
++# 11. without a SED line, or with none for this array, nothing is asked of
++#     any drive
++for c in "" "SED name=/dev/md/other keyfile=$key"; do
++	remake
++	echo "$c" > $conf
++	asm
++	both_in
++	fresh
++	incr $dev0
++	incr $dev1
++	md=/dev/$(sed -n 's/^\(md[^ ]*\) :.*/\1/p' /proc/mdstat)
++	mdadm $md --fail $dev1 --remove $dev1
++	SED_SHIM_FLAGS=7 LD_PRELOAD=$shim mdadm --manage $md --config=$conf --re-add $dev1
++	[ ! -s $log ] || { cat $log; die "a sed-opal ioctl without a SED line"; }
++	mdadm -Ss
++done
++echo "SED name=/dev/md/sedt keyfile=$key" > $conf
++
++$mdadm --zero-superblock $dev0 $dev1 $dev3 $dev4
++exit 0
+-- 
+2.54.0 (Apple Git-157)
+

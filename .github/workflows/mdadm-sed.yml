@@ -6,10 +6,14 @@ on:
 concurrency:
   group: msed-${{ github.ref }}
   cancel-in-progress: true
+# trees: base is upstream, t1..t5 are the patches applied one by one, fix is all
+env:
+  TREES: t1 t2 t3 t4 t5
+  FILES: Assemble Create Grow Incremental Manage ReadMe config mdadm sed
 jobs:
   all:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with: { path: ci }
@@ -20,66 +24,130 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends $P "linux-modules-extra-$(uname -r)" || sudo apt-get install -y -q --no-install-recommends $P
       - name: trees
         run: |
+          sha256sum ci/patches/*.patch
           git clone -q https://github.com/md-raid-utilities/mdadm.git base
           git -C base checkout -q 58489627
           cp -a base fix
-          cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -3
+          git -C fix -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch
+          i=0
+          for c in $(git -C fix rev-list --reverse 58489627..HEAD); do
+            i=$((i + 1)); git -C fix worktree add -q --detach ../t$i $c
+          done
+          git -C fix log --oneline -6; ls -d t?
+          [ "$(echo t?)" = "$TREES" ]
       - name: checkpatch
         run: |
           u=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts
           for f in checkpatch.pl spelling.txt const_structs.checkpatch; do curl -sSfL -o $f "$u/$f?h=v6.12"; done
           for p in ci/patches/*.patch; do echo "== $p"; perl checkpatch.pl --no-tree --strict --show-types $p || true; done
       - name: strict-warnings
+        if: ${{ !cancelled() }}
         run: |
           X="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wduplicated-cond -Wlogical-op -Wimplicit-fallthrough"
           XC="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wimplicit-fallthrough -Wunreachable-code"
-          for t in base fix; do
-            for cc in gcc clang; do
-              if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
+          bad=0
+          for cc in gcc clang; do
+            if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
+            for t in base $TREES; do
               make -C $t clean >/dev/null 2>&1 || true
-              objs="config.o Assemble.o Incremental.o Create.o Manage.o mdadm.o"; [ -f $t/sed.c ] && objs="$objs sed.o"
-              make -C $t CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|sed|Assemble|Incremental|Create|Manage|mdadm)\.c:[0-9]+:[0-9]+: (warning|error)' > raw-$t-$cc.txt || true
-              sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' raw-$t-$cc.txt | sort > w-$t-$cc.txt
-              wc -l w-$t-$cc.txt
+              objs=""; for o in $FILES; do [ ! -f $t/$o.c ] || objs="$objs $o.o"; done
+              make -C $t CC=$cc CWFLAGS="$f" $objs > raw-$t-$cc.txt 2>&1 || { tail -30 raw-$t-$cc.txt; bad=1; }
+              grep -E '\.[ch]:[0-9]+:[0-9]+: (warning|error)' raw-$t-$cc.txt | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort > w-$t-$cc.txt || true
+              echo "$cc $t: $(wc -l < w-$t-$cc.txt) warnings, $(sort -u w-$t-$cc.txt | comm -13 <(sort -u w-base-$cc.txt) - | tee new.txt | wc -l) not in base"
+              [ ! -s new.txt ] || { cat new.txt; bad=1; }
             done
           done
-          for cc in gcc clang; do
-            echo "== new $cc warnings (by message), then every line with that message"
-            comm -13 w-base-$cc.txt w-fix-$cc.txt | sort -u > new-$cc.txt
-            cat new-$cc.txt
-            sed -E 's/^[^ ]+ //' new-$cc.txt | while IFS= read -r m; do grep -F -- "$m" raw-fix-$cc.txt; done | sort -u
-          done
+          exit $bad
       - name: sparse-cppcheck
+        if: ${{ !cancelled() }}
         run: |
-          cd fix
-          for f in sed.c config.c Create.c Manage.c Assemble.c Incremental.c; do
-            sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DMAP_DIR='"/run/mdadm"' -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | grep -E "^$f" || echo "sparse: $f clean"
+          bad=0
+          for t in base $TREES; do
+            cd $t; : > ../s-$t.raw; : > ../c-$t.raw
+            for o in $FILES; do
+              f=$o.c; [ -f $f ] || continue
+              echo "== $t $f"
+              sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DNO_COROSYNC -DNO_DLM -DMAP_DIR='"/run/mdadm"' -DMAP_FILE='"map"' -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | tee -a ../s-$t.raw
+              # sed.c in the configuration that is built, with every sed-opal ioctl
+              D=""; [ $o != sed ] || D="-DIOC_OPAL_GET_STATUS=1 -DIOC_OPAL_GET_GEOMETRY=1 -DIOC_OPAL_GET_LR_STATUS=1 -DIOC_OPAL_REVERT_LSP=1"
+              cppcheck --enable=warning,style,portability --inline-suppr -q $D $f 2>&1 | tee -a ../c-$t.raw
+            done
+            [ ! -f tests/sed-shim.c ] || cppcheck --enable=warning,style,portability --inline-suppr -q tests/sed-shim.c 2>&1 | tee -a ../c-$t.raw
+            [ ! -f tests/sed-shim.c ] || gcc -Wall -Wextra -Wshadow -Wformat=2 -Werror -fsyntax-only tests/sed-shim.c || bad=1
+            cd ..
+            ! grep -n 'unable to open' s-$t.raw || { echo "$t: sparse could not read a header"; bad=1; }
+            for k in s c; do
+              grep -E '^[^ ]+\.[ch]:[0-9]+:[0-9]+:' $k-$t.raw | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > $k-$t.txt || true
+              echo "$k $t: $(wc -l < $k-$t.txt) distinct"
+              comm -13 $k-base.txt $k-$t.txt > new.txt
+              [ ! -s new.txt ] || { echo "$k $t: not in base:"; cat new.txt; bad=1; }
+            done
           done
-          cppcheck --enable=warning,style,portability --inline-suppr -q sed.c tests/sed-shim.c 2>&1 || true
-          gcc -Wall -Wextra -Wshadow -Wformat=2 -fsyntax-only tests/sed-shim.c
+          exit $bad
       - name: old-headers
+        if: ${{ !cancelled() }}
         run: |
           # sed.c has to build against a uapi header without GET_STATUS,
           # GET_GEOMETRY, GET_LR_STATUS and REVERT_LSP (v5.4)
           mkdir -p old/linux
           curl -sSfL -o old/linux/sed-opal.h "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/include/uapi/linux/sed-opal.h?h=v5.4"
           ! grep -q IOC_OPAL_GET_STATUS old/linux/sed-opal.h
-          cd fix && gcc -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -I../old -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS -DNO_COROSYNC -DNO_DLM -DMAP_DIR='"/run/mdadm"' sed.c && echo "old headers: ok"
+          for t in $TREES; do
+            [ -f $t/sed.c ] || continue
+            (cd $t && gcc -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -I../old -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS -DNO_COROSYNC -DNO_DLM -DMAP_DIR='"/run/mdadm"' sed.c) && echo "$t old headers: ok"
+          done
       - name: build
+        if: ${{ !cancelled() }}
         run: |
-          for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
-          nm -D fix/mdadm | grep -E '(__)?explicit_bzero(_chk)?@'
-      - name: test-06sed
-        run: |
-          sudo modprobe raid456; modinfo scsi_debug | head -3
-          systemctl is-active multipathd udisks2 || true
-          sudo systemctl stop multipathd.socket multipathd udisks2 2>/dev/null || true
-          d=$PWD/inst
-          sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
-          sudo mkdir -p /mnt/t
-          cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
-          set +e
-          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=06sed,00confnames,03assem-incr,02r1add,00raid1 --save-logs --logdir=/mnt/t/logs; rc=$?
-          sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -80 "$1"' _ {} \; 2>/dev/null
-          grep -q SKIPPING /mnt/t/logs/06sed.log && { echo "test was skipped"; exit 1; }
+          for t in base $TREES; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all > b-$t.txt 2>&1 || { tail -40 b-$t.txt; exit 1; }; echo "$t: built"; done
+          nm -D t5/mdadm | grep -E '(__)?explicit_bzero(_chk)?@'
+          for m in ci/mutants/*.py; do
+            n=$(basename $m .py); cp -a t4 $n; (cd $n && python3 ../$m && make -j4 BINDIR=/usr/sbin mdadm > ../b-$n.txt 2>&1) || { tail -40 b-$n.txt; exit 1; }
+          done
+          cat > run-tests <<'R'
+          #!/bin/bash
+          # run-tests <tree> <tests>
+          top=$PWD; d=$top/inst-$1
+          make -C $1 BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null || exit 9
+          mkdir -p /mnt/t; rm -rf /mnt/t/logs
+          cd $1 && sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
+          env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=$2 --save-logs --logdir=/mnt/t/logs --keep-going
+          rc=$?
+          mkdir -p $top/logs; cp -r /mnt/t/logs $top/logs/$1
           exit $rc
+          R
+          chmod +x run-tests
+      - name: tests
+        if: ${{ !cancelled() }}
+        run: |
+          sudo modprobe raid456; uname -r
+          sudo systemctl stop multipathd.socket multipathd udisks2 mdmonitor 2>/dev/null || true
+          bad=0
+          t() {
+            sudo ./run-tests "$@" || { bad=1; sudo tail -n 60 logs/$1/*.log; }
+            for l in $(echo $2 | tr , ' '); do
+              sudo grep -q SKIPPING logs/$1/$l.log && { echo "$1 $l was skipped"; bad=1; }
+              sudo grep -q 'ERROR:' logs/$1/$l.log && { echo "--- $1 $l"; sudo tail -120 logs/$1/$l.log; bad=1; }
+            done
+          }
+          t t1 00confnames,02r1add
+          t t2 06sed-key,00confnames
+          t t3 06sed-assemble,06sed-key,03assem-incr,02r1add
+          t t4 06sed-create,06sed-monitor,06sed-assemble,06sed-key,00confnames,03assem-incr,02r1add,00raid1
+          exit $bad
+      - name: mutants
+        if: ${{ !cancelled() }}
+        run: |
+          # each takes one fix out again, and the test for it has to say so
+          bad=0
+          m() {
+            sudo ./run-tests $1 $2 > /dev/null 2>&1 || true
+            if sudo grep "ERROR: .*$3" logs/$1/$2.log; then echo "$1: caught"; else
+              echo "$1: NOT caught by $2"; sudo tail -60 logs/$1/$2.log; bad=1; fi
+          }
+          m undo-trusts-activate 06sed-create "was sent 'take-ownership activate-lsp revert-tper '"
+          m monitor-keeps-state 06sed-monitor "still holds the lock"
+          m move-without-asking 06sed-monitor "was taken out of its array"
+          m records-lr-setup 06sed-create "recorded a refusal: of lr-setup"
+          m no-disk-lock 06sed-create "about to revert"
+          exit $bad
