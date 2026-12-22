@@ -47,12 +47,38 @@ jobs:
           for t in fix1 fix; do for cc in gcc clang; do echo "== new $cc warnings in $t (by message)"; comm -13 w-base-$cc.txt w-$t-$cc.txt; done; done
       - name: sparse-cppcheck
         run: |
-          for t in fix1 fix; do cd $GITHUB_WORKSPACE/$t; echo "== $t"
-          for f in replace.c mdmonitor.c config.c policy.c; do
-            sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | grep -E "^$f" || echo "sparse: $f clean"
+          # Every .c the patches touch, in the base and after each commit.
+          # Full output is logged, headers included; a finding is keyed by
+          # file and message without line numbers, and one that is not in
+          # the base fails the step.
+          files="replace.c mdmonitor.c config.c policy.c"
+          for t in base fix1 fix; do
+            cd $GITHUB_WORKSPACE/$t
+            : > $GITHUB_WORKSPACE/s-$t.txt; : > $GITHUB_WORKSPACE/c-$t.txt
+            for f in $files; do
+              [ -f $f ] || continue
+              echo "== sparse $t $f"
+              sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | tee -a $GITHUB_WORKSPACE/s-$t.raw || true
+              echo "== cppcheck $t $f"
+              cppcheck --enable=warning,style,portability --inline-suppr -q $f 2>&1 | tee -a $GITHUB_WORKSPACE/c-$t.raw || true
+            done
+            cd $GITHUB_WORKSPACE
+            touch s-$t.raw c-$t.raw
+            grep -E ':[0-9]+:[0-9]+: (warning|error):' s-$t.raw | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > s-$t.txt || true
+            grep -E ':[0-9]+:[0-9]+: (error|warning|style|portability|performance):' c-$t.raw | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > c-$t.txt || true
           done
-          cppcheck --enable=warning,style,portability --inline-suppr -q replace.c 2>&1 || true
+          cd $GITHUB_WORKSPACE
+          echo "== findings (distinct, by file and message): tree sparse cppcheck"
+          for t in base fix1 fix; do echo "$t $(wc -l < s-$t.txt) $(wc -l < c-$t.txt)"; done
+          bad=0
+          for t in fix1 fix; do
+            for k in s c; do
+              n=$(comm -13 $k-base.txt $k-$t.txt | tee /dev/stderr | wc -l)
+              echo "new $k in $t: $n"
+              [ "$n" -eq 0 ] || bad=1
+            done
           done
+          exit $bad
       - name: build
         run: |
           for t in base fix1 fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
