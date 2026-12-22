@@ -1,4 +1,4 @@
-From a3788e9e85be77f41a3038da175e2a779d2cf3ee Mon Sep 17 00:00:00 2001
+From 59d00c9862512781c851d69666773c540f330d49 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 18:35:38 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -426,7 +426,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index 6c86e05e..5e8cda0a 100644
+index 0d205283..6b4d1e6e 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -542,7 +542,7 @@ index 6c86e05e..5e8cda0a 100644
  	struct rpl_array *next;
  };
  
-@@ -903,6 +980,39 @@ static bool both_differ(const char *a, const char *b)
+@@ -904,6 +981,39 @@ static bool both_differ(const char *a, const char *b)
  	return a[0] && b[0] && strcmp(a, b) != 0;
  }
  
@@ -582,7 +582,7 @@ index 6c86e05e..5e8cda0a 100644
  /*
   * Two identities of a disk tell different disks.  A wwid against a
   * serial number says nothing: a wwid found shared, or readable again,
-@@ -1220,19 +1330,51 @@ out:
+@@ -1221,19 +1331,51 @@ out:
  	return drv->why;
  }
  
@@ -639,7 +639,7 @@ index 6c86e05e..5e8cda0a 100644
  }
  
  static dev_t member_devid(struct mdinfo *dev)
-@@ -1374,6 +1516,11 @@ static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
+@@ -1375,6 +1517,11 @@ static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
  
  static void rpl_array_free(struct rpl_array *a)
  {
@@ -651,7 +651,7 @@ index 6c86e05e..5e8cda0a 100644
  	free(a);
  }
  
-@@ -1505,6 +1652,65 @@ static void prune_list(struct mdinfo *sra, struct rpl_mark *list, int *nr)
+@@ -1506,6 +1653,65 @@ static void prune_list(struct mdinfo *sra, struct rpl_mark *list, int *nr)
  	}
  }
  
@@ -717,7 +717,7 @@ index 6c86e05e..5e8cda0a 100644
  /* a device with no slot that md could rebuild or replace a member onto */
  static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  {
-@@ -1515,6 +1721,455 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
+@@ -1516,6 +1722,455 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  		dev->component_size >= sra->component_size);
  }
  
@@ -1173,7 +1173,7 @@ index 6c86e05e..5e8cda0a 100644
  /* the drive under @dev predicts failure */
  static const char *dev_failing(struct mdinfo *dev, const struct replace_conf *rc)
  {
-@@ -1637,14 +2292,117 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
+@@ -1638,14 +2293,117 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
  	event(REPLACE_PREDICTED, why, disc);
  }
  
@@ -1292,7 +1292,7 @@ index 6c86e05e..5e8cda0a 100644
  	const struct replace_conf *rc = conf_get_replace();
  	struct mdinfo *sra, *dev;
  	struct rpl_array *arr;
-@@ -1654,8 +2412,9 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1655,8 +2413,9 @@ void replace_check(char *devnm, rpl_event_fn event)
  	int uuid[4];
  	int free_spares = 0;
  	int members = 0;
@@ -1303,7 +1303,7 @@ index 6c86e05e..5e8cda0a 100644
  		return;
  
  	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
-@@ -1672,22 +2431,37 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1673,22 +2432,37 @@ void replace_check(char *devnm, rpl_event_fn event)
  		sysfs_free(sra);
  		return;
  	}
@@ -1344,7 +1344,7 @@ index 6c86e05e..5e8cda0a 100644
  		why = dev_failing(dev, rc);
  		if (why) {
  			spare_bad = true;
-@@ -1728,7 +2502,7 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1729,7 +2503,7 @@ void replace_check(char *devnm, rpl_event_fn event)
  	if (spare_bad)
  		free_spares = 0;
  
@@ -1353,7 +1353,7 @@ index 6c86e05e..5e8cda0a 100644
  		const char *why;
  
  		if (dev->disk.raid_disk < 0 ||
-@@ -1746,12 +2520,20 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1747,12 +2521,20 @@ void replace_check(char *devnm, rpl_event_fn event)
  			add_list(arr->marked, &arr->nr_marked,
  				 member_devid(dev));
  			free_spares--;
@@ -1375,7 +1375,7 @@ index 6c86e05e..5e8cda0a 100644
  	sysfs_free(sra);
  }
 diff --git a/tests/07monitor-replace b/tests/07monitor-replace
-index 75b561ed..cb7b03be 100644
+index 75b561ed..ef079d72 100644
 --- a/tests/07monitor-replace
 +++ b/tests/07monitor-replace
 @@ -1,5 +1,6 @@
@@ -1554,8 +1554,8 @@ index 75b561ed..cb7b03be 100644
 +fail_slot2
 +new_disk_in_bay2 4000
 +mdadm $md0 --fail $s0
++wait_event CopybackFinished 180
 +echo system > /sys/block/md0/md/sync_speed_max
-+wait_event CopybackFinished 90
 +sleep 2
 +grep -q CopybackSpareAdded $events && die "$d3 added back after an unseen end"
 +[ "$(role $d4)" = 2 ] || die "slot 2 is not on $d4 (slot $(role $d4))"

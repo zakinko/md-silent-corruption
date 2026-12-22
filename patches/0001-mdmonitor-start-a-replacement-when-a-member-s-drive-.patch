@@ -1,4 +1,4 @@
-From 0b50711bd263b52f7762303e1e1d8b3dcafd1949 Mon Sep 17 00:00:00 2001
+From 82d2edad08e44564a1b8788f967a16a38e908167 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -43,9 +43,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in     |  148 ++++
  mdadm.h                 |   29 +
  mdmonitor.c             |   64 +-
- replace.c               | 1757 +++++++++++++++++++++++++++++++++++++++
+ replace.c               | 1758 +++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace |  167 ++++
- 8 files changed, 2288 insertions(+), 5 deletions(-)
+ 8 files changed, 2289 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -619,10 +619,10 @@ index 4a709862..68ac6e2e 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..6c86e05e
+index 00000000..0d205283
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,1757 @@
+@@ -0,0 +1,1758 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -1316,15 +1316,16 @@ index 00000000..6c86e05e
 + */
 +static bool is_usb(const char *disk)
 +{
-+	char path[PATH_MAX], dev[PATH_MAX], link[PATH_MAX];
++	char path[PATH_MAX + 8], dev[PATH_MAX], link[PATH_MAX];
 +	const char *drv;
 +	char *p;
-+	ssize_t n;
 +
 +	snprintf(path, sizeof(path), "/sys/block/%s/device", disk);
 +	if (!realpath(path, dev))
 +		return false;
 +	while ((p = strrchr(dev, '/')) != NULL && p != dev) {
++		ssize_t n;
++
 +		*p = 0;
 +		snprintf(path, sizeof(path), "%s/driver", dev);
 +		n = readlink(path, link, sizeof(link) - 1);
