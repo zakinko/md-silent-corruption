@@ -47,5 +47,18 @@ int main(void)
 	expect("fixed 4F/C2 good", fixed(0x4f, 0xc2, 0x1d), 0);
 	expect("fixed F4/2C failing", fixed(0xf4, 0x2c, 0x1d), 1);
 	expect("fixed without 00/1D", fixed(0xf4, 0x2c, 0x00), -1);
+	{
+		unsigned char d[RPL_SECTOR] = {0};
+
+		expect("smart checksum all zero", smart_checksum_ok(d), 1);
+		d[0] = 1;
+		expect("smart checksum off by one", smart_checksum_ok(d), 0);
+		d[RPL_SECTOR - 1] = 0xff;
+		expect("smart checksum fixed by last byte", smart_checksum_ok(d), 1);
+		d[SMART_ATTR_OFFSET] = SMART_ID_REALLOCATED;
+		d[SMART_ATTR_OFFSET + SMART_ATTR_RAW] = 37;
+		expect("smart_raw attr 5", (int)smart_raw(d, SMART_ID_REALLOCATED), 37);
+		expect("smart_raw absent 197", smart_raw(d, SMART_ID_PENDING) == ULLONG_MAX, 1);
+	}
 	return fails != 0;
 }

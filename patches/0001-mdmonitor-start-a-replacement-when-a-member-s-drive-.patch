@@ -1,6 +1,6 @@
-From ba318f7bd2d0a0385c610a5d896563e6703a02c6 Mon Sep 17 00:00:00 2001
+From d5ae920bf98d31ab416dd72b0c5de81ff661ea71 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 08:42:53 +0900
+Date: Tue, 22 Dec 2026 15:36:42 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
  predicts failure
 
@@ -16,24 +16,27 @@ for ATA drives, failure prediction on the Informational Exceptions log
 page for SCSI drives) and, optionally, the growth of the reallocated,
 pending and uncorrectable sector counts of ATA drives.  Each physical
 drive is read once per interval, 30 minutes by default, however many
-arrays or partitions it holds.  When the array has a free spare large
-enough, and not needed for a missing member first, the member is
-marked want_replacement and ReplacementStarted is reported; otherwise
-FailurePredicted is reported once for that member.
+arrays or partitions it holds, and the reads of one pass are bounded
+in time.  When the array has a free spare large enough, and not needed
+for a missing member first, the member is marked want_replacement and
+ReplacementStarted is reported; otherwise FailurePredicted is reported
+once for that member.  The spares' drives are read too, since md may
+copy to any of them: while one predicts failure, nothing is started.
+Arrays with external metadata are left to mdmon.
 
 A REPLACE line with smart=yes is enough for --monitor --scan to run.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile                |   2 +-
- config.c                |  59 +++-
- man/mdadm.8.in          |  25 +-
- man/mdadm.conf.5.in     |  64 ++++
+ config.c                |  73 +++-
+ man/mdadm.8.in          |  27 +-
+ man/mdadm.conf.5.in     |  75 ++++
  mdadm.h                 |  25 ++
  mdmonitor.c             |  34 +-
- replace.c               | 695 ++++++++++++++++++++++++++++++++++++++++
- tests/07monitor-replace | 126 ++++++++
- 8 files changed, 1025 insertions(+), 5 deletions(-)
+ replace.c               | 817 ++++++++++++++++++++++++++++++++++++++++
+ tests/07monitor-replace | 141 +++++++
+ 8 files changed, 1189 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -51,7 +54,7 @@ index df6ca60b..b0b70892 100644
         super-mbr.o super-gpt.o \
         restripe.o sysfs.o sha1.o mapfile.o crc32.o msg.o xmalloc.o \
 diff --git a/config.c b/config.c
-index 2556ce5a..47a85fe3 100644
+index 2556ce5a..10e5a67d 100644
 --- a/config.c
 +++ b/config.c
 @@ -34,6 +34,7 @@
@@ -80,11 +83,27 @@ index 2556ce5a..47a85fe3 100644
  	[LTEnd]    = NULL
  };
  
-@@ -816,6 +819,51 @@ void monitordelayline(char *line)
+@@ -816,6 +819,65 @@ void monitordelayline(char *line)
  	}
  }
  
 +static struct replace_conf replace_conf = { .interval = -1 };
++
++/*
++ * Digits only: strtoull() reads "-1" as ULLONG_MAX, and says only through
++ * errno that a number was too large.
++ */
++static bool replace_number(const char *s, unsigned long long *val)
++{
++	char *end;
++
++	if (!isdigit((unsigned char)*s))
++		return false;
++	errno = 0;
++	*val = strtoull(s, &end, 10);
++	return !*end && errno != ERANGE;
++}
++
 +static void replaceline(char *line)
 +{
 +	static const char * const limits[] = {
@@ -101,24 +120,22 @@ index 2556ce5a..47a85fe3 100644
 +			continue;
 +		}
 +		if (strncasecmp(w, "interval=", 9) == 0) {
-+			char *end;
-+			long m = strtol(w + 9, &end, 10);
++			unsigned long long m;
 +
 +			/* minutes; 0 reads on every pass */
-+			if (*end || end == w + 9 || m < 0 || m > LONG_MAX / 60)
++			if (!replace_number(w + 9, &m) ||
++			    m > (unsigned long long)LONG_MAX / 60)
 +				pr_err("invalid interval on REPLACE line: %s\n", w);
 +			else
-+				replace_conf.interval = m * 60;
++				replace_conf.interval = (long)m * 60;
 +			continue;
 +		}
 +		for (i = 0; i < 3; i++) {
 +			size_t n = strlen(limits[i]);
-+			char *end;
 +
 +			if (strncasecmp(w, limits[i], n) != 0)
 +				continue;
-+			replace_conf.limit[i] = strtoull(w + n, &end, 10);
-+			if (*end || end == w + n) {
++			if (!replace_number(w + n, &replace_conf.limit[i])) {
 +				pr_err("invalid number on REPLACE line: %s\n", w);
 +				replace_conf.limit[i] = 0;
 +			}
@@ -132,7 +149,7 @@ index 2556ce5a..47a85fe3 100644
  static bool sata_opal_encryption_no_verify;
  void encryption_no_verify_line(char *line)
  {
-@@ -1041,6 +1089,9 @@ void conf_file(FILE *f)
+@@ -1041,6 +1103,9 @@ void conf_file(FILE *f)
  		case MonitorDelay:
  			monitordelayline(line);
  			break;
@@ -142,7 +159,7 @@ index 2556ce5a..47a85fe3 100644
  		case EncryptionNoVerify:
  			encryption_no_verify_line(line);
  			break;
-@@ -1207,6 +1258,12 @@ char *conf_get_homecluster(void)
+@@ -1207,6 +1272,12 @@ char *conf_get_homecluster(void)
  	return home_cluster;
  }
  
@@ -156,10 +173,10 @@ index 2556ce5a..47a85fe3 100644
  {
  	load_conffile();
 diff --git a/man/mdadm.8.in b/man/mdadm.8.in
-index 7b9b87c7..d785a0a7 100644
+index 7b9b87c7..c93875f6 100644
 --- a/man/mdadm.8.in
 +++ b/man/mdadm.8.in
-@@ -2593,6 +2593,27 @@ array, it will report a
+@@ -2593,6 +2593,29 @@ array, it will report a
  message.
  (syslog priority: Warning)
  
@@ -169,8 +186,10 @@ index 7b9b87c7..d785a0a7 100644
 +.B REPLACE
 +line of
 +.BR mdadm.conf ,
-+and there is no spare large enough to copy it to.  The second
-+argument is the member device.  It is reported once for each drive.
++and there is no spare large enough to copy it to, or a spare's drive
++also predicts its failure.  It is also reported for such a spare.  The
++second argument is the member or spare device.  It is reported once for
++each device.
 +(syslog priority: Warning)
 +
 +.TP
@@ -187,7 +206,7 @@ index 7b9b87c7..d785a0a7 100644
  .TP
  .B TestMessage
  An array was found at startup, and the
-@@ -2605,7 +2626,9 @@ Only
+@@ -2605,7 +2628,9 @@ Only
  .B Fail,
  .B FailSpare,
  .B DegradedArray,
@@ -199,10 +218,10 @@ index 7b9b87c7..d785a0a7 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..bc8a4feb 100644
+index a5b3f323..0748c1c4 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,68 @@ metadata.
+@@ -621,6 +621,79 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -232,13 +251,17 @@ index a5b3f323..bc8a4feb 100644
 +.B FailurePredicted
 +event is reported once for each array the drive's members are in, and
 +nothing else is done.  A degraded array's spare goes to the missing
-+member first, so it is not counted.
++member first, so it is not counted.  The spares' drives are read too: a
++spare that predicts its own failure is reported with
++.BR FailurePredicted ,
++and while there is one no replacement is started, as the kernel could
++pick it.
 +
 +NVMe drives are not read: they do not answer these commands through
-+SG_IO.  A drive that has no
-+.I /sys/block/*/device/wwid
-+cannot be told from another drive later found under the same name, so
-+its baseline is kept.
++SG_IO.  Reading a drive that has spun down spins it up; the interval
++below sets how often that can happen.  The reads of one pass of the
++monitor are given 20 seconds in all, and a drive left over is read on
++the next pass.
 +
 +With a
 +.B REPLACE
@@ -264,14 +287,21 @@ index a5b3f323..bc8a4feb 100644
 +since the monitor first read it.  The first reading is the baseline,
 +so a single
 +.B \-\-oneshot
-+pass never applies these.  When a different drive appears under the
-+same name, the baseline is taken again.
++pass never applies these.  A counter the drive starts to report later
++gets its baseline then.  When a different drive appears under the same
++name, the baselines are taken again.  A drive that has no
++.I /sys/block/*/device/wwid
++cannot be told from another drive later found under the same name, so
++its counters are not compared at all.
++.PP
++The monitor keeps the baselines and what it has reported in its memory
++only.  A restarted monitor takes new baselines.
 +.RE
 +
  .TP
  .B PROBING
  The
-@@ -766,6 +828,8 @@ sync_speed_max=1000000
+@@ -766,6 +839,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -419,10 +449,10 @@ index 4a709862..04f230c9 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..1823ee32
+index 00000000..84c99c1f
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,695 @@
+@@ -0,0 +1,817 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -434,9 +464,13 @@ index 00000000..1823ee32
 + * the member is marked want_replacement so md copies it to the spare
 + * while it can still be read; without a spare the prediction is only
 + * reported.
++ *
++ * Everything here lives in the monitor's memory and starts again when
++ * the monitor does.
 + */
 +
 +#include "mdadm.h"
++#include "mapfile.h"
 +#include "xmalloc.h"
 +
 +#include <limits.h>
@@ -444,10 +478,15 @@ index 00000000..1823ee32
 +#include <scsi/sg.h>
 +#include <scsi/scsi.h>
 +
-+#define RPL_SG_TIMEOUT_MS	(30000)
++/* one SCSI command; a sleeping or failing disk should not hold a pass */
++#define RPL_SG_TIMEOUT_MS	(5000)
++/* time all SMART reads of one monitor pass may take together */
++#define RPL_PASS_BUDGET_MS	(20000)
 +#define RPL_SENSE_LEN		(32)
 +#define RPL_SECTOR		(512)
 +#define RPL_IDENT_LEN		(256)
++/* every flag state_show() can print, with commas and newline: 113 bytes */
++#define RPL_STATE_LEN		(128)
 +
 +/*
 + * The command layouts below follow smartmontools (atacmds.cpp,
@@ -544,7 +583,8 @@ index 00000000..1823ee32
 +struct rpl_drive {
 +	char name[NAME_MAX];
 +	char ident[RPL_IDENT_LEN];
-+	bool have_base;
++	/* each attribute's baseline, from the first reading that had it */
++	bool have_base[RPL_NR_ATTRS];
 +	unsigned long long base[RPL_NR_ATTRS];
 +	unsigned int pass;
 +	/* CLOCK_MONOTONIC seconds of the last reading */
@@ -559,7 +599,7 @@ index 00000000..1823ee32
 +	char devnm[MD_NAME_MAX];
 +	dev_t marked[MAX_DISKS];
 +	int nr_marked;
-+	/* members whose prediction has been reported without a spare */
++	/* members and spares whose prediction has been reported */
 +	dev_t reported[MAX_DISKS];
 +	int nr_reported;
 +	struct rpl_array *next;
@@ -568,12 +608,40 @@ index 00000000..1823ee32
 +static struct rpl_drive *rpl_drives;
 +static struct rpl_array *rpl_arrays;
 +static unsigned int rpl_pass = 1;
++static long long rpl_pass_start;
++
++typedef void (*rpl_event_fn)(enum replace_event ev, const char *why,
++			     const char *dev);
++
++static long long rpl_now_ms(void)
++{
++	struct timespec ts;
++
++	/* the wall clock can be stepped; intervals should not be */
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static time_t rpl_now(void)
++{
++	return (time_t)(rpl_now_ms() / 1000);
++}
++
++/* what is left of this pass's time for SMART reads, in ms */
++static long long rpl_budget(void)
++{
++	return RPL_PASS_BUDGET_MS - (rpl_now_ms() - rpl_pass_start);
++}
 +
 +static int rpl_sg_io(int fd, unsigned char *cdb, unsigned char cdb_len, int dir,
-+		     void *buf, unsigned int len, unsigned char *sense)
++		     void *buf, unsigned int len, unsigned char *sense,
++		     int *resid)
 +{
 +	sg_io_hdr_t sg = {0};
++	long long left = rpl_budget();
 +
++	if (left <= 0)
++		return -1;
 +	sg.interface_id = 'S';
 +	sg.cmd_len = cdb_len;
 +	sg.cmdp = cdb;
@@ -582,10 +650,13 @@ index 00000000..1823ee32
 +	sg.dxfer_direction = dir;
 +	sg.dxfer_len = len;
 +	sg.dxferp = buf;
-+	sg.timeout = RPL_SG_TIMEOUT_MS;
++	sg.timeout = (unsigned int)(left < RPL_SG_TIMEOUT_MS ?
++				    left : RPL_SG_TIMEOUT_MS);
 +
 +	if (ioctl(fd, SG_IO, &sg) < 0 || sg.host_status)
 +		return -1;
++	if (resid)
++		*resid = sg.resid;
 +	/* CHECK CONDITION is how CK_COND hands back the ATA registers */
 +	if (sg.masked_status == CHECK_CONDITION && sg.sb_len_wr)
 +		return 1;
@@ -594,10 +665,22 @@ index 00000000..1823ee32
 +	return 0;
 +}
 +
++/* the last byte makes the sum of all 512 zero (smartmontools checksum()) */
++static bool smart_checksum_ok(const unsigned char *data)
++{
++	unsigned char sum = 0;
++	int i;
++
++	for (i = 0; i < RPL_SECTOR; i++)
++		sum = (unsigned char)(sum + data[i]);
++	return sum == 0;
++}
++
 +static int ata_smart_read_data(int fd, unsigned char *data)
 +{
 +	unsigned char cdb[16] = {0};
 +	unsigned char sense[RPL_SENSE_LEN] = {0};
++	int resid = -1;
 +
 +	cdb[0] = ATA_PASS_THROUGH_16;
 +	cdb[1] = ATA_PROT_PIO_DATA_IN << 1;
@@ -608,8 +691,11 @@ index 00000000..1823ee32
 +	cdb[12] = ATA_SMART_LBA_HIGH;
 +	cdb[14] = ATA_CMD_SMART;
 +
-+	return rpl_sg_io(fd, cdb, sizeof(cdb), SG_DXFER_FROM_DEV,
-+			 data, RPL_SECTOR, sense) == 0 ? 0 : -1;
++	memset(data, 0, RPL_SECTOR);
++	if (rpl_sg_io(fd, cdb, sizeof(cdb), SG_DXFER_FROM_DEV,
++		      data, RPL_SECTOR, sense, &resid) != 0 || resid != 0)
++		return -1;
++	return smart_checksum_ok(data) ? 0 : -1;
 +}
 +
 +/*
@@ -657,7 +743,8 @@ index 00000000..1823ee32
 +	cdb[12] = ATA_SMART_LBA_HIGH;
 +	cdb[14] = ATA_CMD_SMART;
 +
-+	if (rpl_sg_io(fd, cdb, sizeof(cdb), SG_DXFER_NONE, NULL, 0, sense) != 1)
++	if (rpl_sg_io(fd, cdb, sizeof(cdb), SG_DXFER_NONE, NULL, 0, sense,
++		      NULL) != 1)
 +		return -1;
 +	return ata_status_from_sense(sense);
 +}
@@ -681,7 +768,7 @@ index 00000000..1823ee32
 +	cdb[8] = sizeof(buf);
 +
 +	if (rpl_sg_io(fd, cdb, sizeof(cdb), SG_DXFER_FROM_DEV, buf,
-+		      sizeof(buf), sense) != 0)
++		      sizeof(buf), sense, NULL) != 0)
 +		return -1;
 +	return ie_page_failing(buf);
 +}
@@ -799,17 +886,16 @@ index 00000000..1823ee32
 +					      rc->interval;
 +	unsigned char data[RPL_SECTOR];
 +	char path[PATH_MAX];
-+	struct timespec ts;
-+	time_t now;
++	time_t now = rpl_now();
 +	int fd, i, failing = -1;
 +	bool ata;
 +
-+	/* the wall clock can be stepped; the interval should not be */
-+	clock_gettime(CLOCK_MONOTONIC, &ts);
-+	now = ts.tv_sec;
 +	/* once per pass however many members share the disk */
 +	if (drv->pass == rpl_pass ||
 +	    (drv->pass && now - drv->checked < interval))
++		return drv->why;
++	/* out of time for this pass: the disk is read on a later one */
++	if (rpl_budget() <= 0)
 +		return drv->why;
 +	drv->pass = rpl_pass;
 +	drv->checked = now;
@@ -834,7 +920,12 @@ index 00000000..1823ee32
 +		drv->why = "drive predicts failure";
 +		goto out;
 +	}
-+	if (!ata || ata_smart_read_data(fd, data) < 0)
++	/*
++	 * Without a wwid a different disk under the same name cannot be
++	 * told apart, and its counters would be compared with the old
++	 * disk's; such a drive gets no baseline.
++	 */
++	if (!ata || !drv->ident[0] || ata_smart_read_data(fd, data) < 0)
 +		goto out;
 +
 +	for (i = 0; i < RPL_NR_ATTRS; i++) {
@@ -842,15 +933,15 @@ index 00000000..1823ee32
 +
 +		if (raw == ULLONG_MAX)
 +			continue;
-+		if (!drv->have_base) {
++		if (!drv->have_base[i]) {
 +			drv->base[i] = raw;
++			drv->have_base[i] = true;
 +			continue;
 +		}
 +		if (rc->limit[i] && raw > drv->base[i] &&
 +		    raw - drv->base[i] >= rc->limit[i])
 +			drv->why = why[i];
 +	}
-+	drv->have_base = true;
 +out:
 +	close(fd);
 +	return drv->why;
@@ -859,8 +950,7 @@ index 00000000..1823ee32
 +static bool member_state(struct mdinfo *sra, struct mdinfo *dev,
 +			 const char *word)
 +{
-+	char buf[SYSFS_MAX_BUF_SIZE];
-+
++	char buf[RPL_STATE_LEN];
 +	char *w, *save = NULL;
 +
 +	if (sysfs_get_str(sra, dev, "state", buf, sizeof(buf)) <= 0)
@@ -878,12 +968,26 @@ index 00000000..1823ee32
 +		       (unsigned int)dev->disk.minor);
 +}
 +
-+/* the array's UUID, read from the superblock of one of its members */
-+static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
++static struct mdinfo *find_member(struct mdinfo *sra, dev_t devid)
++{
++	struct mdinfo *dev;
++
++	for (dev = sra->devs; dev; dev = dev->next)
++		if (member_devid(dev) == devid)
++			return dev;
++	return NULL;
++}
++
++/*
++ * The array's UUID and the device's number in it, read from the
++ * device's superblock.
++ */
++static bool member_super(char *devnm, dev_t devid, int uuid[4], int *number)
 +{
 +	struct supertype *st;
-+	struct mdinfo *dev;
++	struct mdinfo info;
 +	bool found = false;
++	char nm[32];
 +	int fd;
 +
 +	fd = open_dev(devnm);
@@ -893,25 +997,42 @@ index 00000000..1823ee32
 +	close(fd);
 +	if (!st)
 +		return false;
-+	for (dev = sra->devs; dev && !found; dev = dev->next) {
-+		char nm[32];
-+		int dfd;
-+
-+		if (dev->disk.state & (1 << MD_DISK_FAULTY))
-+			continue;
-+		snprintf(nm, sizeof(nm), "%d:%d", dev->disk.major,
-+			 dev->disk.minor);
-+		dfd = dev_open(nm, O_RDONLY);
-+		if (dfd < 0)
-+			continue;
-+		if (st->ss->load_super(st, dfd, NULL) == 0) {
-+			st->ss->uuid_from_super(st, uuid);
++	snprintf(nm, sizeof(nm), "%u:%u", major(devid), minor(devid));
++	fd = dev_open(nm, O_RDONLY);
++	if (fd >= 0) {
++		if (st->ss->load_super(st, fd, NULL) == 0) {
++			st->ss->getinfo_super(st, &info, NULL);
++			memcpy(uuid, info.uuid, sizeof(info.uuid));
++			if (number)
++				*number = info.disk.number;
 +			st->ss->free_super(st);
 +			found = true;
 +		}
-+		close(dfd);
++		close(fd);
 +	}
 +	free(st);
++	return found;
++}
++
++/*
++ * The array's UUID.  The map file has it without touching a disk; only
++ * an array mdadm did not start is read from a member's superblock.
++ */
++static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
++{
++	struct map_ent *map = NULL, *mp;
++	struct mdinfo *dev;
++	bool found = false;
++
++	mp = map_by_devnm(&map, devnm);
++	if (mp) {
++		memcpy(uuid, mp->uuid, sizeof(mp->uuid));
++		found = true;
++	}
++	map_free(map);
++	for (dev = sra->devs; dev && !found; dev = dev->next)
++		if (!(dev->disk.state & (1 << MD_DISK_FAULTY)))
++			found = member_super(devnm, member_devid(dev), uuid, NULL);
 +	return found;
 +}
 +
@@ -954,6 +1075,7 @@ index 00000000..1823ee32
 +void replace_new_pass(void)
 +{
 +	rpl_pass++;
++	rpl_pass_start = rpl_now_ms();
 +}
 +
 +/**
@@ -974,39 +1096,25 @@ index 00000000..1823ee32
 +	}
 +}
 +
-+static bool was_marked(struct rpl_array *arr, dev_t devid)
++static bool in_list(dev_t *list, int nr, dev_t devid)
 +{
 +	int i;
 +
-+	for (i = 0; i < arr->nr_marked; i++)
-+		if (arr->marked[i] == devid)
++	for (i = 0; i < nr; i++)
++		if (list[i] == devid)
 +			return true;
 +	return false;
 +}
 +
-+static bool was_reported(struct rpl_array *arr, dev_t devid)
-+{
-+	int i;
-+
-+	for (i = 0; i < arr->nr_reported; i++)
-+		if (arr->reported[i] == devid)
-+			return true;
-+	return false;
-+}
-+
-+/* drop the devices in @list that are no longer working members */
++/* drop the devices in @list that are no longer in the array or are faulty */
 +static void prune_list(struct mdinfo *sra, dev_t *list, int *nr)
 +{
 +	int i = 0;
 +
 +	while (i < *nr) {
-+		struct mdinfo *dev;
++		struct mdinfo *dev = find_member(sra, list[i]);
 +
-+		for (dev = sra->devs; dev; dev = dev->next)
-+			if (member_devid(dev) == list[i] &&
-+			    !(dev->disk.state & (1 << MD_DISK_FAULTY)))
-+				break;
-+		if (dev) {
++		if (dev && !(dev->disk.state & (1 << MD_DISK_FAULTY))) {
 +			i++;
 +			continue;
 +		}
@@ -1014,11 +1122,39 @@ index 00000000..1823ee32
 +	}
 +}
 +
-+/* forget members marked earlier that are no longer in the array */
-+static void prune_marked(struct rpl_array *arr, struct mdinfo *sra)
++/* a device with no slot that md could rebuild or replace a member onto */
++static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
 +{
-+	prune_list(sra, arr->marked, &arr->nr_marked);
-+	prune_list(sra, arr->reported, &arr->nr_reported);
++	return dev->disk.raid_disk < 0 &&
++	       !(dev->disk.state & (1 << MD_DISK_FAULTY)) &&
++	       !member_state(sra, dev, "journal") &&
++	       (!dev->component_size || !sra->component_size ||
++		dev->component_size >= sra->component_size);
++}
++
++
++/* the drive under @dev predicts failure */
++static const char *dev_failing(struct mdinfo *dev, const struct replace_conf *rc)
++{
++	char disk[NAME_MAX];
++
++	if (!rc->smart ||
++	    !whole_disk_name(member_devid(dev), disk, sizeof(disk)))
++		return NULL;
++	return predict_failure(rpl_drive(disk), rc);
++}
++
++static void report_once(struct rpl_array *arr, struct mdinfo *dev,
++			const char *why, rpl_event_fn event)
++{
++	char disc[NAME_MAX + 6];
++
++	if (in_list(arr->reported, arr->nr_reported, member_devid(dev)) ||
++	    arr->nr_reported >= MAX_DISKS)
++		return;
++	arr->reported[arr->nr_reported++] = member_devid(dev);
++	snprintf(disc, sizeof(disc), "/dev/%s", dev->sys_name + 4);
++	event(REPLACE_PREDICTED, why, disc);
 +}
 +
 +/**
@@ -1027,14 +1163,14 @@ index 00000000..1823ee32
 + * @event: called for each prediction or action, with a description and
 + *	   the member's device node.
 + */
-+void replace_check(char *devnm,
-+		   void (*event)(enum replace_event ev, const char *why,
-+				 const char *dev))
++void replace_check(char *devnm, rpl_event_fn event)
 +{
 +	const struct replace_conf *rc = conf_get_replace();
 +	struct mdinfo *sra, *dev;
 +	struct rpl_array *arr;
 +	char disc[NAME_MAX + 6];
++	char *has_repl = NULL;
++	bool spare_bad = false;
 +	int uuid[4];
 +	int free_spares = 0;
 +	int members = 0;
@@ -1043,87 +1179,103 @@ index 00000000..1823ee32
 +		return;
 +
 +	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
-+			 GET_SIZE | GET_COMPONENT);
++			 GET_SIZE | GET_COMPONENT | GET_VERSION);
 +	if (!sra)
 +		return;
-+	/* only levels that md can rebuild a member for */
-+	if (sra->array.level <= 0 || !array_uuid(devnm, sra, uuid)) {
++	/*
++	 * Only levels md can rebuild a member for, and only native
++	 * metadata: with external metadata mdmon owns the members' state.
++	 */
++	if (sra->array.level <= 0 || sra->array.major_version < 0 ||
++	    sra->array.raid_disks <= 0 || sra->array.raid_disks > MAX_DISKS ||
++	    !array_uuid(devnm, sra, uuid)) {
 +		sysfs_free(sra);
 +		return;
 +	}
 +	arr = rpl_array(devnm, uuid);
-+	prune_marked(arr, sra);
++	prune_list(sra, arr->marked, &arr->nr_marked);
++	prune_list(sra, arr->reported, &arr->nr_reported);
 +
 +	/*
-+	 * A spare is a device with no slot that is not faulty, is not a
-+	 * journal, and is large enough to take a member's place.
++	 * A spare whose own drive predicts failure is not counted, and
++	 * while there is one nothing is replaced: md might pick it.
 +	 */
-+	for (dev = sra->devs; dev; dev = dev->next)
-+		if (dev->disk.raid_disk < 0 &&
-+		    !(dev->disk.state & (1 << MD_DISK_FAULTY)) &&
-+		    !member_state(sra, dev, "journal") &&
-+		    (!dev->component_size || !sra->component_size ||
-+		     dev->component_size >= sra->component_size)) {
-+			free_spares++;
++	for (dev = sra->devs; dev; dev = dev->next) {
++		const char *why;
++
++		if (!is_spare(sra, dev))
++			continue;
++		why = dev_failing(dev, rc);
++		if (why) {
++			spare_bad = true;
++			report_once(arr, dev, why, event);
++			continue;
 +		}
++		free_spares++;
++	}
 +
 +	/*
 +	 * md copies to one spare per member marked, so mark no more members
 +	 * than there are spares not already claimed; the rest wait for a
-+	 * later pass.  An empty slot takes a spare before any replacement
++	 * later pass.  A member whose replacement is already attached has
++	 * its spare.  An empty slot takes a spare before any replacement
 +	 * does (raid5_add_disk() fills a missing slot before it looks
 +	 * for a member that wants replacing), so count those as claimed too.
 +	 */
++	has_repl = xcalloc((size_t)sra->array.raid_disks, 1);
++	for (dev = sra->devs; dev; dev = dev->next)
++		if (dev->disk.raid_disk >= 0 &&
++		    dev->disk.raid_disk < sra->array.raid_disks &&
++		    !(dev->disk.state & (1 << MD_DISK_FAULTY)) &&
++		    member_state(sra, dev, "replacement"))
++			has_repl[dev->disk.raid_disk] = 1;
 +	for (dev = sra->devs; dev; dev = dev->next) {
 +		if (dev->disk.raid_disk < 0 ||
++		    dev->disk.raid_disk >= sra->array.raid_disks ||
 +		    (dev->disk.state & (1 << MD_DISK_FAULTY)) ||
 +		    member_state(sra, dev, "replacement"))
 +			continue;
 +		members++;
-+		if (member_state(sra, dev, "want_replacement"))
++		if (!has_repl[dev->disk.raid_disk] &&
++		    member_state(sra, dev, "want_replacement"))
 +			free_spares--;
 +	}
 +	if (sra->array.raid_disks > members)
 +		free_spares -= sra->array.raid_disks - members;
++	if (spare_bad)
++		free_spares = 0;
 +
 +	for (dev = sra->devs; dev; dev = dev->next) {
-+		int slot = dev->disk.raid_disk;
-+		char disk[NAME_MAX];
-+		struct rpl_drive *drv;
 +		const char *why;
 +
-+		if (slot < 0 || slot >= MAX_DISKS ||
++		if (dev->disk.raid_disk < 0 ||
 +		    !(dev->disk.state & (1 << MD_DISK_SYNC)) ||
 +		    (dev->disk.state & (1 << MD_DISK_FAULTY)))
 +			continue;
-+
-+		if (!whole_disk_name(member_devid(dev), disk, sizeof(disk)))
-+			continue;
-+		drv = rpl_drive(disk);
-+		why = predict_failure(drv, rc);
-+		if (!why || was_marked(arr, member_devid(dev)) ||
++		why = dev_failing(dev, rc);
++		if (!why || in_list(arr->marked, arr->nr_marked, member_devid(dev)) ||
 +		    member_state(sra, dev, "want_replacement"))
 +			continue;
 +		snprintf(disc, sizeof(disc), "/dev/%s", dev->sys_name + 4);
-+		if (free_spares > 0 &&
++		if (free_spares > 0 && arr->nr_marked < MAX_DISKS &&
 +		    sysfs_set_str(sra, dev, "state", "want_replacement") == 0) {
 +			arr->marked[arr->nr_marked++] = member_devid(dev);
 +			free_spares--;
 +			event(REPLACE_STARTED, why, disc);
-+		} else if (!was_reported(arr, member_devid(dev))) {
-+			arr->reported[arr->nr_reported++] = member_devid(dev);
-+			event(REPLACE_PREDICTED, why, disc);
++		} else {
++			report_once(arr, dev, why, event);
 +		}
 +	}
 +
++	free(has_repl);
 +	sysfs_free(sra);
 +}
 diff --git a/tests/07monitor-replace b/tests/07monitor-replace
 new file mode 100644
-index 00000000..bbf7e4af
+index 00000000..e7d047e8
 --- /dev/null
 +++ b/tests/07monitor-replace
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,141 @@
 +# The REPLACE line: the monitor starts a replacement for a member whose
 +# drive predicts its failure.  scsi_debug reports a predicted
 +# failure through the Informational Exceptions log page once the TEST
@@ -1147,6 +1299,14 @@ index 00000000..bbf7e4af
 +s0=/dev/$1 s1=/dev/$2 s2=/dev/$3 s3=/dev/$4
 +command -v sdparm >/dev/null || { rmmod scsi_debug; skip "sdparm is not installed"; }
 +
++
++# scsi_debug's IE mode page is one for all its disks, so a spare on it
++# predicts failure with the members.  A loop device does not answer the
++# SCSI commands and stands in for a healthy spare.
++lofile=$targetdir/replace-spare.img
++truncate -s 80M $lofile
++lo=$(losetup -f --show $lofile) || { rmmod scsi_debug; skip "no loop device"; }
++dl=${lo#/dev/}
 +
 +events=$targetdir/replace-events
 +prog=$targetdir/replace-prog
@@ -1175,7 +1335,7 @@ index 00000000..bbf7e4af
 +wait_event() {
 +	local i
 +	for i in $(seq 30); do
-+		grep -q "^$1 " $events && return 0
++		grep -qE "^$1( |$)" $events && return 0
 +		sleep 1
 +	done
 +	cat $events $targetdir/replace-monitor
@@ -1188,7 +1348,7 @@ index 00000000..bbf7e4af
 +
 +# Predicted failure: the member is copied to the spare before it fails.
 +mdadm -CR $md0 -l5 -n3 --assume-clean $s0 $s1 $s2
-+mdadm $md0 --add $s3
++mdadm $md0 --add $lo
 +start_monitor "REPLACE smart=yes interval=0"
 +sleep 3
 +grep -q ReplacementStarted $events && die "replacement started on a healthy array"
@@ -1202,12 +1362,12 @@ index 00000000..bbf7e4af
 +case $slot in [0-2]) ;; *) die "event names $f, not a member (slot $slot)";; esac
 +check wait
 +sleep 1
-+[ "$(role $d3)" = $slot ] || die "spare did not take slot $slot (slot $(role $d3))"
++[ "$(role $dl)" = $slot ] || die "spare did not take slot $slot (slot $(role $dl))"
 +grep -q faulty /sys/block/md0/md/dev-$f/state || die "$f was not retired"
 +stop_monitor
 +sdparm -q --set=TEST=0,MRIE=0 $s1
 +mdadm -S $md0
-+mdadm --zero-superblock $s0 $s1 $s2 $s3
++mdadm --zero-superblock $s0 $s1 $s2 $lo
 +
 +# No spare: the prediction is reported once for each drive, nothing is
 +# started.
@@ -1219,6 +1379,11 @@ index 00000000..bbf7e4af
 +grep -q ReplacementStarted $events && die "replacement started without a spare"
 +[ -z "$(awk '$1 == "FailurePredicted" { print $3 }' $events | sort | uniq -d)" ] ||
 +	die "FailurePredicted repeated for a drive"
++# A spare that predicts failure itself is reported, and is not used.
++mdadm $md0 --add $s3
++wait_event "FailurePredicted [^ ]+ $s3"
++sleep 3
++grep -q ReplacementStarted $events && die "replacement started onto a failing spare"
 +stop_monitor
 +# With only a REPLACE line, --scan still monitors.
 +echo "REPLACE smart=yes" > $conf
@@ -1227,7 +1392,7 @@ index 00000000..bbf7e4af
 +grep -q "not monitoring" $targetdir/replace-monitor && die "--scan ignored the REPLACE line"
 +sdparm -q --set=TEST=0,MRIE=0 $s1
 +mdadm -S $md0
-+mdadm --zero-superblock $s0 $s1 $s2
++mdadm --zero-superblock $s0 $s1 $s2 $s3
 +
 +# Without a REPLACE line nothing is started.
 +mdadm -S $md0
@@ -1243,6 +1408,8 @@ index 00000000..bbf7e4af
 +
 +mdadm -S $md0
 +mdadm --zero-superblock $s0 $s1 $s2 $s3
++losetup -d $lo
++rm -f $lofile
 +# udev may still hold the disks open after the array is stopped.
 +udevadm settle
 +for i in $(seq 10); do
