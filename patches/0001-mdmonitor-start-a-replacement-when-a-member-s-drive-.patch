@@ -1,4 +1,4 @@
-From bcbeb63a6ec779d77e1f15423bbb444cb243074b Mon Sep 17 00:00:00 2001
+From 4d3944fd3bbd0ec6df529f9e0a7ce8b274d281bd Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -19,13 +19,17 @@ drive is read once per interval, 30 minutes by default, however many
 arrays or partitions it holds, and the reads of one pass are bounded in
 time; an ATA drive in standby is left asleep, and a drive that does not
 answer is asked again only after a growing delay, since each try can
-cost an error-handler reset.  When the array has a free
+cost an error-handler reset.  The drives of all arrays are read as one
+list before any array is acted on, starting one further along it each
+pass.  When the array has a free
 spare large enough, and not needed for a missing member first, the
 member is marked want_replacement and ReplacementStarted is reported;
 otherwise FailurePredicted is reported once for that member.  The spares'
 drives are read too, since md may copy to any of them: while one
 predicts failure, nothing is started.  Arrays with external metadata are
-left to mdmon.
+left to mdmon.  A drive whose prediction cannot be read is reported
+once (SmartUnreadable), and a wwid that several disks report is not
+used to tell them apart (DuplicateWwid).
 
 A REPLACE line with smart=yes is enough for --monitor --scan to run.
 With --oneshot nothing is marked; predictions are only reported.
@@ -33,14 +37,14 @@ With --oneshot nothing is marked; predictions are only reported.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile                |    2 +-
- config.c                |   77 ++-
- man/mdadm.8.in          |   36 +-
- man/mdadm.conf.5.in     |  102 ++++
- mdadm.h                 |   26 +
- mdmonitor.c             |   38 +-
- replace.c               | 1184 +++++++++++++++++++++++++++++++++++++++
- tests/07monitor-replace |  164 ++++++
- 8 files changed, 1624 insertions(+), 5 deletions(-)
+ config.c                |   76 +-
+ man/mdadm.8.in          |   47 +-
+ man/mdadm.conf.5.in     |  123 ++++
+ mdadm.h                 |   29 +
+ mdmonitor.c             |   63 +-
+ replace.c               | 1459 +++++++++++++++++++++++++++++++++++++++
+ tests/07monitor-replace |  167 +++++
+ 8 files changed, 1961 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -58,7 +62,7 @@ index df6ca60b..b0b70892 100644
         super-mbr.o super-gpt.o \
         restripe.o sysfs.o sha1.o mapfile.o crc32.o msg.o xmalloc.o \
 diff --git a/config.c b/config.c
-index 2556ce5a..3cb073a2 100644
+index 2556ce5a..2687cc46 100644
 --- a/config.c
 +++ b/config.c
 @@ -34,6 +34,7 @@
@@ -87,7 +91,7 @@ index 2556ce5a..3cb073a2 100644
  	[LTEnd]    = NULL
  };
  
-@@ -816,6 +819,69 @@ void monitordelayline(char *line)
+@@ -816,6 +819,68 @@ void monitordelayline(char *line)
  	}
  }
  
@@ -126,9 +130,8 @@ index 2556ce5a..3cb073a2 100644
 +		if (strncasecmp(w, "interval=", 9) == 0) {
 +			unsigned long long m;
 +
-+			/* minutes; 0 reads on every pass */
-+			if (!replace_number(w + 9, &m) ||
-+			    m > (unsigned long long)LONG_MAX / 60)
++			/* minutes, up to a week; 0 reads on every pass */
++			if (!replace_number(w + 9, &m) || m > 7 * 24 * 60)
 +				pr_err("invalid interval on REPLACE line: %s\n", w);
 +			else
 +				replace_conf.interval = (long)m * 60;
@@ -157,7 +160,7 @@ index 2556ce5a..3cb073a2 100644
  static bool sata_opal_encryption_no_verify;
  void encryption_no_verify_line(char *line)
  {
-@@ -1041,6 +1107,9 @@ void conf_file(FILE *f)
+@@ -1041,6 +1106,9 @@ void conf_file(FILE *f)
  		case MonitorDelay:
  			monitordelayline(line);
  			break;
@@ -167,7 +170,7 @@ index 2556ce5a..3cb073a2 100644
  		case EncryptionNoVerify:
  			encryption_no_verify_line(line);
  			break;
-@@ -1207,6 +1276,12 @@ char *conf_get_homecluster(void)
+@@ -1207,6 +1275,12 @@ char *conf_get_homecluster(void)
  	return home_cluster;
  }
  
@@ -181,10 +184,10 @@ index 2556ce5a..3cb073a2 100644
  {
  	load_conffile();
 diff --git a/man/mdadm.8.in b/man/mdadm.8.in
-index 7b9b87c7..34909108 100644
+index 7b9b87c7..bc8c80f7 100644
 --- a/man/mdadm.8.in
 +++ b/man/mdadm.8.in
-@@ -2593,6 +2593,37 @@ array, it will report a
+@@ -2593,6 +2593,48 @@ array, it will report a
  message.
  (syslog priority: Warning)
  
@@ -215,14 +218,25 @@ index 7b9b87c7..34909108 100644
 +.B DuplicateWwid
 +More than one disk reports the same wwid, so the
 +.B REPLACE
-+line does not use it to tell them apart.  The second argument is one
-+of the disks.  It is reported once for each wwid.
++line does not use it to tell them apart.  The second argument is a
++disk of the array that reports it; the paths of a dm-multipath device
++are not counted.  It is reported once for each wwid.
++(syslog priority: Warning)
++
++.TP
++.B SmartUnreadable
++The failure prediction of a drive in an array cannot be read: it
++answers neither the ATA SMART RETURN STATUS nor the SCSI Informational
++Exceptions log page, or its own status cannot be read.  With
++.BR \-\-oneshot ,
++also a drive that the single pass did not read, with the reason.  The
++second argument is the drive.  It is reported once for each drive.
 +(syslog priority: Warning)
 +
  .TP
  .B TestMessage
  An array was found at startup, and the
-@@ -2605,7 +2636,10 @@ Only
+@@ -2605,7 +2647,10 @@ Only
  .B Fail,
  .B FailSpare,
  .B DegradedArray,
@@ -235,10 +249,10 @@ index 7b9b87c7..34909108 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..97decc73 100644
+index a5b3f323..97b91397 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,106 @@ metadata.
+@@ -621,6 +621,127 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -279,31 +293,55 @@ index a5b3f323..97decc73 100644
 +NVMe drives are not read: they do not answer these commands through
 +SG_IO.  An ATA drive that has spun down, as spares often have, is
 +asked with CHECK POWER MODE first and left asleep; it is read on a
-+later pass once it is spinning.  A SCSI drive is read as it is.  Each
-+command is given 30 seconds, and a pass of the monitor starts no
-+command once 30 seconds of its 60 have gone; the drive is read on the
-+next pass, and the next pass starts with another drive.  These bound
-+when a command is sent, not how long the kernel spends recovering a
-+drive that does not answer: its error handling, with the resets it
-+issues, can take longer and holds up the whole pass.  So a drive that
-+does not answer keeps its last result and is not asked again for one
-+interval (at least a minute), then for twice as long each time, up to
-+a day.  An ATA drive
-+that has not answered twice is asked through the SCSI log page
-+instead.  A drive that answers but whose result cannot be read keeps
-+its last result too.  A command that ends with UNIT ATTENTION or BUSY
-+is sent once more.
++later pass once it is spinning.  A SCSI drive is read as it is, and a
++drive that has no Informational Exceptions log page is asked through
++ATA PASS-THROUGH even when the kernel does not list it as ATA.  The
++counters are only read when one of the limits below is set.
 +
-+When more than one disk reports the same wwid, as some USB enclosures
-+do, the wwid is not used to tell any of them apart, and a
++The drives of all monitored arrays are read first, as one list, each
++pass starting one further along it.  Each command is given 30 seconds,
++and a pass of the monitor starts no command once 30 seconds of its 60
++have gone; the drive is read on a later pass.  These bound when a
++command is sent, not how long the kernel spends recovering a drive
++that does not answer: its error handling, with the resets it issues,
++can take longer and holds up the whole pass.  So a drive that does not
++answer, or answers too slowly to have its counters read in the pass,
++keeps its last result and is not asked again for one interval (at
++least a minute), then for twice as long each time, up to a day.  An
++ATA drive that has not answered twice is asked through the SCSI log
++page instead, and through ATA again once an interval.  A drive that
++answers but whose result cannot be read keeps its last result, and so
++does an ATA drive whose own status cannot be read while its SCSI log
++page reports nothing.  A command that ends with UNIT ATTENTION or BUSY
++is sent once more, and an ATA command the drive aborts is not taken
++as an answer.
++
++A drive whose prediction cannot be read at all, because it answers
++neither command, is reported once with
++.BR SmartUnreadable .
++
++A drive is told from another one later found under the same name by
++its wwid
++.RI ( /sys/block/*/device/wwid ,
++or
++.I /sys/block/*/wwid
++for NVMe), else by the serial number on its Unit Serial Number VPD
++page, else only by the kernel's sequence number of the disk
++.RI ( diskseq ),
++which changes when a new device appears.  When it cannot be read for
++a moment, the drive is taken to be the one it was.  When more than one
++disk reports the same wwid, as some USB enclosures do, the wwid is not
++used to tell any of them apart, and a
 +.B DuplicateWwid
-+event is reported once for each such wwid.
++event is reported once for each such wwid on a disk of a monitored
++array.  The paths of a dm-multipath device are not counted.
 +
 +With
 +.BR \-\-oneshot ,
-+nothing is marked: a drive that predicts
-+failure is only reported with
-+.BR FailurePredicted .
++nothing is marked: a drive that predicts failure is only reported with
++.BR FailurePredicted ,
++and a drive the single pass did not read with
++.BR SmartUnreadable .
 +
 +With a
 +.B REPLACE
@@ -316,7 +354,7 @@ index a5b3f323..97decc73 100644
 +.BI interval= M
 +Read the drives at most every
 +.I M
-+minutes.  The default is 30;
++minutes, at most a week.  The default is 30;
 +.B 0
 +reads them on every pass of the monitor.
 +.TP
@@ -331,12 +369,9 @@ index a5b3f323..97decc73 100644
 +.B \-\-oneshot
 +pass never applies these.  A counter the drive starts to report later
 +gets its baseline then.  When a different drive appears under the same
-+name, the baselines are taken again.  A drive that has no
-+.I /sys/block/*/device/wwid
-+(or, for NVMe,
-+.IR /sys/block/*/wwid )
-+cannot be told from another drive later found under the same name, so
-+its counters are not compared at all.
++name, the baselines are taken again.  A drive with neither a wwid of
++its own nor a serial number cannot be told from another drive later
++found under the same name, so its counters are not compared at all.
 +.PP
 +The monitor keeps the baselines and what it has reported in its memory
 +only.  A restarted monitor takes new baselines.
@@ -345,7 +380,7 @@ index a5b3f323..97decc73 100644
  .TP
  .B PROBING
  The
-@@ -766,6 +866,8 @@ sync_speed_max=1000000
+@@ -766,6 +887,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -355,10 +390,10 @@ index a5b3f323..97decc73 100644
  .SH SEE ALSO
  .BR mdadm (8),
 diff --git a/mdadm.h b/mdadm.h
-index baffb2bf..9916d177 100644
+index baffb2bf..e0464f35 100644
 --- a/mdadm.h
 +++ b/mdadm.h
-@@ -1423,6 +1423,32 @@ void domain_add(struct domainlist **domp, char *domain);
+@@ -1423,6 +1423,35 @@ void domain_add(struct domainlist **domp, char *domain);
  
  struct map_ent;
  extern void policy_save_path(char *id_path, struct map_ent *array);
@@ -380,11 +415,14 @@ index baffb2bf..9916d177 100644
 +	REPLACE_PREDICTED,
 +	REPLACE_STARTED,
 +	REPLACE_DUPLICATE_WWID,
++	REPLACE_UNREADABLE,
 +};
 +
 +extern const struct replace_conf *conf_get_replace(void);
 +extern void replace_new_pass(bool oneshot);
 +extern void replace_forget(const char *devnm);
++extern void replace_add(char *devnm);
++extern void replace_read(void);
 +extern void replace_check(char *devnm,
 +			  void (*event)(enum replace_event ev, const char *why,
 +					const char *dev));
@@ -392,30 +430,56 @@ index baffb2bf..9916d177 100644
  
  extern void sysfs_rules_apply(char *devnm, struct mdinfo *dev, const struct supertype *st);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a709862..0d1a1340 100644
+index 4a709862..1740dda8 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
-@@ -85,6 +85,9 @@ enum event {
+@@ -45,6 +45,7 @@
+  * @subarray: for a container it is a link to first subarray, for a subarray it is a link to next
+  *	      subarray in the same container
+  * @parent: for a subarray it is a link to its container
++ * @replace_due: checked this pass; the REPLACE line looks at it after all arrays
+  */
+ struct state {
+ 	char devname[MD_NAME_MAX + sizeof(DEV_MD_DIR)];
+@@ -64,6 +65,7 @@ struct state {
+ 	struct state *subarray;
+ 	struct state *parent;
+ 	struct state *next;
++	bool replace_due;
+ };
+ 
+ struct alert_info {
+@@ -85,6 +87,10 @@ enum event {
  	EVENT_REBUILD,
  	EVENT_REBUILD_FINISHED,
  	EVENT_SPARES_MISSING,
 +	EVENT_FAILURE_PREDICTED,
 +	EVENT_REPLACEMENT_STARTED,
 +	EVENT_DUPLICATE_WWID,
++	EVENT_SMART_UNREADABLE,
  	__SYSLOG_PRIORITY_CRITICAL,
  	EVENT_DEVICE_DISAPPEARED,
  	EVENT_FAIL,
-@@ -102,6 +105,9 @@ mapping_t events_map[] = {
+@@ -102,6 +108,10 @@ mapping_t events_map[] = {
  	{"Rebuild", EVENT_REBUILD},
  	{"RebuildFinished", EVENT_REBUILD_FINISHED},
  	{"SparesMissing", EVENT_SPARES_MISSING},
 +	{"FailurePredicted", EVENT_FAILURE_PREDICTED},
 +	{"ReplacementStarted", EVENT_REPLACEMENT_STARTED},
 +	{"DuplicateWwid", EVENT_DUPLICATE_WWID},
++	{"SmartUnreadable", EVENT_SMART_UNREADABLE},
  	{"DeviceDisappeared", EVENT_DEVICE_DISAPPEARED},
  	{"Fail", EVENT_FAIL},
  	{"FailSpare", EVENT_FAIL_SPARE},
-@@ -203,7 +209,9 @@ int Monitor(struct mddev_dev *devlist,
+@@ -131,6 +141,7 @@ static void link_containers_with_subarrays(struct state *list);
+ static int make_daemon(char *pidfile);
+ static void try_spare_migration(struct state *statelist);
+ static void wait_for_events(int *delay_for_event, int c_delay);
++static void replace_pass(struct state *statelist);
+ static void wait_for_events_mdstat(int *delay_for_event, int c_delay);
+ static int write_autorebuild_pid(void);
+ 
+@@ -203,7 +214,9 @@ int Monitor(struct mddev_dev *devlist,
  
  	mailfrom = conf_get_mailfrom();
  
@@ -426,7 +490,7 @@ index 4a709862..0d1a1340 100644
  		pr_err("No mail address or alert command - not monitoring.\n");
  		return 1;
  	}
-@@ -308,6 +316,7 @@ int Monitor(struct mddev_dev *devlist,
+@@ -308,6 +321,7 @@ int Monitor(struct mddev_dev *devlist,
  			free_mdstat(mdstat);
  		mdstat = mdstat_read(oneshot ? 0 : 1, 0);
  
@@ -434,7 +498,15 @@ index 4a709862..0d1a1340 100644
  		for (st = statelist; st; st = st->next) {
  			if (check_array(st, mdstat, increments, c->prefer))
  				anydegraded = 1;
-@@ -612,6 +621,9 @@ static bool is_email_event(const enum event event_enum)
+@@ -319,6 +333,7 @@ int Monitor(struct mddev_dev *devlist,
+ 			if (st->err == 0 && !anyredundant)
+ 				anyredundant = 1;
+ 		}
++		replace_pass(statelist);
+ 
+ 		/* now check if there are any new devices found in mdstat */
+ 		if (c->scan)
+@@ -612,6 +627,9 @@ static bool is_email_event(const enum event event_enum)
  	EVENT_FAIL_SPARE,
  	EVENT_DEGRADED_ARRAY,
  	EVENT_SPARES_MISSING,
@@ -444,7 +516,7 @@ index 4a709862..0d1a1340 100644
  	EVENT_TEST_MESSAGE
  	};
  	unsigned int i;
-@@ -749,6 +761,20 @@ static void alert(const enum event event_enum, const char *description, const ui
+@@ -749,6 +767,43 @@ static void alert(const enum event event_enum, const char *description, const ui
  		log_event_to_syslog(&data);
  }
  
@@ -457,15 +529,38 @@ index 4a709862..0d1a1340 100644
 +		[REPLACE_PREDICTED] = EVENT_FAILURE_PREDICTED,
 +		[REPLACE_STARTED] = EVENT_REPLACEMENT_STARTED,
 +		[REPLACE_DUPLICATE_WWID] = EVENT_DUPLICATE_WWID,
++		[REPLACE_UNREADABLE] = EVENT_SMART_UNREADABLE,
 +	};
 +
 +	alert(map[ev], why, 0, replace_array, disc);
 +}
 +
++/*
++ * SMART counters move without md noticing, so look every pass.  The
++ * drives of all arrays are read first, as one list, so that a slow
++ * drive in the first array does not use up the pass for the others.
++ */
++static void replace_pass(struct state *statelist)
++{
++	struct state *st;
++
++	for (st = statelist; st; st = st->next)
++		if (st->replace_due)
++			replace_add(st->devnm);
++	replace_read();
++	for (st = statelist; st; st = st->next) {
++		if (!st->replace_due)
++			continue;
++		st->replace_due = false;
++		replace_array = st->devname;
++		replace_check(st->devnm, replace_event);
++	}
++}
++
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
  {
-@@ -837,7 +863,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -837,7 +892,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	    (mse == NULL || (mse->percent == st->percent))) {
  		if ((st->active < st->raid) && st->spare == 0)
  			retval = 1;
@@ -474,21 +569,17 @@ index 4a709862..0d1a1340 100644
  	}
  	if (st->utime == 0 && /* new array */
  	    mse->pattern && strchr(mse->pattern, '_') /* degraded */)
-@@ -951,6 +977,13 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -951,6 +1006,9 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	if ((st->active < st->raid) && st->spare == 0)
  		retval = 1;
  
 + replace:
-+	/* SMART counters move without md noticing, so look every pass */
-+	if (!is_container) {
-+		replace_array = dev;
-+		replace_check(st->devnm, replace_event);
-+	}
++	st->replace_due = !is_container;
 +
   out:
  	if (fd >= 0)
  		close(fd);
-@@ -959,6 +992,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -959,6 +1017,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
   disappeared:
  	if (!st->err && !is_container)
  		alert(EVENT_DEVICE_DISAPPEARED, NULL, 0, dev, NULL);
@@ -498,10 +589,10 @@ index 4a709862..0d1a1340 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..892152c2
+index 00000000..8a35ed6b
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,1184 @@
+@@ -0,0 +1,1459 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -603,6 +694,9 @@ index 00000000..892152c2
 +#define ATA_DESC_COUNT		(5)
 +#define ATA_DESC_LBA_MID	(9)
 +#define ATA_DESC_LBA_HIGH	(11)
++#define ATA_DESC_STATUS		(13)
++/* the command was aborted or failed; the other registers mean nothing */
++#define ATA_STATUS_ERR		(0x01)
 +
 +/*
 + * SAT-3 (r07 12.2.2.7, as smartmontools scsiata.cpp reads it): with
@@ -624,7 +718,12 @@ index 00000000..892152c2
 +#define LOG_PAGE_IE		(0x2f)
 +#define LOG_BUF_LEN		(64)
 +/* parameter 0000h: code (2), control, length, then IE ASC and IE ASCQ */
++#define LOG_PAGE_LEN		(2)
++#define LOG_PARAM_LEN		(7)
 +#define LOG_IE_ASC		(8)
++/* the page and the parameter must reach IE ASC and IE ASCQ */
++#define LOG_IE_MIN_PAGE_LEN	(6)
++#define LOG_IE_MIN_PARAM_LEN	(2)
 +/*
 + * SPC-4 ASC 5Dh is FAILURE PREDICTION THRESHOLD EXCEEDED.  Other IE
 + * conditions (0Bh, warnings such as temperature) do not predict a
@@ -667,20 +766,42 @@ index 00000000..892152c2
 +	/* a drive that does not answer is not asked again before next_try */
 +	time_t next_try;
 +	time_t backoff;
-+	/* ATA passes in a row with no answer; past two the IE page is asked */
++	/*
++	 * ATA passes in a row with no answer; past two the IE page is
++	 * asked, and ATA again at ata_next
++	 */
 +	unsigned int ata_silent;
++	time_t ata_next;
 +	const char *why;
++	/* why the last try did not read it, and whether a retry would */
++	const char *unread;
++	bool unread_always;
++	bool unread_reported;
++	/* ident is a wwid or serial number, not only a new-device marker */
++	bool strong;
++	/* changes whenever another disk is found under the name */
++	unsigned int gen;
 +	struct rpl_drive *next;
++};
++
++/*
++ * A device of an array, on the disk of drive generation gen, last seen
++ * in the array on pass seen.
++ */
++struct rpl_mark {
++	dev_t devid;
++	unsigned int gen;
++	unsigned int seen;
 +};
 +
 +/* an array, by UUID, and the members this monitor marked */
 +struct rpl_array {
 +	int uuid[4];
 +	char devnm[MD_NAME_MAX];
-+	dev_t marked[MAX_DISKS];
++	struct rpl_mark marked[MAX_DISKS];
 +	int nr_marked;
 +	/* members and spares whose prediction has been reported */
-+	dev_t reported[MAX_DISKS];
++	struct rpl_mark reported[MAX_DISKS];
 +	int nr_reported;
 +	struct rpl_array *next;
 +};
@@ -817,7 +938,8 @@ index 00000000..892152c2
 +
 +/*
 + * The ATA registers a CK_COND command hands back, from either sense
-+ * format, where smartmontools (scsiata.cpp) reads them.
++ * format, where smartmontools (scsiata.cpp) reads them.  None when the
++ * status has ERR set: the drive aborted the command.
 + */
 +static bool ata_regs_from_sense(const unsigned char *sense,
 +				unsigned char *count, unsigned char *mid,
@@ -826,7 +948,8 @@ index 00000000..892152c2
 +	if ((sense[0] & 0x7f) == SENSE_DESC_FORMAT) {
 +		const unsigned char *d = sense + SENSE_DESC_OFFSET;
 +
-+		if (d[0] != SENSE_DESC_ATA_STATUS)
++		if (d[0] != SENSE_DESC_ATA_STATUS ||
++		    (d[ATA_DESC_STATUS] & ATA_STATUS_ERR))
 +			return false;
 +		*count = d[ATA_DESC_COUNT];
 +		*mid = d[ATA_DESC_LBA_MID];
@@ -837,7 +960,8 @@ index 00000000..892152c2
 +	if ((sense[0] & 0x7e) == SENSE_FIXED_FORMAT &&
 +	    sense[SENSE_FIXED_ASC] == 0 &&
 +	    sense[SENSE_FIXED_ASCQ] == SENSE_ASCQ_ATA_PT_INFO &&
-+	    sense[ATA_FIXED_STATUS]) {
++	    sense[ATA_FIXED_STATUS] &&
++	    !(sense[ATA_FIXED_STATUS] & ATA_STATUS_ERR)) {
 +		*count = sense[ATA_FIXED_COUNT];
 +		*mid = sense[ATA_FIXED_LBA_MID];
 +		*high = sense[ATA_FIXED_LBA_HIGH];
@@ -914,7 +1038,9 @@ index 00000000..892152c2
 +/* 1 when the IE log page reports a failure prediction, 0 when not */
 +static int ie_page_failing(const unsigned char *buf)
 +{
-+	if ((buf[0] & 0x3f) != LOG_PAGE_IE || buf[4] || buf[5])
++	if ((buf[0] & 0x3f) != LOG_PAGE_IE || buf[4] || buf[5] ||
++	    ((buf[LOG_PAGE_LEN] << 8) | buf[LOG_PAGE_LEN + 1]) <
++	    LOG_IE_MIN_PAGE_LEN || buf[LOG_PARAM_LEN] < LOG_IE_MIN_PARAM_LEN)
 +		return -1;
 +	return buf[LOG_IE_ASC] == ASC_FAILURE_PREDICTION;
 +}
@@ -1006,25 +1132,53 @@ index 00000000..892152c2
 +	return access(path, F_OK) == 0;
 +}
 +
-+static void read_wwid(const char *disk, char *ident, size_t len)
++/*
++ * Read a sysfs file of the disk.  Return its length, 0 when the disk
++ * has no such file, -1 when it is there but could not be read.
++ */
++static int read_disk_file(const char *disk, const char *file, char *buf,
++			  size_t len)
 +{
 +	char path[PATH_MAX];
 +	int fd;
 +	ssize_t n;
 +
-+	ident[0] = 0;
-+	/* SCSI and ATA have it on the device, NVMe on the namespace's disk */
-+	snprintf(path, sizeof(path), "/sys/block/%s/device/wwid", disk);
++	buf[0] = 0;
++	snprintf(path, sizeof(path), "/sys/block/%s/%s", disk, file);
 +	fd = open(path, O_RDONLY);
-+	if (fd < 0) {
-+		snprintf(path, sizeof(path), "/sys/block/%s/wwid", disk);
-+		fd = open(path, O_RDONLY);
-+	}
 +	if (fd < 0)
-+		return;
-+	n = read(fd, ident, len - 1);
++		return errno == ENOENT ? 0 : -1;
++	n = read(fd, buf, len - 1);
 +	close(fd);
-+	ident[n > 0 ? n : 0] = 0;
++	if (n < 0)
++		return -1;
++	buf[n] = 0;
++	return (int)n;
++}
++
++/* the disk's wwid: SCSI and ATA have it on the device, NVMe on the disk */
++static int read_wwid(const char *disk, char *ident, size_t len)
++{
++	int n = read_disk_file(disk, "device/wwid", ident, len);
++
++	return n ? n : read_disk_file(disk, "wwid", ident, len);
++}
++
++/* each path of a dm-multipath device reports the device's wwid */
++static bool is_dm_path(const char *disk)
++{
++	char path[PATH_MAX];
++	struct dirent *de;
++	bool dm = false;
++	DIR *dir;
++
++	snprintf(path, sizeof(path), "/sys/block/%s/holders", disk);
++	dir = opendir(path);
++	while (dir && !dm && (de = readdir(dir)) != NULL)
++		dm = strncmp(de->d_name, "dm-", 3) == 0;
++	if (dir)
++		closedir(dir);
++	return dm;
 +}
 +
 +/*
@@ -1033,7 +1187,6 @@ index 00000000..892152c2
 + */
 +struct rpl_dup {
 +	char ident[RPL_IDENT_LEN];
-+	char disk[NAME_MAX + 1];
 +	bool reported;
 +	struct rpl_dup *next;
 +};
@@ -1049,11 +1202,22 @@ index 00000000..892152c2
 +	return NULL;
 +}
 +
++static void free_dups(struct rpl_dup *d)
++{
++	struct rpl_dup *next;
++
++	for (; d; d = next) {
++		next = d->next;
++		free(d);
++	}
++}
++
 +/* list the wwids found on more than one disk, once per pass */
 +static void scan_dups(void)
 +{
-+	struct rpl_dup *seen = NULL, *dups = NULL, *d, *old;
-+	struct dirent *de;
++	struct rpl_dup *seen = NULL, *dups = NULL, *d;
++	const struct rpl_dup *old;
++	const struct dirent *de;
 +	DIR *dir;
 +
 +	if (rpl_dups_pass == rpl_pass)
@@ -1063,21 +1227,17 @@ index 00000000..892152c2
 +	while (dir && (de = readdir(dir)) != NULL) {
 +		char ident[RPL_IDENT_LEN];
 +
-+		if (de->d_name[0] == '.')
-+			continue;
-+		read_wwid(de->d_name, ident, sizeof(ident));
-+		if (!ident[0])
++		if (de->d_name[0] == '.' || is_dm_path(de->d_name) ||
++		    read_wwid(de->d_name, ident, sizeof(ident)) <= 0)
 +			continue;
 +		if (!find_dup(seen, ident)) {
 +			d = xcalloc(1, sizeof(*d));
 +			snprintf(d->ident, sizeof(d->ident), "%s", ident);
-+			snprintf(d->disk, sizeof(d->disk), "%s", de->d_name);
 +			d->next = seen;
 +			seen = d;
 +		} else if (!find_dup(dups, ident)) {
 +			d = xcalloc(1, sizeof(*d));
 +			snprintf(d->ident, sizeof(d->ident), "%s", ident);
-+			snprintf(d->disk, sizeof(d->disk), "%s", de->d_name);
 +			old = find_dup(rpl_dups, ident);
 +			d->reported = old && old->reported;
 +			d->next = dups;
@@ -1086,37 +1246,84 @@ index 00000000..892152c2
 +	}
 +	if (dir)
 +		closedir(dir);
-+	while ((d = seen) != NULL) {
-+		seen = d->next;
-+		free(d);
-+	}
-+	while ((d = rpl_dups) != NULL) {
-+		rpl_dups = d->next;
-+		free(d);
-+	}
++	free_dups(seen);
++	free_dups(rpl_dups);
 +	rpl_dups = dups;
 +}
 +
-+/* the disk's wwid, or empty when it has none or shares it */
-+static void disk_ident(const char *disk, char *ident, size_t len)
++enum rpl_ident {
++	/* the identity could not be read this time */
++	RPL_IDENT_UNREAD = -1,
++	/* a wwid no other disk reports, or a serial number */
++	RPL_IDENT_STRONG = 1,
++	/* only tells that a new device appeared under the name */
++	RPL_IDENT_WEAK = 2,
++};
++
++static void hex_ident(const char *prefix, const unsigned char *b, int n,
++		      char *ident, size_t len)
 +{
-+	read_wwid(disk, ident, len);
-+	scan_dups();
-+	if (ident[0] && find_dup(rpl_dups, ident))
-+		ident[0] = 0;
++	size_t o = (size_t)snprintf(ident, len, "%s", prefix);
++	int i;
++
++	for (i = 0; i < n && o + 3 <= len; i++)
++		o += (size_t)snprintf(ident + o, len - o, "%02x", b[i]);
 +}
 +
-+static void report_dups(rpl_event_fn event)
++/*
++ * What tells this disk from another one under the same name: its wwid
++ * unless another disk reports the same one, else the serial number of
++ * the Unit Serial Number VPD page, else the kernel's sequence number of
++ * the disk (diskseq), which only changes when a new device appears.
++ */
++static enum rpl_ident disk_ident(const char *disk, char *ident, size_t len)
 +{
-+	struct rpl_dup *d;
++	unsigned char buf[RPL_IDENT_LEN];
++	int n;
++
++	n = read_wwid(disk, ident, len);
++	if (n < 0)
++		return RPL_IDENT_UNREAD;
++	if (n > 0) {
++		scan_dups();
++		if (!find_dup(rpl_dups, ident))
++			return RPL_IDENT_STRONG;
++	}
++	n = read_disk_file(disk, "device/vpd_pg80", (char *)buf, sizeof(buf));
++	if (n < 0)
++		return RPL_IDENT_UNREAD;
++	/* SPC-4 7.8.16: four bytes of header, then the serial number */
++	if (n > 4 && ((buf[2] << 8) | buf[3]) > 0) {
++		hex_ident("serial:", buf, n, ident, len);
++		return RPL_IDENT_STRONG;
++	}
++	n = read_disk_file(disk, "diskseq", (char *)buf, sizeof(buf));
++	if (n < 0)
++		return RPL_IDENT_UNREAD;
++	snprintf(ident, len, "diskseq:%s", n > 0 ? (char *)buf : "");
++	return RPL_IDENT_WEAK;
++}
++
++/* report a wwid shared by several disks once, for a disk in the array */
++static void report_dups(struct mdinfo *sra, rpl_event_fn event)
++{
++	char ident[RPL_IDENT_LEN], disk[NAME_MAX];
 +	char disc[NAME_MAX + 6];
++	struct rpl_dup *d;
++	struct mdinfo *dev;
 +
 +	scan_dups();
-+	for (d = rpl_dups; d; d = d->next) {
-+		if (d->reported)
++	for (dev = sra->devs; rpl_dups && dev; dev = dev->next) {
++		if (!whole_disk_name(makedev((unsigned int)dev->disk.major,
++					     (unsigned int)dev->disk.minor),
++				     disk, sizeof(disk)) ||
++		    read_wwid(disk, ident, sizeof(ident)) <= 0)
++			continue;
++		d = find_dup(rpl_dups, ident);
++		if (!d || d->reported)
 +			continue;
 +		d->reported = true;
-+		dev_node(d->disk, disc, sizeof(disc));
++		dev_node(disk, disc, sizeof(disc));
 +		event(REPLACE_DUPLICATE_WWID,
 +		      "wwid shared with another disk; not used to tell disks apart",
 +		      disc);
@@ -1125,14 +1332,17 @@ index 00000000..892152c2
 +
 +static struct rpl_drive *rpl_drive(const char *disk)
 +{
++	static unsigned int gen;
 +	char ident[RPL_IDENT_LEN];
 +	struct rpl_drive *d;
++	enum rpl_ident kind;
 +
-+	disk_ident(disk, ident, sizeof(ident));
++	kind = disk_ident(disk, ident, sizeof(ident));
 +	for (d = rpl_drives; d; d = d->next)
 +		if (strcmp(d->name, disk) == 0)
 +			break;
-+	if (d && strcmp(d->ident, ident) == 0)
++	/* read again next time; until then it is the disk it was */
++	if (d && (kind == RPL_IDENT_UNREAD || strcmp(d->ident, ident) == 0))
 +		return d;
 +	if (!d) {
 +		d = xcalloc(1, sizeof(*d));
@@ -1147,9 +1357,32 @@ index 00000000..892152c2
 +		snprintf(d->name, sizeof(d->name), "%s", disk);
 +		d->next = next;
 +	}
-+	snprintf(d->ident, sizeof(d->ident), "%s", ident);
++	if (kind != RPL_IDENT_UNREAD)
++		snprintf(d->ident, sizeof(d->ident), "%s", ident);
++	d->strong = kind == RPL_IDENT_STRONG;
++	d->gen = ++gen;
 +	return d;
 +}
++
++/* the drive in standby, from ata_ask() */
++#define RPL_STANDBY		(-4)
++
++/*
++ * SMART RETURN STATUS, after CHECK POWER MODE so a drive in standby is
++ * left asleep (as smartd -n standby does).
++ */
++static int ata_ask(int fd)
++{
++	int ret = ata_standby(fd);
++
++	if (ret == 1)
++		return RPL_STANDBY;
++	if (ret < -1)
++		return ret;
++	return ata_smart_failing(fd);
++}
++
++static const char rpl_why_predicts[] = "drive predicts failure";
 +
 +/*
 + * Read the drive's prediction, at most once per interval.  Return a
@@ -1163,77 +1396,105 @@ index 00000000..892152c2
 +	};
 +	time_t interval = rc->interval < 0 ? RPL_DEFAULT_INTERVAL :
 +					      rc->interval;
++	/* the shortest wait before a drive that did not answer is tried */
++	time_t pause = interval ? interval : 60;
++	bool limits = rc->limit[0] || rc->limit[1] || rc->limit[2];
++	bool ata_first = is_ata(drv->name), ata_tried = false, ata;
 +	unsigned char data[RPL_SECTOR];
 +	char path[PATH_MAX];
 +	time_t now = rpl_now();
 +	const char *found = NULL;
 +	int fd, i, ret, failing = -1;
-+	bool ata;
 +
 +	/* once per pass however many members share the disk */
 +	if (drv->pass == rpl_pass || now < drv->next_try ||
 +	    (drv->answered && now - drv->checked < interval))
 +		return drv->why;
 +	drv->pass = rpl_pass;
++	drv->unread = NULL;
++	drv->unread_always = false;
 +
 +	dev_node(drv->name, path, sizeof(path));
 +	fd = open(path, O_RDONLY | O_NONBLOCK);
-+	if (fd < 0)
++	if (fd < 0) {
++		drv->unread = "cannot be opened";
 +		return drv->why;
++	}
 +
 +	/*
 +	 * A device that lists the ATA Information VPD page may still not
 +	 * pass ATA commands through (scsi_debug lists it), so fall back to
-+	 * the SCSI log page when the ATA status cannot be read, or when
-+	 * the ATA commands have gone unanswered twice in a row (a SAT
-+	 * layer that drops them).  A drive in standby is left asleep (as
-+	 * smartd -n standby does) and asked again on the next pass.
++	 * the SCSI log page when the ATA status cannot be read, and for an
++	 * interval when the ATA commands have gone unanswered twice in a
++	 * row (a SAT layer that drops them).  A device that does not list
++	 * the page and has no log page is asked through ATA PASS-THROUGH
++	 * all the same.
 +	 */
-+	if (is_ata(drv->name) && drv->ata_silent < 2) {
-+		ret = ata_standby(fd);
-+		if (ret == 1 || ret == RPL_NOT_ASKED)
-+			goto unread;
-+		failing = ret == RPL_NO_ANSWER ? ret : ata_smart_failing(fd);
-+		if (failing == RPL_NOT_ASKED)
-+			goto unread;
-+		if (failing == RPL_NO_ANSWER) {
-+			drv->ata_silent++;
-+			goto silent;
-+		}
++	if (ata_first && (drv->ata_silent < 2 || now >= drv->ata_next)) {
++		ata_tried = true;
++		failing = ata_ask(fd);
++		if (failing == RPL_NO_ANSWER && ++drv->ata_silent >= 2)
++			drv->ata_next = now + pause;
++		if (failing < -1)
++			goto unanswered;
 +		drv->ata_silent = 0;
 +	}
 +	ata = failing >= 0;
-+	if (!ata)
-+		failing = scsi_ie_failing(fd);
-+	/* no log page either: try the ATA commands again next time */
-+	if (failing == -1)
-+		drv->ata_silent = 0;
-+	if (failing == RPL_NOT_ASKED)
-+		goto unread;
-+	if (failing == RPL_NO_ANSWER)
-+		goto silent;
++	if (!ata) {
++		ret = scsi_ie_failing(fd);
++		if (ret < -1) {
++			failing = ret;
++			goto unanswered;
++		}
++		if (ret == -1 && !ata_first) {
++			ret = ata_ask(fd);
++			if (ret < -1) {
++				failing = ret;
++				goto unanswered;
++			}
++			ata = ret >= 0;
++		} else if (ret == 0 && ata_tried) {
++			/*
++			 * The drive could not give its own status; what the
++			 * SAT layer's log page leaves out says nothing of it.
++			 */
++			drv->unread = "SMART status cannot be read";
++			drv->unread_always = true;
++			goto kept;
++		}
++		failing = ret;
++	}
 +	if (failing == 1) {
-+		found = "drive predicts failure";
++		found = rpl_why_predicts;
 +		goto read;
 +	}
-+	/* it answered but could not be read: keep the last verdict */
-+	if (failing < 0)
++	if (failing < 0) {
++		/* it answered, but has neither a SMART status nor a log page */
++		drv->unread = "no SMART status or Informational Exceptions page";
++		/* unless the ATA commands were only left out for silence */
++		drv->unread_always = ata_tried || !ata_first;
 +		goto kept;
++	}
 +	/*
-+	 * Without a wwid a different disk under the same name cannot be
-+	 * told apart, and its counters would be compared with the old
-+	 * disk's; such a drive gets no baseline.
++	 * Without a lasting identity a different disk under the same name
++	 * cannot be told apart, and its counters would be compared with
++	 * the old disk's; such a drive gets no baseline.
 +	 */
-+	if (!ata || !drv->ident[0])
++	if (!ata || !drv->strong || !limits)
 +		goto read;
++	/* the status said no; a counter found before stands until read */
++	found = drv->why == rpl_why_predicts ? NULL : drv->why;
 +	ret = ata_smart_read_data(fd, data);
-+	if (ret == RPL_NOT_ASKED)
-+		goto unread;
-+	if (ret == RPL_NO_ANSWER)
-+		goto silent;
-+	if (ret < 0)
-+		goto kept;
-+	for (i = 0; i < RPL_NR_ATTRS; i++) {
++	if (ret < -1) {
++		/* a drive this slow is asked less often */
++		drv->why = found;
++		drv->answered = true;
++		drv->checked = now;
++		goto slow;
++	}
++	if (ret == 0)
++		found = NULL;
++	for (i = 0; ret == 0 && i < RPL_NR_ATTRS; i++) {
 +		unsigned long long raw = smart_raw(data, rpl_attr_id[i]);
 +
 +		if (raw == ULLONG_MAX)
@@ -1250,25 +1511,35 @@ index 00000000..892152c2
 +read:
 +	drv->why = found;
 +	drv->answered = true;
++	drv->unread_reported = false;
 +kept:
 +	/* asked again after the interval, verdict or not */
 +	drv->checked = now;
 +	if (!drv->answered)
 +		drv->next_try = now + interval;
 +	drv->backoff = 0;
-+	goto unread;
-+silent:
++	goto out;
++unanswered:
++	if (failing == RPL_STANDBY) {
++		drv->unread = "in standby";
++		goto out;
++	}
++	if (failing == RPL_NOT_ASKED) {
++		drv->unread = "no time left in this pass";
++		goto out;
++	}
++	drv->unread = "does not answer";
++slow:
 +	/*
 +	 * Each try at a drive that does not answer can take the whole
 +	 * timeout and an error-handler reset; wait the interval, then
 +	 * twice as long each time, before trying it again.
 +	 */
-+	drv->backoff = drv->backoff ? drv->backoff * 2 :
-+		       interval ? interval : 60;
++	drv->backoff = drv->backoff ? drv->backoff * 2 : pause;
 +	if (drv->backoff > 24 * 60 * 60)
 +		drv->backoff = 24 * 60 * 60;
 +	drv->next_try = now + drv->backoff;
-+unread:
++out:
 +	close(fd);
 +	return drv->why;
 +}
@@ -1366,9 +1637,13 @@ index 00000000..892152c2
 +	return found;
 +}
 +
-+/* UUIDs read from a superblock, by array name, until the array goes */
++/*
++ * UUIDs read from a superblock, by array name and the array device's
++ * diskseq, until the array goes
++ */
 +struct rpl_uuid {
 +	char devnm[MD_NAME_MAX];
++	char seq[32];
 +	int uuid[4];
 +	struct rpl_uuid *next;
 +};
@@ -1383,12 +1658,16 @@ index 00000000..892152c2
 +{
 +	struct rpl_uuid *u;
 +	struct mdinfo *dev;
++	char seq[32];
 +	bool found;
 +
 +	if (map_uuid(devnm, uuid))
 +		return true;
++	/* another array made under the same name has another diskseq */
++	if (read_disk_file(devnm, "diskseq", seq, sizeof(seq)) < 0)
++		return false;
 +	for (u = rpl_uuids; u; u = u->next)
-+		if (strcmp(u->devnm, devnm) == 0) {
++		if (strcmp(u->devnm, devnm) == 0 && strcmp(u->seq, seq) == 0) {
 +			memcpy(uuid, u->uuid, sizeof(u->uuid));
 +			return true;
 +		}
@@ -1399,6 +1678,7 @@ index 00000000..892152c2
 +	if (found) {
 +		u = xcalloc(1, sizeof(*u));
 +		snprintf(u->devnm, sizeof(u->devnm), "%s", devnm);
++		snprintf(u->seq, sizeof(u->seq), "%s", seq);
 +		memcpy(u->uuid, uuid, sizeof(u->uuid));
 +		u->next = rpl_uuids;
 +		rpl_uuids = u;
@@ -1485,25 +1765,54 @@ index 00000000..892152c2
 +	}
 +}
 +
-+static bool in_list(const dev_t *list, int nr, dev_t devid)
++/* the generation of the drive under @devid, 0 when there is none */
++static unsigned int devid_gen(dev_t devid)
++{
++	char disk[NAME_MAX];
++
++	if (!whole_disk_name(devid, disk, sizeof(disk)))
++		return 0;
++	return rpl_drive(disk)->gen;
++}
++
++static bool in_list(const struct rpl_mark *list, int nr, dev_t devid)
 +{
 +	int i;
 +
 +	for (i = 0; i < nr; i++)
-+		if (list[i] == devid)
++		if (list[i].devid == devid && list[i].gen == devid_gen(devid))
 +			return true;
 +	return false;
 +}
 +
-+/* drop the devices in @list that are no longer in the array or are faulty */
-+static void prune_list(struct mdinfo *sra, dev_t *list, int *nr)
++static void add_list(struct rpl_mark *list, int *nr, dev_t devid)
++{
++	if (*nr >= MAX_DISKS)
++		return;
++	list[*nr].devid = devid;
++	list[*nr].gen = devid_gen(devid);
++	list[*nr].seen = rpl_pass;
++	(*nr)++;
++}
++
++/*
++ * Drop the devices in @list that are faulty, are on another disk now,
++ * or have not been in the array for a pass: sysfs can miss a device
++ * for a moment.
++ */
++static void prune_list(struct mdinfo *sra, struct rpl_mark *list, int *nr)
 +{
 +	int i = 0;
 +
 +	while (i < *nr) {
-+		const struct mdinfo *dev = find_member(sra, list[i]);
++		const struct mdinfo *dev = find_member(sra, list[i].devid);
 +
-+		if (dev && !(dev->disk.state & (1 << MD_DISK_FAULTY))) {
++		if (dev && !(dev->disk.state & (1 << MD_DISK_FAULTY)) &&
++		    list[i].gen == devid_gen(list[i].devid)) {
++			list[i++].seen = rpl_pass;
++			continue;
++		}
++		if (!dev && rpl_pass - list[i].seen <= 1) {
 +			i++;
 +			continue;
 +		}
@@ -1533,24 +1842,83 @@ index 00000000..892152c2
 +}
 +
 +/*
-+ * The array's devices, starting one further along each pass, so that
-+ * a slow disk early in the list does not keep the pass budget from
-+ * reaching the ones after it.
++ * A drive whose prediction cannot be read at all is reported once; with
++ * --oneshot, so is one that this single pass did not read.
 + */
-+static struct mdinfo **rotated(struct mdinfo *sra, int *nr)
++static void report_unread(struct mdinfo *dev, rpl_event_fn event)
 +{
-+	struct mdinfo **list, *dev;
-+	int n = 0, i, start;
++	char disk[NAME_MAX], disc[NAME_MAX + 6];
++	struct rpl_drive *drv;
 +
-+	for (dev = sra->devs; dev; dev = dev->next)
-+		n++;
-+	list = xcalloc((size_t)n + 1, sizeof(*list));
-+	start = n ? (int)(rpl_pass % (unsigned int)n) : 0;
-+	i = 0;
-+	for (dev = sra->devs; dev; dev = dev->next, i++)
-+		list[(i + n - start) % n] = dev;
-+	*nr = n;
-+	return list;
++	if (!whole_disk_name(member_devid(dev), disk, sizeof(disk)))
++		return;
++	drv = rpl_drive(disk);
++	if (!drv->unread || drv->unread_reported ||
++	    (!drv->unread_always && !rpl_oneshot))
++		return;
++	drv->unread_reported = true;
++	dev_node(disk, disc, sizeof(disc));
++	event(REPLACE_UNREADABLE, drv->unread, disc);
++}
++
++/*
++ * The drives of the arrays given to replace_add() this pass, in order,
++ * each once.  They are read before any array is acted on, starting one
++ * further along the list each pass, so that a slow drive does not keep
++ * the pass's time from the drives after it.
++ */
++static char (*rpl_queue)[NAME_MAX];
++static int rpl_queued, rpl_queue_len;
++
++/**
++ * replace_add() - queue an array's drives to be read this pass.
++ * @devnm: the array.
++ */
++void replace_add(char *devnm)
++{
++	const struct replace_conf *rc = conf_get_replace();
++	struct mdinfo *sra, *dev;
++	char disk[NAME_MAX];
++	int i;
++
++	if (!rc->smart)
++		return;
++	sra = sysfs_read(-1, devnm, GET_DEVS);
++	if (!sra)
++		return;
++	for (dev = sra->devs; dev; dev = dev->next) {
++		if (!whole_disk_name(member_devid(dev), disk, sizeof(disk)))
++			continue;
++		for (i = 0; i < rpl_queued; i++)
++			if (strcmp(rpl_queue[i], disk) == 0)
++				break;
++		if (i < rpl_queued)
++			continue;
++		if (rpl_queued == rpl_queue_len) {
++			rpl_queue_len = rpl_queue_len ? rpl_queue_len * 2 : 16;
++			rpl_queue = xrealloc(rpl_queue, sizeof(*rpl_queue) *
++					     (size_t)rpl_queue_len);
++		}
++		snprintf(rpl_queue[rpl_queued++], NAME_MAX, "%s", disk);
++	}
++	sysfs_free(sra);
++}
++
++/**
++ * replace_read() - read the queued drives, and empty the queue.
++ */
++void replace_read(void)
++{
++	const struct replace_conf *rc = conf_get_replace();
++	int i, start;
++
++	if (rpl_queued) {
++		start = (int)(rpl_pass % (unsigned int)rpl_queued);
++		for (i = 0; i < rpl_queued; i++)
++			predict_failure(rpl_drive(rpl_queue[(start + i) %
++						  rpl_queued]), rc);
++	}
++	rpl_queued = 0;
 +}
 +
 +static void report_once(struct rpl_array *arr, struct mdinfo *dev,
@@ -1561,7 +1929,7 @@ index 00000000..892152c2
 +	if (in_list(arr->reported, arr->nr_reported, member_devid(dev)) ||
 +	    arr->nr_reported >= MAX_DISKS)
 +		return;
-+	arr->reported[arr->nr_reported++] = member_devid(dev);
++	add_list(arr->reported, &arr->nr_reported, member_devid(dev));
 +	dev_node(dev->sys_name + 4, disc, sizeof(disc));
 +	event(REPLACE_PREDICTED, why, disc);
 +}
@@ -1575,10 +1943,9 @@ index 00000000..892152c2
 +void replace_check(char *devnm, rpl_event_fn event)
 +{
 +	const struct replace_conf *rc = conf_get_replace();
-+	struct mdinfo *sra, *dev, **order;
++	struct mdinfo *sra, *dev;
 +	struct rpl_array *arr;
 +	char disc[NAME_MAX + 6];
-+	int nr, i;
 +	char *has_repl = NULL;
 +	bool spare_bad = false;
 +	int uuid[4];
@@ -1610,12 +1977,12 @@ index 00000000..892152c2
 +	 * A spare whose own drive predicts failure is not counted, and
 +	 * while there is one nothing is replaced: md might pick it.
 +	 */
-+	report_dups(event);
-+	order = rotated(sra, &nr);
-+	for (i = 0; i < nr; i++) {
++	report_dups(sra, event);
++	for (dev = sra->devs; dev; dev = dev->next)
++		report_unread(dev, event);
++	for (dev = sra->devs; dev; dev = dev->next) {
 +		const char *why;
 +
-+		dev = order[i];
 +		if (!is_spare(sra, dev))
 +			continue;
 +		why = dev_failing(dev, rc);
@@ -1658,10 +2025,9 @@ index 00000000..892152c2
 +	if (spare_bad)
 +		free_spares = 0;
 +
-+	for (i = 0; i < nr; i++) {
++	for (dev = sra->devs; dev; dev = dev->next) {
 +		const char *why;
 +
-+		dev = order[i];
 +		if (dev->disk.raid_disk < 0 ||
 +		    !(dev->disk.state & (1 << MD_DISK_SYNC)) ||
 +		    (dev->disk.state & (1 << MD_DISK_FAULTY)))
@@ -1674,7 +2040,8 @@ index 00000000..892152c2
 +		if (!rpl_oneshot && free_spares > 0 &&
 +		    arr->nr_marked < MAX_DISKS &&
 +		    sysfs_set_str(sra, dev, "state", "want_replacement") == 0) {
-+			arr->marked[arr->nr_marked++] = member_devid(dev);
++			add_list(arr->marked, &arr->nr_marked,
++				 member_devid(dev));
 +			free_spares--;
 +			event(REPLACE_STARTED, why, disc);
 +		} else {
@@ -1682,16 +2049,15 @@ index 00000000..892152c2
 +		}
 +	}
 +
-+	free(order);
 +	free(has_repl);
 +	sysfs_free(sra);
 +}
 diff --git a/tests/07monitor-replace b/tests/07monitor-replace
 new file mode 100644
-index 00000000..71cab360
+index 00000000..57307559
 --- /dev/null
 +++ b/tests/07monitor-replace
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,167 @@
 +# The REPLACE line: the monitor starts a replacement for a member whose
 +# drive predicts its failure.  scsi_debug reports a predicted
 +# failure through the Informational Exceptions log page once the TEST
@@ -1798,6 +2164,9 @@ index 00000000..71cab360
 +[ "$(role $dl)" = $slot ] || die "spare did not take slot $slot (slot $(role $dl))"
 +grep -q faulty /sys/block/md0/md/dev-$f/state || die "$f was not retired"
 +stop_monitor
++# The loop device answers neither SMART command: reported, once.
++[ "$(grep -c "^SmartUnreadable [^ ]* $lo\$" $events)" = 1 ] ||
++	{ cat $events; die "SmartUnreadable not reported once for $lo"; }
 +sdparm -q --set=TEST=0,MRIE=0 $s1
 +mdadm -S $md0
 +mdadm --zero-superblock $s0 $s1 $s2 $lo

@@ -81,5 +81,22 @@ int main(void)
 		expect("sense key desc unit attention", sense_key(d), 6);
 		expect("sense key without sense", sense_key(n), 0);
 	}
+	{
+		unsigned char d[RPL_SENSE_LEN] = { 0x72 };
+		unsigned char f[RPL_SENSE_LEN] = { 0x70 };
+		unsigned char c, m, h;
+
+		d[8] = 0x09; d[9] = 12; d[8 + 13] = 0x51;
+		expect("desc status ERR", ata_regs_from_sense(d, &c, &m, &h), 0);
+		f[4] = 0x51; f[13] = 0x1d;
+		expect("fixed status ERR", ata_regs_from_sense(f, &c, &m, &h), 0);
+	}
+	{
+		unsigned char b[LOG_BUF_LEN] = { LOG_PAGE_IE, 0, 0, 8, 0, 0, 3, 1, 0x5d, 0 };
+
+		expect("IE parameter too short", ie_page_failing(b), -1);
+		b[7] = 4; b[3] = 4;
+		expect("IE page too short", ie_page_failing(b), -1);
+	}
 	return fails != 0;
 }
