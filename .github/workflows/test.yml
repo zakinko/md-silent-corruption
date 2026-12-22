@@ -1,59 +1,25 @@
 name: test
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'patches/**'
-      - 'ci/**'
-      - '.github/workflows/test.yml'
-  pull_request:
-    paths:
-      - 'patches/**'
-      - 'ci/**'
-      - '.github/workflows/test.yml'
   workflow_dispatch:
     inputs:
       jobs:
-        description: 'all, or static for the static checks alone'
-        default: all
+        description: 'compile, check, speed or all'
+        default: compile
 
 concurrency:
-  group: test-${{ github.ref }}
+  group: test-${{ github.ref }}-${{ inputs.jobs }}
   cancel-in-progress: true
 
 jobs:
-  qemu:
-    if: github.event_name != 'workflow_dispatch' || inputs.jobs != 'static'
+  test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: all-patches
-            patches: '*'
-            expect_fail: ''
-          # the series as it was, comparing with the submitter's pages:
-          # pages changed in flight under O_DIRECT are charged to good
-          # members of RAID1 and RAID10; the test has to catch that
-          - name: before-copy
-            dir: control/wv-before-copy
-            patches: '*'
-            expect_fail: wv-two-way-changing-pages wv-raid10-n2-changing-pages
-          # without write_verify, a bad member is not charged as it is
-          # written
-          - name: without-write-verify
-            patches: '000[1-4]-*'
-            expect_fail: >-
-              wv-two-way-clean wv-two-way-one-bad
-              wv-sampled-two-way-one-bad wv-write-behind-one-bad
-              wv-two-way-changing-pages
-              wv-raid10-n2-one-bad wv-raid10-n3-one-bad
-              wv-raid10-n2-changing-pages wv-raid5-clean
-              wv-raid5-one-bad wv-raid5-skip-copy-one-bad
-              wv-raid5-changing-pages wv-raid6-one-bad
-    name: ${{ matrix.name }}
+        what: ${{ fromJSON(inputs.jobs == 'all' && '["compile","check","speed"]' || format('["{0}"]', inputs.jobs)) }}
+    name: ${{ matrix.what }}
     steps:
       - uses: actions/checkout@v4
 
@@ -61,120 +27,78 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
-            build-essential bc bison flex libelf-dev libssl-dev cpio \
-            busybox-static mdadm dmsetup qemu-system-x86 ccache
+            build-essential bc bison flex libelf-dev libssl-dev cpio sparse \
+            clang lld llvm busybox-static mdadm dmsetup qemu-system-x86 ccache \
+            fio drbd-utils cryptsetup-bin e2fsprogs diffutils
           sudo chmod 666 /dev/kvm || true
 
       - name: Fetch upstream at the pinned base
         run: |
-          base=$(cat ci/BASE)
-          # ci/BASE_REPO, if present, names another tree and the branch
-          # that holds the base, for trees that do not serve a bare commit
-          repo=https://github.com/torvalds/linux.git ref=$base
-          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
-          git init -q linux
-          cd linux
-          git remote add origin "$repo"
-          git fetch -q --depth 1 origin "$ref"
-          # the branch moves on; deepen until the pinned base is there
-          n=0
-          until git cat-file -e "$base^{commit}" 2>/dev/null; do
-            n=$((n + 1)); [ $n -gt 10 ] && { echo "base $base not found"; exit 1; }
-            git fetch -q --deepen 100 origin "$ref"
-          done
-          git checkout -q "$base"
-
-      - name: Apply patches
-        run: |
-          cd linux
-          set -- ../${{ matrix.dir || 'patches' }}/${{ matrix.patches }}.patch
-          git -c user.name=ci -c user.email=ci@localhost am -q "$@"
-          git log --oneline -n $#
+          git init -q linux; cd linux
+          git remote add origin https://github.com/torvalds/linux.git
+          git fetch -q --depth 1 origin "$(cat ../ci/BASE)"
+          git checkout -q FETCH_HEAD
 
       - uses: actions/cache@v4
+        if: matrix.what != 'compile'
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ matrix.name }}-${{ hashFiles('ci/BASE', 'ci/kernel.config') }}-${{ github.sha }}
-          restore-keys: ccache-${{ matrix.name }}-${{ hashFiles('ci/BASE', 'ci/kernel.config') }}-
+          key: ccache-${{ matrix.what }}-${{ hashFiles('ci/BASE', 'ci/*.config') }}
+          restore-keys: ccache-${{ matrix.what }}-
 
-      - name: Build kernel
+      - name: Configure
         run: |
           cd linux
           make -s defconfig
           make -s kvm_guest.config
-          scripts/kconfig/merge_config.sh -m .config ../ci/kernel.config >/dev/null
+          extra=; [ ${{ matrix.what }} = speed ] || extra=../ci/debug.config
+          scripts/kconfig/merge_config.sh -m .config ../ci/kernel.config $extra >/dev/null
           make -s olddefconfig
-          make -s -j"$(nproc)" CC="ccache gcc" bzImage
-          ls -l arch/x86/boot/bzImage
-
-      - name: Build initramfs
-        run: sh ci/build-initramfs.sh initramfs.cpio.gz
-
-      - name: Run tests in QEMU
-        env:
-          EXPECT_FAIL: ${{ matrix.expect_fail }}
-        run: sh ci/run-guest.sh linux/arch/x86/boot/bzImage initramfs.cpio.gz guest.log
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: guest-log-${{ matrix.name }}
-          path: guest.log
-
-  static:
-    # W=123 with gcc and clang, sparse, smatch and checkpatch over each
-    # step of the series; only on request, as it builds the md objects
-    # many times over
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install tools
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends \
-            build-essential bc bison flex libelf-dev libssl-dev \
-            clang lld llvm sparse codespell \
-            libsqlite3-dev sqlite3 libdbd-sqlite3-perl libtry-tiny-perl
-
-      - name: Build smatch
-        continue-on-error: true
-        run: |
-          git clone -q --depth 1 https://repo.or.cz/smatch.git "$RUNNER_TEMP/smatch"
-          make -s -C "$RUNNER_TEMP/smatch" -j"$(nproc)"
-          echo "$RUNNER_TEMP/smatch" >> "$GITHUB_PATH"
-
-      - name: Fetch upstream at the pinned base
-        run: |
-          base=$(cat ci/BASE)
-          repo=https://github.com/torvalds/linux.git ref=$base
-          [ -f ci/BASE_REPO ] && read -r repo ref < ci/BASE_REPO
-          git init -q linux
-          cd linux
-          git remote add origin "$repo"
-          git fetch -q --depth 1 origin "$ref"
-          # the branch moves on; deepen until the pinned base is there
-          n=0
-          until git cat-file -e "$base^{commit}" 2>/dev/null; do
-            n=$((n + 1)); [ $n -gt 10 ] && { echo "base $base not found"; exit 1; }
-            git fetch -q --deepen 100 origin "$ref"
-          done
-          git checkout -q "$base"
-
-      - name: Apply patches
-        run: |
-          cd linux
-          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
+          for c in $(grep -h '=y' ../ci/kernel.config $extra); do grep -qx "$c" .config || echo "not set: $c"; done
 
       - name: Static checks
+        if: matrix.what == 'compile'
         run: |
           cd linux
-          sh ../ci/static-check.sh "$(ls ../patches/*.patch | wc -l)"
+          M=$(realpath ../module)
+          make -s -j"$(nproc)" modules_prepare
+          perl scripts/checkpatch.pl --no-tree --strict -f $M/dm-write-check.c || true
+          for how in "W=1" "W=2" "C=2 CF=-Wsparse-all" "C=2"; do
+            echo "=== gcc $how"
+            make M=$M clean >/dev/null
+            make M=$M KBUILD_MODPOST_WARN=1 $how 2>&1 | grep -v 'undefined!' | grep -A6 'dm-write-check.c:' | head -80 || true
+          done
+          make M=$M clean >/dev/null
+          make M=$M KBUILD_MODPOST_WARN=1 W=1 2>&1 | grep -v 'undefined!' | tail -5
+          test -f $M/dm-write-check.ko
+          sh ../ci/mutants.sh $M ../mod
+          for d in ../mod/*; do make -s M=$(realpath $d) KBUILD_MODPOST_WARN=1 2>&1 | grep -v 'undefined!' || true; ls $d/*.ko; done
+          make -s mrproper; make -s LLVM=1 defconfig; make -s LLVM=1 -j"$(nproc)" modules_prepare
+          echo "=== clang W=1"
+          make LLVM=1 M=$M clean >/dev/null
+          make LLVM=1 M=$M KBUILD_MODPOST_WARN=1 W=1 2>&1 | grep -v 'undefined!' | tail -30
+          gcc -static -O2 -Wall -Wextra -pthread -o $RUNNER_TEMP/wct ../ci/wct.c
+
+      - name: Build kernel
+        if: matrix.what != 'compile'
+        run: |
+          cd linux
+          make -s -j"$(nproc)" CC="ccache gcc" bzImage modules
+          sh ../ci/mutants.sh ../module ../mod
+          for d in ../mod/*; do
+            make -s CC="ccache gcc" M="$(realpath $d)" W=1
+            find $d -type f ! -name '*.ko' -delete
+          done
+
+      - name: Run in QEMU
+        if: matrix.what != 'compile'
+        run: |
+          sh ci/build-initramfs.sh initramfs.cpio.gz guest-${{ matrix.what }}.sh mod
+          if [ ${{ matrix.what }} = speed ]; then set -- 1G 9G 2400; else set -- 128M 3G 2400; fi
+          sh ci/run-guest.sh linux/arch/x86/boot/bzImage initramfs.cpio.gz guest.log "$@"
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && matrix.what != 'compile'
         with:
-          name: static
-          path: static/
+          name: guest-log-${{ matrix.what }}
+          path: guest.log

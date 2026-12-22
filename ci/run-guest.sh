@@ -1,38 +1,19 @@
 #!/bin/sh
-# Boot the kernel with four zeroed virtio disks and run the guest test.
-# Usage: run-guest.sh <bzImage> <initramfs> <log>
+# Usage: run-guest.sh <bzImage> <initramfs> <log> <disk size> <memory> <timeout>
 set -eu
 kernel=$1 initrd=$2 log=$3
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 drives=
 for n in a b c d; do
-	truncate -s 64M "$work/vd$n.img"
-	drives="$drives -drive file=$work/vd$n.img,if=virtio,format=raw,cache=unsafe"
+	truncate -s "$4" "$work/vd$n.img"
+	drives="$drives -drive file=$work/vd$n.img,if=virtio,format=raw,cache=none,aio=native,discard=unmap"
 done
-accel=tcg
-[ -w /dev/kvm ] && accel=kvm
+[ -w /dev/kvm ] || { echo "no kvm"; exit 1; }
 # shellcheck disable=SC2086
-timeout 900 qemu-system-x86_64 -machine q35,accel=$accel -cpu max -smp 2 -m 1024 \
-	-nographic -no-reboot \
-	-kernel "$kernel" -initrd "$initrd" \
-	-append "console=ttyS0 panic=-1 quiet loglevel=4" \
+timeout "$6" qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m "$5" \
+	-nographic -no-reboot -kernel "$kernel" -initrd "$initrd" \
+	-append "console=ttyS0 panic=-1 quiet loglevel=4 log_buf_len=16M hung_task_timeout_secs=60" \
 	$drives | tee "$log"
-grep -q '^GUEST-DONE' "$log" || { echo "guest did not finish"; exit 1; }
-
-# EXPECT_FAIL names the cases that must fail: a run with a patch left
-# out shows that the test can tell the old behaviour from the new.
-if [ -z "${EXPECT_FAIL:-}" ]; then
-	grep -q '^RESULT: ALL PASS' "$log"
-else
-	others=$(grep '^FAIL: ' "$log") || true
-	for c in $EXPECT_FAIL; do
-		grep -q "^FAIL: $c:" "$log" ||
-			{ echo "expected $c to fail, it did not"; exit 1; }
-		others=$(printf '%s\n' "$others" | grep -v "^FAIL: $c:") || true
-	done
-	if [ -n "$others" ]; then
-		printf '%s\n' "$others"; echo "unexpected failures above"; exit 1
-	fi
-	echo "$EXPECT_FAIL failed as expected"
-fi
+grep -q 'GUEST-DONE' "$log" || { echo "guest did not finish"; exit 1; }
+! grep '^FAIL: ' "$log" && grep -q '^RESULT: ALL PASS' "$log"
