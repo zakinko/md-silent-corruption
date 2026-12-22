@@ -1,0 +1,47 @@
+From 2409f3a5b39c0f7c6584480f5ed475ce2a709b45 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 12:12:40 +0900
+Subject: [PATCH 8/8] TEST ONLY: libata: a knob to hold EH back
+
+Lets the runtime test complete a timed-out command before EH looks at
+it.  Not for upstream.
+---
+ drivers/ata/libata-eh.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/ata/libata-eh.c b/drivers/ata/libata-eh.c
+index 91e7058d3331..8e1da8277206 100644
+--- a/drivers/ata/libata-eh.c
++++ b/drivers/ata/libata-eh.c
+@@ -15,6 +15,7 @@
+ #include <linux/blkdev.h>
+ #include <linux/export.h>
+ #include <linux/pci.h>
++#include <linux/delay.h>
+ #include <scsi/scsi.h>
+ #include <scsi/scsi_host.h>
+ #include <scsi/scsi_eh.h>
+@@ -593,6 +594,10 @@ void ata_scsi_error(struct Scsi_Host *host)
+ 	WARN_ON(!list_empty(&eh_work_q));
+ }
+ 
++/* Test only: hold EH back so that a timed-out command can complete first */
++static unsigned int eh_test_delay_ms;
++module_param(eh_test_delay_ms, uint, 0644);
++
+ /**
+  * ata_scsi_cmd_error_handler - error callback for a list of commands
+  * @host:	scsi host containing the port
+@@ -613,6 +618,9 @@ int ata_scsi_cmd_error_handler(struct Scsi_Host *host, struct ata_port *ap,
+ 	struct scsi_cmnd *scmd, *tmp;
+ 	int nr_timedout = 0;
+ 
++	if (eh_test_delay_ms)
++		msleep(eh_test_delay_ms);
++
+ 	/* make sure sff pio task is not running */
+ 	ata_sff_flush_pio_task(ap);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

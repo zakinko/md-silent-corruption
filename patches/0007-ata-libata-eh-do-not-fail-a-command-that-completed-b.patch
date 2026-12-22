@@ -1,0 +1,43 @@
+From 62ec4b5fd0d6775b562a4b615f18267255c12c74 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 12:12:23 +0900
+Subject: [PATCH 7/8] ata: libata-eh: do not fail a command that completed
+ before EH ran
+
+When a command times out and the drive then completes it before EH
+looks at it, ata_scsi_cmd_error_handler() finds no active qc for it and
+hands it to scsi_eh_finish_cmd() with its result 0 and its retries
+used up, meaning to complete it successfully.  scsi_eh_flush_done_q()
+however takes a result of 0 on a command it does not retry for one
+that never completed, and sets DID_TIME_OUT, so the command fails with
+an I/O error even though the drive completed it.
+
+Set SCMD_FORCE_EH_SUCCESS on it, which tells SCSI EH to leave the
+result alone, as ata_qc_complete() already does for a CDL command that
+completed with sense data.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/ata/libata-eh.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/ata/libata-eh.c b/drivers/ata/libata-eh.c
+index f99e422dfd9f..91e7058d3331 100644
+--- a/drivers/ata/libata-eh.c
++++ b/drivers/ata/libata-eh.c
+@@ -678,6 +678,12 @@ int ata_scsi_cmd_error_handler(struct Scsi_Host *host, struct ata_port *ap,
+ 			 * Successfully complete it.
+ 			 */
+ 			scmd->retries = scmd->allowed;
++			/*
++			 * The result is 0, which scsi_eh_flush_done_q()
++			 * would take for a command that never completed
++			 * and fail with DID_TIME_OUT.
++			 */
++			scmd->flags |= SCMD_FORCE_EH_SUCCESS;
+ 			scsi_eh_finish_cmd(scmd, &ap->eh_done_q);
+ 		}
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+

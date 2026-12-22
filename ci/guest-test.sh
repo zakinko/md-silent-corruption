@@ -336,6 +336,35 @@ nilfs_timeout_case() {
 # A write that outlives its command timeout on an AHCI disk: libata EH
 # takes the command over, and the block layer has to report the error
 # as a timeout, not as a plain I/O error.
+sata_race_case() {
+	echo "=== libata-race"
+	knob=/sys/module/libata/parameters/eh_test_delay_ms
+	[ -f $knob ] || { echo "libata-race: skipped, no EH delay knob"; return; }
+	sd=
+	for d in /sys/block/sd*; do
+		grep -q "QEMU HARDDISK" $d/device/model 2>/dev/null && sd=${d##*/}
+	done
+	[ -n "$sd" ] || { expect "libata-race: AHCI disk present" 1; return; }
+	echo 1 > /sys/block/$sd/device/timeout
+	tmo=$(cat /sys/block/$sd/device/iotmo_cnt)
+	dmesg -c >/dev/null
+	# the second 64 KiB is charged two seconds at 32 KiB a second: it
+	# times out after one, and the drive completes it while EH sleeps
+	echo "QMP-THROTTLE sata0dev 32768"
+	sleep 5
+	echo 5000 > $knob
+	dd if=/dev/zero of=/dev/$sd bs=64k count=2 oflag=direct 2>&1
+	rc=$?
+	echo 0 > $knob
+	echo "dd rc=$rc iotmo_cnt $tmo -> $(cat /sys/block/$sd/device/iotmo_cnt)"
+	dmesg | grep -E "ata[0-9]|$sd" | tail -20
+	expect "libata-race-control: the write timed out" \
+		$([ $(($(cat /sys/block/$sd/device/iotmo_cnt))) -gt $((tmo)) ]; echo $?)
+	expect "libata-race-control: EH found nothing to recover" \
+		$(dmesg | grep -qE "ata[0-9.]+: .*(frozen|exception)"; [ $? -ne 0 ]; echo $?)
+	expect "libata-race: a write the drive completed succeeds" $rc
+}
+
 sata_timeout_case() {
 	echo "=== libata-timeout"
 	sd=
@@ -380,6 +409,7 @@ if [ -d $CFS ]; then
 	# last: the scsi_debug disk may be left offline
 	scsi_timeout_case
 	# after everything: EH may leave the AHCI link reset or the disk disabled
+	sata_race_case
 	sata_timeout_case
 else
 	expect "null_blk configfs present" 1

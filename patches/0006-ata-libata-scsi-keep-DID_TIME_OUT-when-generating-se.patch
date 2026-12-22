@@ -1,40 +1,43 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 070e5ab21af996ddaabca0d2cc50270410cd5dcc Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 18:00:00 +0900
-Subject: [PATCH] ata: libata-scsi: keep DID_TIME_OUT when generating sense
+Subject: [PATCH 6/8] ata: libata-scsi: keep DID_TIME_OUT when generating sense
  data
 
 Since commit 8e59a2a5459f ("ata: libata: Set DID_TIME_OUT for commands
 that actually timed out"), ata_scsi_cmd_error_handler() gives a command
 that EH finds still outstanding the host byte DID_TIME_OUT.  When EH
 then completes it with an error and without sense data from the
-device, ata_gen_ata_sense() builds the sense data with
-scsi_set_sense(), which sets the whole result to
-SAM_STAT_CHECK_CONDITION and drops the host byte again, so the SCSI
-midlayer cannot tell the command from one the drive failed.
+device, ata_gen_ata_sense() and ata_gen_passthru_sense() build the
+sense data with scsi_set_sense(), which sets the whole result to
+SAM_STAT_CHECK_CONDITION and drops the host byte again.
 
-Set only the sense buffer and the status byte there, as
-ata_eh_request_sense() and ata_eh_get_ncq_success_sense() already do
-for sense data read from the device, so that the host byte EH chose
-is kept.
+Build the sense buffer with scsi_set_sense_buffer(), as
+ata_eh_request_sense() and ata_eh_get_ncq_success_sense() do, and set
+only the status byte, so that the host byte EH chose is kept.
 
-This covers commands to ATA disks.  The ATA pass-through branch of
-ata_scsi_qc_complete() and atapi_qc_complete() set their result as
-before.  A command that libsas hands to EH through
-sas_ata_task_abort() is also still outstanding when EH runs, so EH
-marks it DID_TIME_OUT too, and it now keeps that host byte.
+On its own this does not change whether the SCSI midlayer retries the
+command or the block status it completes with.  What changes is the
+result printed in the kernel log, and the host_status an SG_IO caller
+sees, for ATA, ATA pass-through and ATAPI commands alike.  For ATAPI,
+atapi_qc_complete() now leaves the status byte alone because the host
+byte is set, and the CHECK CONDITION set here stays.
+
+A command that libsas hands to EH through sas_ata_task_abort() is also
+still outstanding when EH runs, so EH marks it DID_TIME_OUT too, and it
+now keeps that host byte.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/ata/libata-scsi.c | 23 +++++++++++++++++++----
- 1 file changed, 19 insertions(+), 4 deletions(-)
+ drivers/ata/libata-scsi.c | 27 +++++++++++++++++++++------
+ 1 file changed, 21 insertions(+), 6 deletions(-)
 
 diff --git a/drivers/ata/libata-scsi.c b/drivers/ata/libata-scsi.c
-index 87a5749..3cf9201 100644
+index 87a57495d2e4..5e8b45d69372 100644
 --- a/drivers/ata/libata-scsi.c
 +++ b/drivers/ata/libata-scsi.c
-@@ -1033,6 +1033,21 @@ static void ata_gen_passthru_sense(struct ata_queued_cmd *qc)
- 		       ATA_PASS_THROUGH_INFORMATION_AVAILABLE);
+@@ -976,6 +976,21 @@ static void ata_to_sense_error(u8 drv_stat, u8 drv_err, u8 *sk, u16 *scode)
+ 	*scode = NO_ADDITIONAL_SENSE_INFORMATION;
  }
  
 +/*
@@ -52,9 +55,27 @@ index 87a5749..3cf9201 100644
 +	set_status_byte(cmd, SAM_STAT_CHECK_CONDITION);
 +}
 +
- /**
-  *	ata_gen_ata_sense - generate a SCSI fixed sense block
-  *	@qc: Command that we are erroring out
+ /*
+  *	ata_gen_passthru_sense - Generate check condition sense block.
+  *	@qc: Command that completed.
+@@ -1003,7 +1018,7 @@ static void ata_gen_passthru_sense(struct ata_queued_cmd *qc)
+ 		ata_dev_dbg(dev,
+ 			    "missing result TF: can't generate ATA PT sense data\n");
+ 		if (qc->err_mask)
+-			ata_scsi_set_sense(dev, cmd, ABORTED_COMMAND,
++			ata_scsi_err_sense(dev, cmd, ABORTED_COMMAND,
+ 					   NO_ADDITIONAL_SENSE_INFORMATION);
+ 		return;
+ 	}
+@@ -1016,7 +1031,7 @@ static void ata_gen_passthru_sense(struct ata_queued_cmd *qc)
+ 	    tf->status & (ATA_BUSY | ATA_DF | ATA_ERR | ATA_DRQ)) {
+ 		ata_to_sense_error(tf->status, tf->error,
+ 				   &sense_key, &sense_code);
+-		ata_scsi_set_sense(qc->dev, cmd, sense_key, sense_code);
++		ata_scsi_err_sense(qc->dev, cmd, sense_key, sense_code);
+ 		return;
+ 	}
+ 
 @@ -1050,14 +1065,14 @@ static void ata_gen_ata_sense(struct ata_queued_cmd *qc)
  
  	if (ata_dev_disabled(dev)) {
@@ -91,5 +112,5 @@ index 87a5749..3cf9201 100644
  }
  
 -- 
-2.54.0
+2.54.0 (Apple Git-157)
 
