@@ -26,14 +26,14 @@ marks it DID_TIME_OUT too, and it now keeps that host byte.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/ata/libata-scsi.c | 21 +++++++++++++++++----
- 1 file changed, 17 insertions(+), 4 deletions(-)
+ drivers/ata/libata-scsi.c | 23 +++++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/ata/libata-scsi.c b/drivers/ata/libata-scsi.c
-index 87a57495d2e4..998f6d7639fc 100644
+index 87a5749..3cf9201 100644
 --- a/drivers/ata/libata-scsi.c
 +++ b/drivers/ata/libata-scsi.c
-@@ -1033,6 +1033,20 @@ static void ata_gen_passthru_sense(struct ata_queued_c
+@@ -1033,6 +1033,21 @@ static void ata_gen_passthru_sense(struct ata_queued_cmd *qc)
  		       ATA_PASS_THROUGH_INFORMATION_AVAILABLE);
  }
  
@@ -46,15 +46,16 @@ index 87a57495d2e4..998f6d7639fc 100644
 +static void ata_scsi_err_sense(struct ata_device *dev,
 +			       struct scsi_cmnd *cmd, u8 sk, u16 code)
 +{
-+	scsi_set_sense_buffer(dev->flags & ATA_DFLAG_D_SENSE,
-+			      cmd->sense_buffer, sk, code);
++	bool d_sense = (dev->flags & ATA_DFLAG_D_SENSE);
++
++	scsi_set_sense_buffer(d_sense, cmd->sense_buffer, sk, code);
 +	set_status_byte(cmd, SAM_STAT_CHECK_CONDITION);
 +}
 +
  /**
   *	ata_gen_ata_sense - generate a SCSI fixed sense block
   *	@qc: Command that we are erroring out
-@@ -1050,14 +1064,14 @@ static void ata_gen_ata_sense(struct ata_queued_cmd *q
+@@ -1050,14 +1065,14 @@ static void ata_gen_ata_sense(struct ata_queued_cmd *qc)
  
  	if (ata_dev_disabled(dev)) {
  		/* Device disabled after error recovery */
@@ -71,7 +72,7 @@ index 87a57495d2e4..998f6d7639fc 100644
  				   LU_ACCESS_NOT_AUTHORIZED);
  		return;
  	}
-@@ -1078,7 +1092,7 @@ static void ata_gen_ata_sense(struct ata_queued_cmd *q
+@@ -1078,7 +1093,7 @@ static void ata_gen_ata_sense(struct ata_queued_cmd *qc)
  
  		ata_to_sense_error(tf->status, tf->error,
  				   &sense_key, &sense_code);
@@ -80,7 +81,7 @@ index 87a57495d2e4..998f6d7639fc 100644
  		return;
  	}
  
-@@ -1087,7 +1101,7 @@ aborted:
+@@ -1087,7 +1102,7 @@ static void ata_gen_ata_sense(struct ata_queued_cmd *qc)
  		"Could not decode error 0x%x, status 0x%x (err_mask=0x%x)\n",
  		tf->error, tf->status, qc->err_mask);
  aborted:
