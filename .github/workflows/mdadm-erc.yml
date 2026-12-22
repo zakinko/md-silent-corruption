@@ -22,7 +22,8 @@ jobs:
         run: |
           git clone -q https://github.com/md-raid-utilities/mdadm.git base
           git -C base checkout -q 5848962
-          cp -a base fix
+          cp -a base fix; cp -a base prev
+          (cd prev && git -c user.name=t -c user.email=t@t am -q ../ci/patches-prev/*.patch)
           cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -3
       - name: checkpatch
         run: |
@@ -71,7 +72,7 @@ jobs:
           cppcheck --enable=warning,style,portability --inline-suppr -q erc.c 2>&1 || true
       - name: build
         run: |
-          for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
+          for t in base fix prev; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
       - name: static
         run: |
           mkdir -p out
@@ -107,3 +108,6 @@ jobs:
         run: |
           gcc -Wall -Werror -shared -fPIC -o erc-fake-ata.so ci/tools/erc-fake-ata.c -ldl
           sudo bash ci/tools/erc-fake-ata.sh $PWD/fix/mdadm $PWD/erc-fake-ata.so
+          echo "== the same three cut off jobs with the patch before this one, which must fail all"
+          rc=0; sudo bash ci/tools/erc-fake-ata.sh $PWD/prev/mdadm $PWD/erc-fake-ata.so race || rc=$?
+          [ $rc = 3 ] || { echo "prev: $rc of 3 left short"; exit 1; }

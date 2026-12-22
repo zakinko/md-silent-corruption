@@ -1,0 +1,2903 @@
+From b9069c94522b34cb294365c93451c1f03ac3dfa1 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 02:23:55 +0900
+Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
+ state
+
+A drive with a sector it cannot read may retry for a minute or more
+before it reports the error.  While the array has redundancy that is
+wasted time: md would read the sector from another member and write it
+back, but the array stalls in the meantime, and the kernel's 30 second
+command timer usually expires first and resets the link.  The usual
+advice is to set a short limit (smartctl -l scterc,70,70) and keep it.
+Once the array is degraded the same short limit works against the
+user, because there is nothing left to rebuild the sector from and the
+drive's own retries are the last chance to read it.
+
+Add an ERC line to mdadm.conf.  The monitor sets the "optimal" limit on
+a drive while every array on it has redundancy, and the "degraded" one,
+by default the drive's own, once any of them has none, together with
+the command timer for each state.  The decision is made per drive
+because the limit belongs to the drive, and a drive commonly holds
+members of several arrays through partitions; arrays in /proc/mdstat
+that the monitor does not watch count too, RAID0 or linear never has
+redundancy, and neither has an array whose sync_action is resync,
+recover or reshape, since md cannot trust the parity past the resync
+point.  A mirror with an empty slot but two working copies still has
+redundancy.
+
+ATA drives take the limit from SCT Error Recovery Control, SCSI drives
+from the RECOVERY TIME LIMIT of the Read-Write Error Recovery mode
+page.  The command timer is raised whatever the drive answers but
+lowered only when the drive took the shorter limit, and a degraded
+limit left to the drive gets a 180 second timer unless one is given.
+The limit does not survive a power cycle, so a drive is set again every
+ten minutes as well as when its state changes, skipping ATA drives in
+Standby; one that failed is retried after an interval growing to an
+hour.  Each drive is sent one command per pass, waiting as long as its
+command timer, so a drive that is slow to answer delays the others by
+one command at a time.  A monitor that is stopped puts the drives back
+to the degraded setting, and so does one that sees a drive leave every
+array, unless the drive left because it failed.  A drive at the
+degraded setting is read back every ten minutes rather than set again.
+--oneshot sets nothing, since it leaves no monitor behind to follow the
+arrays.  A line in error is reported by the monitor and ignored without
+stopping it.  Drives behind USB are left alone.  What the drives refuse
+or fail to take goes out as ErcFailed and ErcWarning events.
+
+The monitor no longer refuses to run with --scan when the config has an
+ERC line but no mail address or program, since setting the limits is
+then the reason it runs.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Makefile            |   2 +-
+ config.c            | 168 +++++++-
+ erc.c               | 994 ++++++++++++++++++++++++++++++++++++++++++++
+ man/mdadm.conf.5.in | 146 +++++++
+ mdadm.h             |  75 ++++
+ mdmonitor.c         | 881 ++++++++++++++++++++++++++++++++++++++-
+ mdstat.c            |  19 +-
+ mdstat.h            |   1 +
+ tests/07monitor-erc | 261 ++++++++++++
+ udev.c              |   8 +-
+ udev.h              |   2 +-
+ 11 files changed, 2543 insertions(+), 14 deletions(-)
+ create mode 100644 erc.c
+ create mode 100644 tests/07monitor-erc
+
+diff --git a/Makefile b/Makefile
+index df6ca60..e149a93 100644
+--- a/Makefile
++++ b/Makefile
+@@ -172,7 +172,7 @@ OBJS = mdadm.o config.o policy.o mdstat.o  ReadMe.o uuid.o util.o maps.o lib.o u
+        mddev.o super0.o super1.o super-ddf.o super-intel.o bitmap.o \
+        super-mbr.o super-gpt.o \
+        restripe.o sysfs.o sha1.o mapfile.o crc32.o msg.o xmalloc.o \
+-       platform-intel.o probe_roms.o crc32c.o drive_encryption.o
++       platform-intel.o probe_roms.o crc32c.o drive_encryption.o erc.o
+ 
+ CHECK_OBJS = restripe.o uuid.o sysfs.o maps.o lib.o xmalloc.o dlink.o
+ 
+diff --git a/config.c b/config.c
+index 2556ce5..db5e41b 100644
+--- a/config.c
++++ b/config.c
+@@ -85,7 +85,7 @@ char DefaultAltConfDir[] = CONFFILE2 ".d";
+ 
+ enum linetype { Devices, Array, Mailaddr, Mailfrom, Program, CreateDev,
+ 		Homehost, HomeCluster, AutoMode, Policy, PartPolicy, Sysfs,
+-		MonitorDelay, EncryptionNoVerify, Probing, ImsmDisableOrom, LTEnd };
++		MonitorDelay, EncryptionNoVerify, Probing, ImsmDisableOrom, Erc, LTEnd };
+ char *keywords[] = {
+ 	[Devices]  = "devices",
+ 	[Array]    = "array",
+@@ -103,6 +103,7 @@ char *keywords[] = {
+ 	[EncryptionNoVerify] = "ENCRYPTION_NO_VERIFY",
+ 	[Probing] = "probing",
+ 	[ImsmDisableOrom] = "IMSM_DISABLE_OROM",
++	[Erc]      = "erc",
+ 	[LTEnd]    = NULL
+ };
+ 
+@@ -816,6 +817,153 @@ void monitordelayline(char *line)
+ 	}
+ }
+ 
++static struct erc_policy erc_policy;
++
++/*
++ * ERC optimal=<ds> [degraded=<ds>] [optimal-timeout=<s>]
++ *     [degraded-timeout=<s>]
++ * Times for the drive are in deciseconds, as SCT Error Recovery Control
++ * takes them; the SCSI command timer is in seconds.  A command timer for
++ * the degraded state without one for the optimal state would never be put
++ * back, so the optimal one then defaults to the kernel's 30 seconds.
++ */
++#define ERC_KERNEL_TIMEOUT	(30)
++#define ERC_DEGRADED_TIMEOUT	(180)
++/* longer than any recovery a drive is known to attempt */
++#define ERC_MAX_TIMEOUT		(600)
++
++/*
++ * The words of the ERC line are kept and read only when the policy is
++ * asked for, so that what is wrong with the line is said by the monitor,
++ * which acts on it, and not by every other mode that reads the file.
++ */
++static char **erc_words;
++static int erc_nwords, erc_nlines;
++static bool erc_parsed;
++
++static void ercline(char *line)
++{
++	char *w;
++
++	if (erc_nlines++)
++		return;
++	for (w = dl_next(line); w != line; w = dl_next(w)) {
++		erc_words = xrealloc(erc_words, (size_t)(erc_nwords + 1) *
++				     sizeof(*erc_words));
++		erc_words[erc_nwords++] = xstrdup(w);
++	}
++}
++
++#define erc_warn(report, ...)	do { if (report) pr_err(__VA_ARGS__); } while (0)
++
++static void erc_parse(bool report)
++{
++	static const char * const words[] = {
++		"optimal=", "degraded=", "optimal-timeout=", "degraded-timeout="
++	};
++	bool given[ARRAY_SIZE(words)] = { false };
++	char *ep;
++	unsigned int i;
++	int k;
++	long v;
++
++	memset(&erc_policy, 0, sizeof(erc_policy));
++	erc_parsed = true;
++	if (!erc_nlines)
++		return;
++	erc_policy.seen = true;
++	if (erc_nlines > 1) {
++		erc_warn(report, "more than one ERC line; the ERC line is ignored\n");
++		erc_policy.bad = true;
++		return;
++	}
++	for (k = 0; k < erc_nwords; k++) {
++		char *w = erc_words[k];
++
++		for (i = 0; i < ARRAY_SIZE(words); i++)
++			if (strncasecmp(w, words[i], strlen(words[i])) == 0)
++				break;
++		if (i == ARRAY_SIZE(words)) {
++			erc_warn(report, "unrecognised word on ERC line: %s\n", w);
++			erc_policy.bad = true;
++			continue;
++		}
++		/* digits only: strtol() would take a sign and blanks */
++		ep = w + strlen(words[i]);
++		v = 0;
++		while (isdigit((unsigned char)*ep) && v <= 0xffff)
++			v = v * 10 + (*ep++ - '0');
++		if (ep == w + strlen(words[i]) || *ep ||
++		    v > (i < 2 ? 0xffff : ERC_MAX_TIMEOUT)) {
++			erc_warn(report, "invalid value on ERC line: %s\n", w);
++			erc_policy.bad = true;
++			continue;
++		}
++		if (given[i])
++			erc_warn(report, "ERC %s given twice; the last one is used\n",
++				 words[i]);
++		given[i] = true;
++		switch (i) {
++		case 0:
++			erc_policy.optimal = (unsigned int)v;
++			break;
++		case 1:
++			erc_policy.degraded = (unsigned int)v;
++			break;
++		case 2:
++			erc_policy.optimal_timeout = (int)v;
++			break;
++		default:
++			erc_policy.degraded_timeout = (int)v;
++			break;
++		}
++	}
++	if (erc_policy.optimal == 0) {
++		erc_warn(report, "ERC line needs optimal= with a limit above 0\n");
++		erc_policy.bad = true;
++	}
++	/*
++	 * A degraded drive left to recover for as long as it likes, or for
++	 * longer than the command timer, would be reset by the kernel before
++	 * it gives up.  degraded-timeout=0 given on the line keeps the timer.
++	 */
++	if (!given[3] &&
++	    (erc_policy.degraded == 0 ||
++	     erc_policy.degraded >= 10 * (unsigned int)(erc_policy.optimal_timeout ?
++				      erc_policy.optimal_timeout : ERC_KERNEL_TIMEOUT))) {
++		erc_policy.timeout_defaulted = true;
++		erc_policy.degraded_timeout = ERC_DEGRADED_TIMEOUT;
++	}
++	if (erc_policy.degraded_timeout && !erc_policy.optimal_timeout)
++		erc_policy.optimal_timeout = ERC_KERNEL_TIMEOUT;
++	/*
++	 * A timer shorter than the limit resets the drive before it gives
++	 * up, which is what the short limit is there to prevent.  With no
++	 * optimal-timeout= and no degraded-timeout= the timer is left alone,
++	 * and it is compared with the kernel's default.
++	 */
++	if (erc_policy.optimal >= 10 * (unsigned int)(erc_policy.optimal_timeout ?
++				   erc_policy.optimal_timeout : ERC_KERNEL_TIMEOUT)) {
++		erc_warn(report, "ERC optimal= is not shorter than %s command timer\n",
++			 given[2] ? "its" : "the default");
++		erc_policy.bad = true;
++	}
++	/* degraded-timeout=0 leaves the timer, as a rule the kernel's 30 s */
++	if (erc_policy.degraded &&
++	    erc_policy.degraded >= 10 * (unsigned int)(erc_policy.degraded_timeout ?
++				    erc_policy.degraded_timeout : ERC_KERNEL_TIMEOUT)) {
++		erc_warn(report, "ERC degraded= is not shorter than %s\n",
++			 given[3] ? "degraded-timeout=" : "the default degraded-timeout");
++		if (given[3])
++			erc_policy.bad = true;
++	}
++	if (erc_policy.bad)
++		erc_warn(report, "the ERC line is ignored\n");
++	else if (erc_policy.timeout_defaulted)
++		erc_warn(report, "ERC: degraded-timeout not given, using %d seconds\n",
++			 erc_policy.degraded_timeout);
++}
++
+ static bool sata_opal_encryption_no_verify;
+ void encryption_no_verify_line(char *line)
+ {
+@@ -1047,6 +1195,9 @@ void conf_file(FILE *f)
+ 		case Probing:
+ 			probing_line(line);
+ 			break;
++		case Erc:
++			ercline(line);
++			break;
+ 		case ImsmDisableOrom:
+ 			imsm_disable_orom_line(line);
+ 			break;
+@@ -1207,6 +1358,21 @@ char *conf_get_homecluster(void)
+ 	return home_cluster;
+ }
+ 
++const struct erc_policy *conf_get_erc_policy(void)
++{
++	load_conffile();
++	if (!erc_parsed)
++		erc_parse(false);
++	return erc_policy.seen && !erc_policy.bad ? &erc_policy : NULL;
++}
++
++/* Say what is wrong with the ERC line, for the monitor that acts on it. */
++void conf_report_erc_policy(void)
++{
++	load_conffile();
++	erc_parse(true);
++}
++
+ int conf_get_monitor_delay(void)
+ {
+ 	load_conffile();
+diff --git a/erc.c b/erc.c
+new file mode 100644
+index 0000000..9f45ad9
+--- /dev/null
++++ b/erc.c
+@@ -0,0 +1,994 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Switch the drive's error recovery time limit with the array's redundancy.
++ *
++ * While an array has redundancy, a drive that gives up on a bad sector
++ * quickly lets md rebuild the sector from the other members and write it
++ * back.  A drive that keeps retrying for a minute instead stalls the
++ * array, and the SCSI command timer usually expires first and resets the
++ * link.  Once the array is degraded there is nothing left to rebuild
++ * from, and the drive's own retries are the last chance to read the data.
++ *
++ * ATA drives take the limit from the SCT Error Recovery Control command,
++ * SCSI drives from the RECOVERY TIME LIMIT field of the Read-Write Error
++ * Recovery mode page.
++ */
++
++#include "mdadm.h"
++
++#include <ctype.h>
++#include <scsi/sg.h>
++#include <scsi/scsi.h>
++
++/* when sysfs does not give the command timer */
++#define ERC_SG_TIMEOUT_MS	(30000)
++/* long enough for a drive in Standby to spin up */
++#define ERC_SG_SPINUP_MS	(30000)
++
++/*
++ * Commands wait as long as the kernel's command timer of the drive: a
++ * drive busy with its own retries answers within it or is reset anyway,
++ * and libata, which holds a non-NCQ command back while NCQ commands are
++ * queued with the SCSI timer already running, sends the whole port
++ * through error handling when a shorter one runs out.
++ */
++static unsigned int erc_timeout_ms = ERC_SG_TIMEOUT_MS;
++/* the sense key of the last command that failed, -1 if none came back */
++static int erc_last_key = -1;
++/* how long the last command took, in milliseconds */
++static long erc_last_ms;
++/*
++ * libata reports a command that timed out, or that its error handling
++ * gave up on, as ABORTED COMMAND (ata_to_sense_error() falls back to it,
++ * and so does a pass-through command with no result taskfile), the same
++ * sense key a drive's own abort gets.  A drive answers an abort at once,
++ * so one that took this long is taken for a timeout.
++ */
++#define ERC_SLOW_ABORT_MS	(5000)
++#define ERC_SENSE_LEN		(32)
++#define ERC_SECTOR		(512)
++
++/* SAT-3 ATA PASS-THROUGH (16) command */
++#define ATA_PASS_THROUGH_16	(0x85)
++#define ATA_PROT_PIO_DATA_IN	(4)
++#define ATA_PROT_PIO_DATA_OUT	(5)
++/* BYTE_BLOCK=1, T_LENGTH=2 (count in the COUNT field), T_DIR as given */
++#define ATA_PT_FLAGS_IN		(0x0e)
++#define ATA_PT_FLAGS_OUT	(0x06)
++
++#define ATA_CMD_IDENTIFY	(0xec)
++#define ATA_CMD_SMART		(0xb0)
++#define ATA_CMD_WRITE_LOG_EXT	(0x3f)
++/* SAT-3 ATA PASS-THROUGH (16): EXTEND, for a 48-bit command */
++#define ATA_PT_EXTEND		(0x01)
++#define ATA_SMART_WRITE_LOG	(0xd6)
++#define ATA_SMART_LBA_MID	(0x4f)
++#define ATA_SMART_LBA_HIGH	(0xc2)
++/* ACS-3 SCT Command Transport: commands are written to log address E0h */
++#define ATA_SCT_COMMAND_LOG	(0xe0)
++
++/*
++ * IDENTIFY DEVICE word 206 (SCT Command Transport): bit 0 says SCT is
++ * supported, bit 3 that SCT Error Recovery Control is (ACS-3 r5 7.12.7.74,
++ * and 8.2.2 for how SCT capabilities are found).
++ */
++#define ATA_ID_SCT_WORD		(206)
++/*
++ * ACS-3 r5 7.12.7.40: IDENTIFY DEVICE word 84 bit 5, the GPL feature set
++ * is supported; bits 15:14 are 01b when the word is valid.
++ */
++#define ATA_ID_CFS_EXT_WORD	(84)
++#define ATA_ID_GPL		(1 << 5)
++#define ATA_ID_SCT_SUPPORTED	(1 << 0)
++#define ATA_ID_SCT_ERC		(1 << 3)
++
++/* ACS-3 r5 8.3.3 SCT Error Recovery Control command */
++#define SCT_ACTION_ERC		(0x0003)
++#define SCT_ERC_SET_TIMER	(0x0001)
++#define SCT_ERC_READ_TIMER	(0x0001)
++#define SCT_ERC_WRITE_TIMER	(0x0002)
++
++/* SPC-4 MODE SENSE (10) / MODE SELECT (10) */
++#define SCSI_MODE_SENSE_10	(0x5a)
++#define SCSI_MODE_SELECT_10	(0x55)
++#define MODE_PC_CURRENT		(0x00)
++#define MODE_PC_CHANGEABLE	(0x01)
++#define MODE_HDR10_LEN		(8)
++#define MODE_SELECT_PF		(0x10)
++#define MODE_SENSE_DBD		(0x08)
++#define MODE_PAGE_PS		(0x80)
++#define MODE_PAGE_CODE_MASK	(0x3f)
++#define MODE_PAGE_SPF		(0x40)	/* SPC-4: sub_page format follows */
++#define MODE_BUF_LEN		(256)
++
++/*
++ * SBC-3 Read-Write Error Recovery mode page (01h; the clause number moves
++ * between SBC-3 revisions): the RECOVERY TIME LIMIT field is bytes 10 and
++ * 11, in milliseconds.  Zero asks the device to use
++ * its default.
++ */
++#define RW_ERR_RECOVERY_PAGE	(0x01)
++#define RW_ERR_RECOVERY_LEN	(12)
++#define RW_ERR_RTL_OFFSET	(10)
++
++static void put_be16(unsigned char *p, unsigned int v)
++{
++	p[0] = (unsigned char)(v >> 8);
++	p[1] = (unsigned char)v;
++}
++
++static void put_le16(unsigned char *p, unsigned int v)
++{
++	p[0] = (unsigned char)v;
++	p[1] = (unsigned char)(v >> 8);
++}
++
++/* SPC-4: the sense key of fixed (70h/71h) and descriptor (72h/73h) sense */
++#define SENSE_KEY_NO_SENSE		(0x0)
++#define SENSE_KEY_RECOVERED_ERROR	(0x1)
++#define SENSE_KEY_ILLEGAL_REQUEST	(0x5)
++#define SENSE_KEY_UNIT_ATTENTION	(0x6)
++#define SENSE_KEY_ABORTED_COMMAND	(0xb)
++
++static int sense_key(const unsigned char *sense)
++{
++	switch (sense[0] & 0x7f) {
++	case 0x70:
++	case 0x71:
++		return sense[2] & 0x0f;
++	case 0x72:
++	case 0x73:
++		return sense[1] & 0x0f;
++	default:
++		return -1;
++	}
++}
++
++/*
++ * @got, if not NULL, is set to the number of bytes the device returned.
++ * @sensebuf, if not NULL, receives ERC_SENSE_LEN bytes of sense data, of
++ * which @sense_len were written, and CHECK CONDITION is then not a failure.
++ *
++ * A UNIT ATTENTION, which a device reports once after a reset or power on
++ * without running the command (SPC-4), is answered by sending it again.
++ *
++ * Return: 0 on success, including RECOVERED ERROR, 1 if the device
++ * rejected the command as ILLEGAL REQUEST (it does not support it), -1 on
++ * any other failure.
++ */
++static int erc_sg_io(int fd, unsigned char *cdb, unsigned char cdb_len,
++		     int dir, void *buf, unsigned int len, unsigned int *got,
++		     unsigned char *sensebuf, unsigned int *sense_len)
++{
++	unsigned char own[ERC_SENSE_LEN] = {0};
++	unsigned char *sense = sensebuf ? sensebuf : own;
++	struct timespec t0, t1;
++	sg_io_hdr_t sg;
++	bool clocked;
++	int tries;
++
++	for (tries = 0; ; tries++) {
++		memset(&sg, 0, sizeof(sg));
++		sg.interface_id = 'S';
++		sg.cmd_len = cdb_len;
++		sg.cmdp = cdb;
++		memset(sense, 0, ERC_SENSE_LEN);
++		sg.mx_sb_len = ERC_SENSE_LEN;
++		sg.sbp = sense;
++		sg.dxfer_direction = dir;
++		sg.dxfer_len = len;
++		sg.dxferp = buf;
++		sg.timeout = erc_timeout_ms;
++		erc_last_key = -1;
++		erc_last_ms = 0;
++
++		/* without a clock every abort is taken for the drive's own */
++		clocked = clock_gettime(CLOCK_MONOTONIC, &t0) == 0;
++		if (ioctl(fd, SG_IO, &sg) < 0)
++			return -1;
++		if (clocked && clock_gettime(CLOCK_MONOTONIC, &t1) == 0)
++			erc_last_ms = (t1.tv_sec - t0.tv_sec) * 1000 +
++				(t1.tv_nsec - t0.tv_nsec) / 1000000;
++		if (sense_len)
++			*sense_len = sg.sb_len_wr;
++		if (sg.sb_len_wr > 2)
++			erc_last_key = sense_key(sense);
++		if (erc_last_key != SENSE_KEY_UNIT_ATTENTION || tries > 0)
++			break;
++	}
++	if ((sg.info & SG_INFO_OK_MASK) != SG_INFO_OK &&
++	    !(sensebuf && sg.sb_len_wr > 0 && sg.host_status == 0)) {
++		if (sg.sb_len_wr <= 2 || sg.host_status != 0)
++			return -1;
++		if (sense_key(sense) == SENSE_KEY_ILLEGAL_REQUEST)
++			return 1;
++		/* SPC-4: the command completed, with recovery */
++		if (sense_key(sense) != SENSE_KEY_RECOVERED_ERROR)
++			return -1;
++	}
++	if (got)
++		*got = sg.resid > 0 && (unsigned int)sg.resid < len ?
++			len - (unsigned int)sg.resid : (sg.resid > 0 ? 0 : len);
++	return 0;
++}
++
++static int ata_identify(int fd, void *buf)
++{
++	unsigned char cdb[16] = {0};
++	unsigned int got;
++	int rv;
++
++	cdb[0] = ATA_PASS_THROUGH_16;
++	cdb[1] = ATA_PROT_PIO_DATA_IN << 1;
++	cdb[2] = ATA_PT_FLAGS_IN;
++	cdb[6] = 1;		/* one 512-byte block */
++	cdb[14] = ATA_CMD_IDENTIFY;
++
++	rv = erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb), SG_DXFER_FROM_DEV,
++		       buf, ERC_SECTOR, &got, NULL, NULL);
++	if (rv != 0)
++		return rv;
++	return got < ERC_SECTOR ? -1 : 0;
++}
++
++/*
++ * The ATA registers that CK_COND returns in the sense data (SAT-3): the
++ * ATA Status Return descriptor (09h) in descriptor format, or in fixed
++ * format ERROR, STATUS, DEVICE and COUNT(7:0) in the INFORMATION field and
++ * LBA(7:0) in byte 9.  A fixed-format answer is taken only with the
++ * additional sense code ATA PASS-THROUGH INFORMATION AVAILABLE (00h/1Dh):
++ * VALID alone says the INFORMATION field holds something, not that it
++ * holds the registers, and some SATLs leave VALID clear anyway.
++ *
++ * Return: true if the sense data carries them.
++ */
++static bool ata_sense_regs(const unsigned char *sense, unsigned int slen,
++			   unsigned int *error, unsigned int *status,
++			   unsigned int *count, unsigned int *lba)
++{
++	if ((sense[0] & 0x7f) == 0x72 && slen >= 8 + 14 &&
++	    sense[7] >= 14 && sense[8] == 0x09 && sense[9] >= 12) {
++		*error = sense[8 + 3];
++		*count = sense[8 + 5];
++		*lba = sense[8 + 7];
++		*status = sense[8 + 13];
++		return true;
++	}
++	if ((sense[0] & 0x7f) != 0x70 || slen < 14 || sense[7] < 6 ||
++	    sense[12] != 0x00 || sense[13] != 0x1d)
++		return false;
++	*error = sense[3];
++	*status = sense[4];
++	*count = sense[6];
++	*lba = sense[9];
++	return true;
++}
++
++/* the last command, which failed, was not answered in time (see above) */
++static bool erc_no_answer(void)
++{
++	return erc_last_ms >= ERC_SLOW_ABORT_MS;
++}
++
++static int erc_failed(void)
++{
++	return erc_no_answer() ? -2 : -1;
++}
++
++/*
++ * ACS-3 CHECK POWER MODE: the COUNT field is 00h in Standby (Standby_z
++ * with the EPC feature set) and 01h in EPC's Standby_y.  It comes back
++ * through the sense data that CK_COND asks for (ata_sense_regs()), with
++ * the sense key RECOVERED ERROR; anything else is not an answer to read.
++ *
++ * COUNT and LBA are N/A on input (ACS-3 r5 7.3.3, Table 30), so they are
++ * sent holding values the answer cannot (Table 204: COUNT 5Ah is
++ * reserved, and LBA bits 18:0 are reserved).  A SATL that hands the
++ * registers it was sent back as the answer has not asked the drive.  So
++ * has one that returns a STATUS without DEVICE READY (6.2.8; the
++ * transport sets it in every answer of a drive that is ready).  Either
++ * way the drive is taken to be awake.
++ */
++#define ATA_CMD_CHECK_POWER_MODE	(0xe5)
++#define ATA_CPM_ECHO_COUNT		(0x5a)
++#define ATA_CPM_ECHO_LBA		(0xa5)
++#define ATA_PROT_NON_DATA		(3)
++#define ATA_PT_CK_COND			(0x20)
++#define ATA_STATUS_DRDY			(0x40)
++
++/* Return: 1 in Standby, 0 if not or not known, -1 on failure. */
++static int ata_in_standby(int fd)
++{
++	unsigned char cdb[16] = {0}, sense[ERC_SENSE_LEN];
++	unsigned int error, status, count, lba, slen = 0;
++	int key;
++
++	cdb[0] = ATA_PASS_THROUGH_16;
++	cdb[1] = ATA_PROT_NON_DATA << 1;
++	cdb[2] = ATA_PT_CK_COND;
++	cdb[6] = ATA_CPM_ECHO_COUNT;
++	cdb[8] = ATA_CPM_ECHO_LBA;
++	cdb[14] = ATA_CMD_CHECK_POWER_MODE;
++	if (erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb), SG_DXFER_NONE,
++		      NULL, 0, NULL, sense, &slen) < 0)
++		return -1;
++	key = sense_key(sense);
++	if (key == SENSE_KEY_ABORTED_COMMAND && erc_no_answer())
++		return -1;
++	if (key != SENSE_KEY_RECOVERED_ERROR && key != SENSE_KEY_NO_SENSE)
++		return 0;
++	if (!ata_sense_regs(sense, slen, &error, &status, &count, &lba))
++		return 0;
++	if (count == ATA_CPM_ECHO_COUNT && lba == ATA_CPM_ECHO_LBA)
++		return 0;
++	if (!(status & ATA_STATUS_DRDY))
++		return 0;
++	return count == 0x00 || count == 0x01;
++}
++
++/*
++ * ACS-3 r5 7.12.7.41: IDENTIFY DEVICE word 85 bit 0, the SMART feature
++ * set is enabled; words 85..87 are valid when word 87 bits 15:14 are 01b.
++ */
++#define ATA_ID_CFS_ENABLE_WORD	(85)
++#define ATA_ID_CFS_DEFAULT_WORD	(87)
++#define ATA_ID_SMART_ENABLED	(1 << 0)
++
++static unsigned int ata_id_word(const unsigned char *id, int n)
++{
++	return id[n * 2] | (unsigned int)id[n * 2 + 1] << 8;
++}
++
++/* Return: 0 with what the drive has in @j, 1 if it has no IDENTIFY. */
++static int ata_caps(int fd, struct erc_job *j)
++{
++	unsigned char id[ERC_SECTOR] = {0};
++	unsigned int w;
++	int rv;
++
++	rv = ata_identify(fd, id);
++	if (rv != 0)
++		return rv;
++	w = ata_id_word(id, ATA_ID_CFS_EXT_WORD);
++	j->gpl = (w & 0xc000) == 0x4000 && (w & ATA_ID_GPL);
++	w = ata_id_word(id, ATA_ID_CFS_DEFAULT_WORD);
++	j->smart_on = (w & 0xc000) == 0x4000 &&
++		(ata_id_word(id, ATA_ID_CFS_ENABLE_WORD) & ATA_ID_SMART_ENABLED);
++	w = ata_id_word(id, ATA_ID_SCT_WORD);
++	j->has_erc = (w & (ATA_ID_SCT_SUPPORTED | ATA_ID_SCT_ERC)) ==
++		(ATA_ID_SCT_SUPPORTED | ATA_ID_SCT_ERC);
++	return 0;
++}
++
++/*
++ * ACS-3 r5 8.2.3: an SCT command is a key page written to the SCT
++ * Command/Status log, with SMART WRITE LOG (7.48.9, B0h/D6h, which needs
++ * SMART enabled) or with WRITE LOG EXT (7.62, 3Fh, the GPL feature set).
++ * WRITE LOG EXT is used where IDENTIFY says GPL is there, so that a
++ * drive with SMART disabled is still reached.
++ */
++static void ata_sct_cdb(unsigned char *cdb, bool ck_cond, bool gpl)
++{
++	memset(cdb, 0, 16);
++	cdb[0] = ATA_PASS_THROUGH_16;
++	cdb[1] = ATA_PROT_PIO_DATA_OUT << 1;
++	cdb[2] = ATA_PT_FLAGS_OUT | (ck_cond ? ATA_PT_CK_COND : 0);
++	cdb[6] = 1;		/* one 512-byte page */
++	cdb[8] = ATA_SCT_COMMAND_LOG;
++	if (gpl) {
++		cdb[1] |= ATA_PT_EXTEND;
++		cdb[14] = ATA_CMD_WRITE_LOG_EXT;
++	} else {
++		cdb[4] = ATA_SMART_WRITE_LOG;
++		cdb[10] = ATA_SMART_LBA_MID;
++		cdb[12] = ATA_SMART_LBA_HIGH;
++		cdb[14] = ATA_CMD_SMART;
++	}
++}
++
++static int ata_set_erc_timer(int fd, bool gpl, unsigned int selection,
++			     unsigned int deciseconds)
++{
++	unsigned char cdb[16], cmd[ERC_SECTOR] = {0};
++
++	/* SCT command words are little-endian */
++	put_le16(cmd + 0, SCT_ACTION_ERC);
++	put_le16(cmd + 2, SCT_ERC_SET_TIMER);
++	put_le16(cmd + 4, selection);
++	put_le16(cmd + 6, deciseconds);
++
++	ata_sct_cdb(cdb, false, gpl);
++	return erc_sg_io(fd, cdb, 16, SG_DXFER_TO_DEV, cmd, ERC_SECTOR,
++			 NULL, NULL, NULL);
++}
++
++/*
++ * ACS-3 SCT Error Recovery Control, function 0002h: the current timer
++ * comes back in the COUNT and LBA(7:0) fields, which CK_COND returns in
++ * the sense data (ata_sense_regs()).  A SATL that answers CK_COND with
++ * neither format gives nothing to read, and one that hands back the
++ * registers it was sent has not read anything either.  Those are the
++ * page count 1 and the log address E0h (8.2.3), which read as a timer of
++ * E001h; mdadm never sets that, and a drive holding it is asked again.
++ */
++#define ATA_STATUS_ERR		(0x01)
++
++#define SCT_ERC_GET_TIMER	(0x0002)
++
++/* Return: the timer, -1 if none came back. */
++static int ata_get_erc_timer(int fd, bool gpl, unsigned int selection)
++{
++	unsigned char cdb[16], cmd[ERC_SECTOR] = {0};
++	unsigned char sense[ERC_SENSE_LEN];
++	unsigned int slen = 0, error, status, count, lba;
++	int key;
++
++	put_le16(cmd + 0, SCT_ACTION_ERC);
++	put_le16(cmd + 2, SCT_ERC_GET_TIMER);
++	put_le16(cmd + 4, selection);
++
++	ata_sct_cdb(cdb, true, gpl);
++	if (erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb), SG_DXFER_TO_DEV,
++		      cmd, ERC_SECTOR, NULL, sense, &slen) < 0)
++		return -1;
++	key = sense_key(sense);
++	if (key != SENSE_KEY_NO_SENSE && key != SENSE_KEY_RECOVERED_ERROR)
++		return -1;
++	if (!ata_sense_regs(sense, slen, &error, &status, &count, &lba))
++		return -1;
++	if ((status & ATA_STATUS_ERR) || error)
++		return -1;
++	if (count == cdb[6] && lba == cdb[8])
++		return -1;
++	return (int)(count | lba << 8);
++}
++
++/*
++ * Read the page with DBD set, so that no block descriptor comes back and
++ * none is sent back with MODE SELECT; a device may still return one.
++ *
++ * Return: the length up to the end of the page, 0 if the device does not
++ * have the page, -1 on failure, -2 if what came back is not the page as
++ * it should be.
++ */
++static int mode_sense_rw(int fd, int pc, unsigned char *buf,
++			 unsigned char **page)
++{
++	unsigned char cdb[10] = {0};
++	unsigned int data_len, bd_len, got;
++	int rv;
++
++	memset(buf, 0, MODE_BUF_LEN);
++	cdb[0] = SCSI_MODE_SENSE_10;
++	cdb[1] = MODE_SENSE_DBD;
++	cdb[2] = (unsigned char)(pc << 6 | RW_ERR_RECOVERY_PAGE);
++	put_be16(cdb + 7, MODE_BUF_LEN);
++	rv = erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb),
++		       SG_DXFER_FROM_DEV, buf, MODE_BUF_LEN, &got, NULL, NULL);
++	if (rv != 0)
++		return rv > 0 ? 0 : -1;
++
++	data_len = ((unsigned int)buf[0] << 8 | buf[1]) + 2;
++	bd_len = (unsigned int)buf[6] << 8 | buf[7];
++	if (data_len > got)
++		data_len = got;
++	if (MODE_HDR10_LEN + bd_len + RW_ERR_RECOVERY_LEN > data_len)
++		return -2;
++	*page = buf + MODE_HDR10_LEN + bd_len;
++	/* The page is sent back whole, so it must lie within what was read. */
++	if (((*page)[0] & (MODE_PAGE_SPF | MODE_PAGE_CODE_MASK)) !=
++	    RW_ERR_RECOVERY_PAGE ||
++	    (unsigned int)(*page)[1] + 2 < RW_ERR_RECOVERY_LEN ||
++	    MODE_HDR10_LEN + bd_len + (unsigned int)(*page)[1] + 2 > data_len)
++		return -2;
++	return (int)(MODE_HDR10_LEN + bd_len + (*page)[1] + 2);
++}
++
++/*
++ * The limit belongs to the whole disk, and so does the SCSI command timer,
++ * so a partition is resolved to the disk that holds it.  /sys/dev/block is
++ * used rather than /sys/class/block, which kernels built with
++ * CONFIG_SYSFS_DEPRECATED do not have.
++ */
++static int erc_disk_sysdir(dev_t devid, char *sysdir, size_t len,
++			   const char **disk)
++{
++	char path[PATH_MAX], part[PATH_MAX + 16];
++	char *slash;
++
++	snprintf(path, sizeof(path), "/sys/dev/block/%u:%u",
++		 major(devid), minor(devid));
++	snprintf(part, sizeof(part), "%s/partition", path);
++	if (access(part, F_OK) == 0)
++		strncat(path, "/..", sizeof(path) - strlen(path) - 1);
++	if (len < PATH_MAX || !realpath(path, sysdir))
++		return -1;
++	slash = strrchr(sysdir, '/');
++	if (!slash || !slash[1])
++		return -1;
++	*disk = slash + 1;
++	return 0;
++}
++
++/**
++ * erc_whole_disk() - the disk a member lives on.
++ * @devid: the member, a whole disk or a partition.
++ * @disk: set to the device number of the whole disk.
++ *
++ * Return: 0 on success, -1 if sysfs does not say.
++ */
++int erc_whole_disk(dev_t devid, dev_t *disk)
++{
++	char sysdir[PATH_MAX], path[PATH_MAX + 32], buf[32];
++	const char *name;
++	unsigned int ma, mi;
++
++	if (erc_disk_sysdir(devid, sysdir, sizeof(sysdir), &name) < 0)
++		return -1;
++	snprintf(path, sizeof(path), "%s/dev", sysdir);
++	if (load_sys(path, buf, sizeof(buf)) != 0 ||
++	    sscanf(buf, "%u:%u", &ma, &mi) != 2)
++		return -1;
++	*disk = makedev(ma, mi);
++	return 0;
++}
++
++static int erc_read_timeout(const char *sysdir)
++{
++	char path[PATH_MAX + 32], buf[32];
++
++	snprintf(path, sizeof(path), "%s/device/timeout", sysdir);
++	if (load_sys(path, buf, sizeof(buf)) != 0)
++		return -1;
++	return atoi(buf);
++}
++
++static void erc_write_timeout(const char *sysdir, int seconds)
++{
++	char path[PATH_MAX + 32], buf[32];
++	int fd;
++
++	if (seconds <= 0)
++		return;
++	snprintf(path, sizeof(path), "%s/device/timeout", sysdir);
++	fd = open(path, O_WRONLY);
++	if (fd < 0)
++		return;
++	snprintf(buf, sizeof(buf), "%d", seconds);
++	if (write(fd, buf, strlen(buf)) < 0)
++		dprintf("cannot set %s to %s\n", path, buf);
++	close(fd);
++}
++
++static int erc_sys_has(const char *sysdir, const char *name)
++{
++	char path[PATH_MAX + 32];
++
++	snprintf(path, sizeof(path), "%s/%s", sysdir, name);
++	return access(path, F_OK) == 0;
++}
++
++/*
++ * libata, and SAT bridges that the kernel recognises, report VPD page 89h
++ * (ATA Information).  Kernels before 4.20 do not export it, but libata
++ * has always named the vendor "ATA".
++ */
++static int erc_is_ata(const char *sysdir)
++{
++	char path[PATH_MAX + 32], buf[16];
++
++	if (erc_sys_has(sysdir, "device/vpd_pg89"))
++		return 1;
++	snprintf(path, sizeof(path), "%s/device/vendor", sysdir);
++	return load_sys(path, buf, sizeof(buf)) == 0 &&
++		strncmp(buf, "ATA ", 4) == 0;
++}
++
++/*
++ * Only SCSI disks, which is how the kernel presents ATA disks too, are
++ * touched.  Disks behind USB are left alone: many USB bridges mistranslate
++ * or hang on pass-through and mode pages they do not know.
++ */
++static bool erc_disk_usable(const char *sysdir)
++{
++	char path[PATH_MAX + 32], typebuf[16];
++
++	if (!erc_sys_has(sysdir, "device/scsi_level") || strstr(sysdir, "/usb"))
++		return false;
++	/* SPC-4 peripheral device types: 00h direct access, 0Eh RBC */
++	snprintf(path, sizeof(path), "%s/device/type", sysdir);
++	return load_sys(path, typebuf, sizeof(typebuf)) == 0 &&
++		isdigit((unsigned char)typebuf[0]) &&
++		(atoi(typebuf) == 0x00 || atoi(typebuf) == 0x0e);
++}
++
++/**
++ * erc_disk_ident() - what tells this drive from another under its number.
++ * @devid: the member, a whole disk or a partition.
++ * @buf: receives the World Wide Name the kernel reports (device/wwid), or
++ *	an empty string if there is none.  A t10. name made of the vendor,
++ *	model and serial can run past @len; it is cut there, which is the
++ *	same cut each time.
++ */
++void erc_disk_ident(dev_t devid, char *buf, int len)
++{
++	char sysdir[PATH_MAX], path[PATH_MAX + 32];
++	const char *disk;
++	ssize_t n;
++	int fd;
++
++	buf[0] = '\0';
++	if (len < 2 || erc_disk_sysdir(devid, sysdir, sizeof(sysdir), &disk) < 0)
++		return;
++	snprintf(path, sizeof(path), "%s/device/wwid", sysdir);
++	fd = open(path, O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return;
++	n = read(fd, buf, (size_t)len - 1);
++	close(fd);
++	if (n <= 0) {
++		buf[0] = '\0';
++		return;
++	}
++	buf[n] = '\0';
++	if (buf[n - 1] == '\n')
++		buf[n - 1] = '\0';
++}
++
++/* The drive's name for a message, or its numbers if sysfs does not say. */
++const char *erc_disk_name(dev_t devid)
++{
++	static char name[64];
++	char sysdir[PATH_MAX];
++	const char *disk;
++
++	if (erc_disk_sysdir(devid, sysdir, sizeof(sysdir), &disk) == 0)
++		snprintf(name, sizeof(name), "%s", disk);
++	else
++		snprintf(name, sizeof(name), "%u:%u", major(devid),
++			 minor(devid));
++	return name;
++}
++
++/**
++ * erc_raise_timer() - raise a member's command timer, never lower it.
++ * @devid: the member, a whole disk or a partition.
++ * @timeout: the SCSI command timer in seconds, 0 to keep it.
++ *
++ * Done for every drive before any is sent a command, so that a drive that
++ * does not answer cannot keep the others waiting at a short timer.
++ */
++void erc_raise_timer(dev_t devid, int timeout)
++{
++	char sysdir[PATH_MAX];
++	const char *disk;
++
++	if (timeout <= 0 ||
++	    erc_disk_sysdir(devid, sysdir, sizeof(sysdir), &disk) < 0 ||
++	    !erc_disk_usable(sysdir))
++		return;
++	if (timeout > erc_read_timeout(sysdir))
++		erc_write_timeout(sysdir, timeout);
++}
++
++/* the steps of a job, one command each */
++enum {
++	ERC_ST_START,
++	ERC_ST_POWER,		/* ATA: CHECK POWER MODE */
++	ERC_ST_IDENT,		/* ATA: IDENTIFY DEVICE */
++	ERC_ST_READ,		/* ATA: SCT ERC read timer */
++	ERC_ST_WRITE,		/* ATA: SCT ERC write timer */
++	ERC_ST_CHANGEABLE,	/* SCSI: MODE SENSE, changeable values */
++	ERC_ST_CURRENT,		/* SCSI: MODE SENSE, current values */
++	ERC_ST_SELECT,		/* SCSI: MODE SELECT */
++	ERC_ST_CHECK,		/* either: read the limit back */
++};
++
++/**
++ * erc_job_start() - begin setting or reading back a drive's limit.
++ * @j: the job, kept by the caller until erc_step() has finished it.
++ * @deciseconds: the recovery time limit, 0 to leave it to the drive.
++ * @timeout: the SCSI command timer in seconds, 0 to keep it.
++ * @flags: ERC_GENTLE leaves an ATA drive in Standby asleep, for a periodic
++ *	refresh; otherwise a drive in Standby is woken.  ERC_LOWER lets the
++ *	command timer be lowered to @timeout once the drive has taken the
++ *	limit; without it the timer is only raised.  ERC_READBACK reads the
++ *	limit back after setting it.  ERC_VERIFY only reads it back, and
++ *	never wakes a drive.
++ */
++void erc_job_start(struct erc_job *j, unsigned int deciseconds, int timeout,
++		   int flags)
++{
++	memset(j, 0, sizeof(*j));
++	j->ds = deciseconds;
++	j->timeout = timeout;
++	j->flags = flags;
++	j->held = -1;
++}
++
++/* the limit as the drive should report it back, in its own unit */
++static unsigned int erc_job_want(const struct erc_job *j)
++{
++	if (j->ata)
++		return j->ds;
++	return j->ds * 100 > 0xffff ? 0xffff : j->ds * 100;
++}
++
++static int erc_job_done(struct erc_job *j, const char *sysdir)
++{
++	if ((j->flags & ERC_LOWER) && j->timeout > 0 &&
++	    erc_read_timeout(sysdir) > j->timeout)
++		erc_write_timeout(sysdir, j->timeout);
++	return 0;
++}
++
++/*
++ * A refusal is an abort the drive gives at once; one is sent again,
++ * twice in all, before it is believed.  WRITE LOG EXT aborted twice is
++ * tried once through SMART WRITE LOG, if SMART is enabled; an abort there
++ * too is the value refused, and WRITE LOG EXT stays the way.  An abort
++ * that took long is taken once for a refusal, as some drives are slow to
++ * refuse, and after that, until the drive is to get the other setting,
++ * for a command that was not answered.
++ */
++static int ata_job_abort(struct erc_job *j, struct erc_sct *sct, int rv)
++{
++	if (rv > 0)
++		return 1;	/* ILLEGAL REQUEST: no SCT after all */
++	if (erc_last_key != SENSE_KEY_ABORTED_COMMAND)
++		return erc_failed();
++	if (erc_no_answer()) {
++		if (sct->slow_seen)
++			return -2;
++		sct->slow_seen = true;
++		return j->read_taken ? 4 : 3;
++	}
++	if (j->gpl && !sct->smart && j->smart_on && ++sct->gpl_aborts >= 2) {
++		sct->smart = true;
++		j->trial = true;
++		return ERC_MORE;
++	}
++	if (j->trial) {
++		sct->smart = false;
++		sct->gpl_aborts = 0;
++		j->trial = false;
++		return j->read_taken ? 4 : 3;
++	}
++	if (++j->tries < 2)
++		return ERC_MORE;
++	return j->read_taken ? 4 : 3;
++}
++
++static int ata_job_step(int fd, struct erc_job *j, struct erc_sct *sct,
++			const char *sysdir)
++{
++	bool gpl = j->gpl && !sct->smart;
++	int rv;
++
++	switch (j->stage) {
++	case ERC_ST_POWER:
++		rv = ata_in_standby(fd);
++		if (rv < 0)
++			return erc_failed();
++		if (rv && (j->flags & (ERC_GENTLE | ERC_VERIFY)))
++			return 2;	/* waking a spun-down drive costs more */
++		j->asleep = rv > 0;
++		j->stage = ERC_ST_IDENT;
++		return ERC_MORE;
++	case ERC_ST_IDENT:
++		rv = ata_caps(fd, j);
++		if (rv < 0)
++			return erc_failed();
++		if (rv > 0 || !j->has_erc)
++			return 1;
++		j->stage = (j->flags & ERC_VERIFY) ? ERC_ST_CHECK : ERC_ST_READ;
++		return ERC_MORE;
++	case ERC_ST_READ:
++	case ERC_ST_WRITE:
++		rv = ata_set_erc_timer(fd, gpl, j->stage == ERC_ST_READ ?
++				       SCT_ERC_READ_TIMER : SCT_ERC_WRITE_TIMER,
++				       j->ds);
++		if (rv != 0)
++			return ata_job_abort(j, sct, rv);
++		j->trial = false;
++		if (gpl)
++			sct->gpl_aborts = 0;
++		j->tries = 0;
++		if (j->stage == ERC_ST_READ) {
++			j->read_taken = true;
++			j->stage = ERC_ST_WRITE;
++			return ERC_MORE;
++		}
++		if (j->flags & ERC_READBACK) {
++			j->stage = ERC_ST_CHECK;
++			return ERC_MORE;
++		}
++		return erc_job_done(j, sysdir);
++	case ERC_ST_CHECK:
++		j->held = ata_get_erc_timer(fd, gpl, SCT_ERC_READ_TIMER);
++		if (j->flags & ERC_VERIFY)
++			return j->held < 0 ? erc_failed() : 0;
++		return erc_job_done(j, sysdir);
++	}
++	return -1;
++}
++
++static int scsi_job_step(int fd, struct erc_job *j, const char *sysdir)
++{
++	unsigned char buf[MODE_BUF_LEN], cdb[10] = {0};
++	unsigned char *page = NULL;
++	unsigned int ms = erc_job_want(j);
++	int len, rv;
++
++	switch (j->stage) {
++	case ERC_ST_CHANGEABLE:
++		len = mode_sense_rw(fd, MODE_PC_CHANGEABLE, buf, &page);
++		if (len == -1)
++			return erc_failed();
++		if (len <= 0 || page[RW_ERR_RTL_OFFSET] != 0xff ||
++		    page[RW_ERR_RTL_OFFSET + 1] != 0xff)
++			return 1;	/* no page, or not to be changed */
++		j->stage = ERC_ST_CURRENT;
++		return ERC_MORE;
++	case ERC_ST_CURRENT:
++		len = mode_sense_rw(fd, MODE_PC_CURRENT, buf, &page);
++		if (len == -1)
++			return erc_failed();
++		if (len <= 0)
++			return 1;
++		/*
++		 * SPC-4: MODE DATA LENGTH and PS are reserved in MODE SELECT,
++		 * and so are WP and DPOFUA in the device-specific byte
++		 * (SBC-3).  The page is sent without any block descriptor the
++		 * device returned, so LONGLBA, which describes them, is
++		 * cleared with their length.
++		 */
++		j->plen = (unsigned int)page[1] + 2;
++		memset(j->page, 0, MODE_HDR10_LEN);
++		j->page[2] = buf[2];
++		memcpy(j->page + MODE_HDR10_LEN, page, j->plen);
++		j->page[MODE_HDR10_LEN] &= (unsigned char)~MODE_PAGE_PS;
++		put_be16(j->page + MODE_HDR10_LEN + RW_ERR_RTL_OFFSET, ms);
++		j->stage = ERC_ST_SELECT;
++		return ERC_MORE;
++	case ERC_ST_SELECT:
++		cdb[0] = SCSI_MODE_SELECT_10;
++		cdb[1] = MODE_SELECT_PF;	/* SP=0: do not save */
++		put_be16(cdb + 7, MODE_HDR10_LEN + j->plen);
++		rv = erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb),
++			       SG_DXFER_TO_DEV, j->page,
++			       MODE_HDR10_LEN + j->plen, NULL, NULL, NULL);
++		if (rv < 0)
++			return erc_failed();
++		if (rv > 0)
++			return 1;
++		/*
++		 * The field holds 65535 ms.  A longer limit asked for is the
++		 * longest the field can say rather than none at all, which
++		 * would leave the drive at whatever it was set to before.
++		 */
++		j->clamped = j->ds * 100 > 0xffff;
++		if (j->flags & ERC_READBACK) {
++			j->stage = ERC_ST_CHECK;
++			return ERC_MORE;
++		}
++		return erc_job_done(j, sysdir);
++	case ERC_ST_CHECK:
++		len = mode_sense_rw(fd, MODE_PC_CURRENT, buf, &page);
++		j->held = len > 0 ? (page[RW_ERR_RTL_OFFSET] << 8 |
++				     page[RW_ERR_RTL_OFFSET + 1]) : -1;
++		if (j->flags & ERC_VERIFY)
++			return len == -1 ? erc_failed() : len <= 0 ? 1 : 0;
++		return erc_job_done(j, sysdir);
++	}
++	return -1;
++}
++
++/**
++ * erc_step() - send a job's next command to a member's drive.
++ * @devid: the member, a whole disk or a partition.
++ * @j: the job (erc_job_start()).
++ * @sct: how SCT commands reach this drive, kept between jobs.
++ *
++ * One command at most is sent, waiting as long as the drive's command
++ * timer, so that the caller decides before each one whether there is time
++ * for it.  The command timer is raised to the job's before the first
++ * command, whatever the drive answers, and lowered only once the drive
++ * has taken the limit; a drive left at a long recovery would otherwise be
++ * reset while it is still retrying.  Disks erc_disk_usable() turns down
++ * are sent nothing.
++ *
++ * An off-line SMART self-test is suspended or aborted by any command the
++ * drive is sent (ACS-3 r5 7.48.5.2.2), these and md's own reads alike;
++ * asking the drive whether one runs would be such a command too, so it
++ * is not asked.
++ *
++ * Return: ERC_MORE if there is another command to send; otherwise 0 if
++ * the drive took the limit (and @j->held is what it read back, -1 if
++ * nothing), or for ERC_VERIFY if the limit was read back into @j->held
++ * (erc_job_holds()); 1 if it has no limit to set or read, or does not
++ * let it be changed; 2 if it was left asleep; 3 if an ATA drive refused
++ * the limit; 4 if it took the read limit and refused the write limit; 5
++ * if it is not a disk to touch; -1 if a command failed; -2 if one went
++ * unanswered.
++ */
++int erc_step(dev_t devid, struct erc_job *j, struct erc_sct *sct)
++{
++	char sysdir[PATH_MAX], path[PATH_MAX + 32];
++	const char *disk;
++	struct stat stb;
++	dev_t whole;
++	int fd, rv, timer;
++
++	if (erc_disk_sysdir(devid, sysdir, sizeof(sysdir), &disk) < 0 ||
++	    erc_whole_disk(devid, &whole) < 0)
++		return -1;
++	if (j->stage == ERC_ST_START) {
++		if (!erc_disk_usable(sysdir))
++			return 5;
++		j->ata = erc_is_ata(sysdir);
++		if (j->timeout > 0 && j->timeout > erc_read_timeout(sysdir))
++			erc_write_timeout(sysdir, j->timeout);
++		if (j->ata)
++			j->stage = ERC_ST_POWER;
++		else
++			j->stage = (j->flags & ERC_VERIFY) ? ERC_ST_CHECK :
++				ERC_ST_CHANGEABLE;
++	}
++
++	/*
++	 * Read-only: a descriptor opened for writing makes udev probe the
++	 * disk again when it is closed.  SG_IO still passes any command
++	 * for a caller with CAP_SYS_RAWIO.
++	 */
++	snprintf(path, sizeof(path), "/dev/%s", disk);
++	fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0)
++		return -1;
++	/* /dev may name another disk than sysfs does by now */
++	if (fstat(fd, &stb) < 0 || !S_ISBLK(stb.st_mode) ||
++	    stb.st_rdev != whole) {
++		close(fd);
++		return -1;
++	}
++	timer = erc_read_timeout(sysdir);
++	erc_timeout_ms = timer > 0 ? (unsigned int)timer * 1000 :
++		ERC_SG_TIMEOUT_MS;
++	if (j->asleep && erc_timeout_ms < ERC_SG_SPINUP_MS)
++		erc_timeout_ms = ERC_SG_SPINUP_MS;
++	if (j->ata)
++		rv = ata_job_step(fd, j, sct, sysdir);
++	else
++		rv = scsi_job_step(fd, j, sysdir);
++	close(fd);
++	return rv;
++}
++
++/**
++ * erc_job_holds() - whether what a job read back is the limit it was for.
++ * @j: a finished job.
++ * @deciseconds: the limit.
++ *
++ * Return: 1 if so, 0 if not, -1 if nothing was read back.
++ */
++int erc_job_holds(const struct erc_job *j, unsigned int deciseconds)
++{
++	unsigned int want = deciseconds;
++
++	if (j->held < 0)
++		return -1;
++	if (!j->ata)
++		want = deciseconds * 100 > 0xffff ? 0xffff : deciseconds * 100;
++	return (unsigned int)j->held == want;
++}
++
++/**
++ * erc_job_held_ds() - what a job read back, in deciseconds, -1 if nothing.
++ * @j: a finished job.
++ */
++int erc_job_held_ds(const struct erc_job *j)
++{
++	if (j->held < 0 || j->ata)
++		return j->held;
++	return (j->held + 99) / 100;
++}
+diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
+index a5b3f32..ad1cb23 100644
+--- a/man/mdadm.conf.5.in
++++ b/man/mdadm.conf.5.in
+@@ -621,6 +621,150 @@ metadata.
+ Available parameter
+ .I "sata_opal".
+ 
++.TP
++.B ERC
++The
++.B ERC
++line asks
++.I mdadm
++in
++.B \-\-monitor
++mode to set how long the member drives of a redundant array may spend
++recovering a sector before they report an error.
++While the array has redundancy a short limit is better: md reads the
++sector from another member and writes it back, while a drive that keeps
++retrying stalls the array and is usually reset by the kernel's command
++timer first.
++Once the array is degraded nothing is left to rebuild the sector from,
++and the drive's own retries are the last chance to read it.
++The limit belongs to the whole drive, and a drive may hold members of
++several arrays through its partitions, so the setting is decided per
++drive: the degraded setting while any array with a member on it has no
++redundancy left, the optimal one otherwise.
++RAID0 and linear arrays never have redundancy, and an array counts as
++having none while md reports a resync, a recovery or a reshape in its
++.B sync_action
++(a check or a repair does not count, nor a resync that is only waiting:
++an auto-read-only array with its resync pending reports idle until it is
++first written).
++Arrays found in
++.B /proc/mdstat
++count even when the monitor was not asked to watch them.
++A drive is set when its state changes, when it first appears, and again
++when ten minutes have passed, since the limit does not survive a power
++cycle (an ATA drive in Standby is left asleep then); a drive that could
++not be set is tried again after an interval that grows from a minute to
++an hour, or to five minutes while it is to go to the degraded setting.
++The commands sent for that refresh can keep a drive with a long Standby
++timer from spinning down, and, as any command does, may suspend or abort
++an off-line SMART self-test the drive is running.
++A drive at the degraded setting is not set again but read back on the
++same schedule, and set again only if it no longer holds the setting; its
++command timer is raised again if something has lowered it.
++A drive is read back right after being set to the degraded limit.  A
++value a decisecond or two longer than asked for, other than the optimal
++limit, is taken as the drive's own step and what it then holds; any other
++value is reported as a setting that did not take.
++A drive whose World Wide Name changes under the same device number is
++taken for another drive and set from the start; one that is then in no
++array is let go without being sent anything.
++Reading back an ATA drive needs a SAT layer that returns the ATA
++registers for CK_COND; behind one that does not, the drive is set again
++instead.
++Each drive is sent one command per pass, and the passes that follow come
++without waiting for the delay until every drive is done, so that a drive
++that is slow to answer delays the others by one command at a time.
++Each command waits for as long as the drive's command timer, at least 30
++seconds for an ATA drive being woken from Standby, and no command is
++started once a pass has used 30 seconds.
++A drive whose command goes unanswered is reported, tried again later,
++and has its command timer raised again.
++A monitor that is stopped (SIGTERM, SIGINT, SIGHUP or SIGQUIT, unless the
++signal was ignored when it started) puts the drives it set back to the
++degraded setting, as it does at once with a drive that leaves every
++array; a drive that leaves is sent that once, and forgotten whether or
++not it answers.
++On stopping, the drives at the short limit on arrays that still have
++redundancy go first, drives in Standby later, and drives that did not
++answer last.
++They share 30 seconds, looked at before each command, so stopping may
++take that plus one command timeout, which with a long
++.B degraded\-timeout
++can be longer than a service manager waits for the monitor to stop
++(systemd's default is 90 seconds); a drive not reached is then left at
++the short limit.
++A drive whose only members are faulty is let go without being sent
++anything.
++A drive that aborts the command for the limit asked for, twice and again
++on the next pass, is left at whatever limit it had, with a warning, and
++is not tried again until its arrays change state; one that aborts the
++degraded limit is asked to turn error recovery control off instead.
++An abort that comes back only after several seconds is taken once for
++the drive refusing the limit, and after that for a command that went
++unanswered.
++A drive with no limit to set is reported once.
++An ATA drive that supports General Purpose Logging is sent the SCT
++command with WRITE LOG EXT, so that it is reached with SMART disabled;
++once it has aborted WRITE LOG EXT twice in a row it is tried with SMART
++WRITE LOG, if SMART is enabled, and kept to that if it takes it there;
++others are sent SMART WRITE LOG.
++The monitor reports these, once the pass is over, as
++.B ErcFailed
++events, for a drive that could not be set, did not answer, or refused the
++degraded limit, which are mailed, and
++.B ErcWarning
++events for the rest, naming an array the drive is in and the drive; both
++go to syslog with
++.BR \-\-syslog .
++.B \-\-oneshot
++sets nothing: no monitor would be left to follow the arrays, and a short
++limit left behind on a degraded array is the unsafe one.
++An ERC line with an error, a limit not shorter than its command timer
++(the kernel's default of 30 seconds when the line leaves the timer
++alone), or a second ERC line is reported by the monitor and ignored; the
++monitor runs without it.
++Values are plain decimal digits, and the timers at most 600 seconds.
++A degraded limit not shorter than the default
++.BR degraded\-timeout ,
++and a word given twice (the last one counts), are only warned about.
++Other modes read the line without saying anything about it.
++ATA drives are set with SCT Error Recovery Control, SCSI drives through
++the RECOVERY TIME LIMIT of the Read-Write Error Recovery mode page, which
++holds at most 65535 milliseconds; a longer limit is sent as 65535, with a
++warning for each drive that took it.
++Drives that are not SCSI or ATA, and drives behind USB, are left alone,
++without a word; a SCSI drive whose mode page is not what it should be
++counts as one with no limit to set.
++The command timer is raised whatever the drive answers, but lowered only
++when the drive has taken the shorter limit.
++The monitor does not put the timer back to the value it had before;
++while the arrays have redundancy it stays at
++.BR optimal\-timeout .
++.RS 4
++.TP
++.BI optimal= deciseconds
++The limit while the array has redundancy.  Required, and must be above 0;
++70 is the common choice.
++.TP
++.BI degraded= deciseconds
++The limit while it has none.  The default 0 turns the limit off: an ATA
++drive then retries for as long as its firmware will, and a SCSI drive
++uses its own default recovery time.
++.TP
++.BI degraded\-timeout= seconds
++The kernel's command timer (\fB/sys/block/*/device/timeout\fP) while the
++array is degraded.  When it is not given and
++.B degraded
++is 0 or not shorter than the command timer, 180 is used and a warning is
++printed, so that the kernel does not reset a drive that is still
++recovering.  0 given here leaves the timer alone.
++.TP
++.BI optimal\-timeout= seconds
++The command timer while the array has redundancy.  Defaults to 30 when
++.B degraded\-timeout
++is given, so that the timer is put back.
++.RE
++
+ .TP
+ .B PROBING
+ The
+@@ -766,6 +910,8 @@ sync_speed_max=1000000
+ MONITORDELAY 60
+ .br
+ ENCRYPTION_NO_VERIFY sata_opal
++.br
++ERC optimal=70 degraded=0 degraded\-timeout=180
+ 
+ .SH SEE ALSO
+ .BR mdadm (8),
+diff --git a/mdadm.h b/mdadm.h
+index baffb2b..a1276a3 100644
+--- a/mdadm.h
++++ b/mdadm.h
+@@ -1583,6 +1583,81 @@ extern char *conf_get_program(void);
+ extern char *conf_get_homehost(int *require_homehostp);
+ extern char *conf_get_homecluster(void);
+ extern int conf_get_monitor_delay(void);
++
++/**
++ * struct erc_policy - ERC line of the config file.
++ * @optimal: recovery limit while the array has redundancy, deciseconds.
++ * @degraded: recovery limit while it has none; 0 turns an ATA drive's limit
++ *	off and leaves a SCSI drive at its own default.
++ * @optimal_timeout: SCSI command timer while optimal, seconds, 0 to keep.
++ * @degraded_timeout: SCSI command timer while degraded, seconds, 0 to keep.
++ * @seen: there is an ERC line.
++ * @bad: the line has an error; it is ignored and nothing is set.
++ * @timeout_defaulted: degraded_timeout was not given and is the default.
++ */
++struct erc_policy {
++	bool seen;
++	bool bad;
++	bool timeout_defaulted;
++	unsigned int optimal;
++	unsigned int degraded;
++	int optimal_timeout;
++	int degraded_timeout;
++};
++extern const struct erc_policy *conf_get_erc_policy(void);
++extern void conf_report_erc_policy(void);
++extern int erc_whole_disk(dev_t devid, dev_t *disk);
++extern void erc_raise_timer(dev_t devid, int timeout);
++/**
++ * struct erc_sct - how SCT commands reach one ATA drive.
++ * @smart: through SMART WRITE LOG, as WRITE LOG EXT was refused.
++ * @gpl_aborts: WRITE LOG EXT aborted this many times in a row.
++ * @slow_seen: a slow abort has been taken for a refusal.
++ */
++struct erc_sct {
++	bool smart;
++	int gpl_aborts;
++	bool slow_seen;
++};
++
++/* an 8-byte MODE SELECT (10) header and a page of up to 257 bytes */
++#define ERC_PAGE_MAX	(8 + 257)
++
++/**
++ * struct erc_job - setting or reading back one drive's limit, a command
++ * at a time (erc_job_start(), erc_step()).
++ */
++struct erc_job {
++	int stage;
++	unsigned int ds;
++	int timeout;
++	int flags;
++	int tries;
++	int held;		/* what was read back, in the drive's unit */
++	bool ata;
++	bool asleep;		/* found in Standby, and being woken */
++	bool has_erc;
++	bool gpl;
++	bool smart_on;
++	bool trial;		/* SMART WRITE LOG being tried for WRITE LOG EXT */
++	bool read_taken;
++	bool clamped;		/* the SCSI limit written was cut to 65535 ms */
++	unsigned int plen;
++	unsigned char page[ERC_PAGE_MAX];
++};
++
++#define ERC_GENTLE	(1)	/* leave a drive in Standby asleep */
++#define ERC_LOWER	(2)	/* the command timer may be lowered */
++#define ERC_READBACK	(4)	/* read the limit back after setting it */
++#define ERC_VERIFY	(8)	/* only read the limit back */
++#define ERC_MORE	(6)	/* erc_step(): another command to send */
++extern void erc_job_start(struct erc_job *j, unsigned int deciseconds,
++			  int timeout, int flags);
++extern int erc_step(dev_t devid, struct erc_job *j, struct erc_sct *sct);
++extern int erc_job_holds(const struct erc_job *j, unsigned int deciseconds);
++extern int erc_job_held_ds(const struct erc_job *j);
++extern void erc_disk_ident(dev_t devid, char *buf, int len);
++extern const char *erc_disk_name(dev_t devid);
+ extern bool conf_get_sata_opal_encryption_no_verify(void);
+ extern bool conf_get_probing_ddf_extended(void);
+ extern bool conf_get_imsm_disable_orom(void);
+diff --git a/mdmonitor.c b/mdmonitor.c
+index 4a70986..82fa7d7 100644
+--- a/mdmonitor.c
++++ b/mdmonitor.c
+@@ -61,6 +61,7 @@ struct state {
+ 	int percent;
+ 	char parent_devnm[MD_NAME_MAX];
+ 	struct supertype *metadata;
++	int level;
+ 	struct state *subarray;
+ 	struct state *parent;
+ 	struct state *next;
+@@ -85,6 +86,8 @@ enum event {
+ 	EVENT_REBUILD,
+ 	EVENT_REBUILD_FINISHED,
+ 	EVENT_SPARES_MISSING,
++	EVENT_ERC_WARNING,
++	EVENT_ERC_FAILED,
+ 	__SYSLOG_PRIORITY_CRITICAL,
+ 	EVENT_DEVICE_DISAPPEARED,
+ 	EVENT_FAIL,
+@@ -102,6 +105,8 @@ mapping_t events_map[] = {
+ 	{"Rebuild", EVENT_REBUILD},
+ 	{"RebuildFinished", EVENT_REBUILD_FINISHED},
+ 	{"SparesMissing", EVENT_SPARES_MISSING},
++	{"ErcWarning", EVENT_ERC_WARNING},
++	{"ErcFailed", EVENT_ERC_FAILED},
+ 	{"DeviceDisappeared", EVENT_DEVICE_DISAPPEARED},
+ 	{"Fail", EVENT_FAIL},
+ 	{"FailSpare", EVENT_FAIL_SPARE},
+@@ -133,6 +138,12 @@ static void try_spare_migration(struct state *statelist);
+ static void wait_for_events(int *delay_for_event, int c_delay);
+ static void wait_for_events_mdstat(int *delay_for_event, int c_delay);
+ static int write_autorebuild_pid(void);
++static bool update_erc(struct state *statelist);
++static void erc_release(void);
++static void erc_stop_handler(int sig);
++static volatile sig_atomic_t erc_stop;
++static int erc_wake[2] = { -1, -1 };
++static const int erc_signals[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT };
+ 
+ int Monitor(struct mddev_dev *devlist,
+ 	    char *mailaddr, char *alert_cmd,
+@@ -203,7 +214,10 @@ int Monitor(struct mddev_dev *devlist,
+ 
+ 	mailfrom = conf_get_mailfrom();
+ 
+-	if (c->scan && !mailaddr && !alert_cmd && !dosyslog) {
++	conf_report_erc_policy();
++
++	if (c->scan && !mailaddr && !alert_cmd && !dosyslog &&
++	    !(conf_get_erc_policy() && !oneshot)) {
+ 		pr_err("No mail address or alert command - not monitoring.\n");
+ 		return 1;
+ 	}
+@@ -298,11 +312,45 @@ int Monitor(struct mddev_dev *devlist,
+ 		}
+ 	}
+ 
+-	while (!finished) {
++	/*
++	 * A monitor that sets drives' limits puts them back when it is
++	 * stopped, so it has to see the signals that stop it.  The handler
++	 * writes to a pipe that the wait for events also watches, so a
++	 * signal that comes between the check and the wait still ends it.
++	 */
++	if (conf_get_erc_policy() && !oneshot) {
++		struct sigaction sa;
++		int i;
++
++		if (pipe2(erc_wake, O_CLOEXEC | O_NONBLOCK) < 0)
++			pr_err("cannot make a pipe (%s): a stop signal may wait until the next pass\n",
++			       strerror(errno));
++
++		memset(&sa, 0, sizeof(sa));
++		sa.sa_handler = erc_stop_handler;
++		sigemptyset(&sa.sa_mask);
++		/*
++		 * Killed by SIGPIPE, from a mail or alert program that went
++		 * away, it would leave drives at the short limit.
++		 */
++		signal(SIGPIPE, SIG_IGN);
++		/* a signal ignored when started (nohup) stays ignored */
++		for (i = 0; i < (int)ARRAY_SIZE(erc_signals); i++) {
++			struct sigaction old;
++
++			if (sigaction(erc_signals[i], NULL, &old) == 0 &&
++			    old.sa_handler == SIG_IGN)
++				continue;
++			sigaction(erc_signals[i], &sa, NULL);
++		}
++	}
++
++	while (!finished && !erc_stop) {
+ 		int new_found = 0;
+ 		struct state *st, **stp;
+ 		int anydegraded = 0;
+ 		int anyredundant = 0;
++		bool erc_more = false;
+ 
+ 		if (mdstat)
+ 			free_mdstat(mdstat);
+@@ -319,6 +367,12 @@ int Monitor(struct mddev_dev *devlist,
+ 			if (st->err == 0 && !anyredundant)
+ 				anyredundant = 1;
+ 		}
++		/*
++		 * --oneshot leaves no monitor to follow the arrays, and a
++		 * short limit left behind is the unsafe one; it sets nothing.
++		 */
++		if (!oneshot)
++			erc_more = update_erc(statelist);
+ 
+ 		/* now check if there are any new devices found in mdstat */
+ 		if (c->scan)
+@@ -338,7 +392,11 @@ int Monitor(struct mddev_dev *devlist,
+ 				break;
+ 			}
+ 
+-			wait_for_events(&delay_for_event, c->delay);
++			/* drives left when the last pass ran out of time go now */
++			if (!erc_more)
++				wait_for_events(&delay_for_event, c->delay);
++			if (erc_stop)
++				break;
+ 		}
+ 		info.test = 0;
+ 
+@@ -354,6 +412,8 @@ int Monitor(struct mddev_dev *devlist,
+ 		}
+ 	}
+ 
++	if (!oneshot)
++		erc_release();
+ 	free_statelist(statelist);
+ 
+ 	if (pidfile)
+@@ -372,11 +432,12 @@ static void wait_for_events(int *delay_for_event, int c_delay)
+ 	/* Monitor is long running, re-check on every pass. */
+ 	udev_detect();
+ 
+-	switch (udev_wait_for_events(*delay_for_event)) {
++	switch (udev_wait_for_events(*delay_for_event, erc_wake[0])) {
+ 	case UDEV_STATUS_ERROR_NO_UDEV:
+ 		break;
+ 	case UDEV_STATUS_ERROR:
+-		pr_err("Error while waiting for udev events.\n");
++		if (!erc_stop)
++			pr_err("Error while waiting for udev events.\n");
+ 		return;
+ 	default:
+ 		return;
+@@ -392,10 +453,11 @@ static void wait_for_events(int *delay_for_event, int c_delay)
+  */
+ static void wait_for_events_mdstat(int *delay_for_event, int c_delay)
+ {
+-	int wait_result = mdstat_wait(*delay_for_event);
++	int wait_result = mdstat_wait_wake(*delay_for_event, erc_wake[0]);
+ 
+ 	if (wait_result < 0) {
+-		pr_err("Error while waiting for events on mdstat.\n");
++		if (!erc_stop)
++			pr_err("Error while waiting for events on mdstat.\n");
+ 		return;
+ 	}
+ 
+@@ -612,6 +674,7 @@ static bool is_email_event(const enum event event_enum)
+ 	EVENT_FAIL_SPARE,
+ 	EVENT_DEGRADED_ARRAY,
+ 	EVENT_SPARES_MISSING,
++	EVENT_ERC_FAILED,
+ 	EVENT_TEST_MESSAGE
+ 	};
+ 	unsigned int i;
+@@ -749,6 +812,809 @@ static void alert(const enum event event_enum, const char *description, const ui
+ 		log_event_to_syslog(&data);
+ }
+ 
++/*
++ * The near and far copies of a RAID10, from the layout md reports; 1 if
++ * the array says nothing, which is the case to be careful about.
++ */
++static int erc_raid10_copies(const char *devnm)
++{
++	char path[PATH_MAX], buf[32];
++	int layout, copies;
++
++	snprintf(path, sizeof(path), "/sys/block/%s/md/layout", devnm);
++	if (load_sys(path, buf, sizeof(buf)) != 0)
++		return 1;
++	layout = atoi(buf);
++	copies = (layout & 0xff) * ((layout >> 8) & 0xff);
++	return copies > 0 ? copies : 1;
++}
++
++/*
++ * Whether one more member lost would lose data.  Slots that were never
++ * filled do not count against a mirror: a RAID1 of 128 slots with two
++ * members still has a copy to spare.  An array with no redundancy at all,
++ * RAID0, linear, a RAID4/5 of one member or a RAID10 of one copy, never
++ * has a copy to spare.
++ */
++static bool erc_no_redundancy(int level, int active, int raid,
++			      const char *devnm)
++{
++	switch (level) {
++	case 1:
++		return active <= 1;
++	case 4:
++	case 5:
++		return raid < 2 || active < raid;
++	case 6:
++		return raid < 3 || active < raid - 1;
++	case 10:
++		return erc_raid10_copies(devnm) < 2 || active < raid;
++	default:
++		return true;
++	}
++}
++
++/*
++ * While md resyncs after an unclean shutdown, parity or a mirror's copies
++ * beyond the resync point may not agree: raid5 forces reconstruct-write
++ * past resync_offset because it cannot trust the parity there, and a
++ * sector rebuilt from it may be wrong.  Recovery is a member being
++ * rebuilt, and a reshape moves the data while it runs.  These count as
++ * having no redundancy, as md names them in sync_action.  A check or a
++ * repair reads with every member in place and does not, nor does a
++ * resync that is only waiting (resync=DELAYED, or PENDING on an array
++ * that is auto-read-only, which md reports as idle).
++ */
++static bool erc_syncing(const char *devnm)
++{
++	char path[PATH_MAX], action[32];
++
++	snprintf(path, sizeof(path), "/sys/block/%s/md/sync_action", devnm);
++	if (load_sys(path, action, sizeof(action)) != 0)
++		return false;
++	return strcmp(action, "resync") == 0 ||
++		strcmp(action, "recover") == 0 ||
++		strcmp(action, "reshape") == 0;
++}
++
++/*
++ * A drive set long ago may have lost the setting since: SCT Error
++ * Recovery Control does not survive a power cycle, so a drive that was
++ * suspended or swapped for another under the same device number is back
++ * at its own default.  Setting it again now and then is cheap.
++ */
++#define ERC_REFRESH_SECS	(600)
++/*
++ * A drive that keeps failing is tried after 1, 2, 4 ... up to 60 minutes,
++ * or up to 5 minutes while it is to go to the degraded setting, as a
++ * drive left short then is the one at risk.
++ */
++#define ERC_RETRY_MIN_SECS	(60)
++#define ERC_RETRY_MAX_SECS	(3600)
++#define ERC_RETRY_DEGRADED_SECS	(300)
++/* no command is started past this; the rest wait for the next pass */
++#define ERC_PASS_BUDGET_SECS	(30)
++/* how often a drive left at the degraded setting is read back */
++#define ERC_VERIFY_SECS		(600)
++
++/* what a drive's job is for */
++enum { ERC_FOR_OPTIMAL = 1, ERC_FOR_DEGRADED, ERC_FOR_VERIFY, ERC_FOR_RELEASE };
++
++struct erc_disk {
++	dev_t disk;
++	int want;	/* 1 + no redundancy, 0 if not seen this pass */
++	int last_want;	/* want in the pass before */
++	bool faulty;	/* a member on it is faulty, this pass */
++	int applied;	/* what was last set, 0 for nothing */
++	int failed;	/* what last failed to be set */
++	int fails;	/* failures in a row */
++	int refused;	/* what the drive aborted; believed once applied */
++	int fail_told;	/* what the drive was reported failing to take */
++	bool refuse_told; /* reported to refuse a limit */
++	bool unsup_told; /* reported to have none */
++	bool clamp_told; /* reported to have its limit cut to 65535 ms */
++	bool unsup;	/* no limit to set or read back */
++	bool gentle;	/* a refresh: kept for its retries, not to wake it */
++	bool unanswered; /* its last command went unanswered */
++	bool asleep;	/* left in Standby by the first rounds of a release */
++	int job_for;	/* ERC_FOR_*, 0 if no job is under way */
++	bool zero;	/* the job turns error recovery control off instead */
++	unsigned int set_ds; /* the limit it took last */
++	int held;	/* 1 + what it read back after that, if it differed */
++	char ident[256]; /* device/wwid, to see another drive take its place */
++	char md[32];	/* an array it is in, for the events */
++	struct erc_sct sct;
++	struct erc_job job;
++	time_t when;	/* last set or read back, CLOCK_BOOTTIME */
++	time_t next;	/* not before this after a failure, CLOCK_BOOTTIME */
++};
++
++static struct erc_disk *erc_disks;
++static int erc_ndisks, erc_maxdisks;
++
++/*
++ * Events are sent once the pass is over: an alert program or a mail can
++ * take a while, and the drives are what the pass is for.
++ */
++struct erc_note {
++	bool failed;
++	char md[40];
++	char drive[40];
++	char msg[160];
++};
++
++static struct erc_note *erc_notes;
++static int erc_nnotes, erc_maxnotes;
++
++/* counting suspend, after which a drive is back at its own limit */
++static time_t erc_now(void)
++{
++	struct timespec ts;
++
++	if (clock_gettime(CLOCK_BOOTTIME, &ts) < 0 &&
++	    clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
++		return 0;
++	return ts.tv_sec;
++}
++
++static void erc_note(const struct erc_disk *d, bool failed, const char *msg)
++{
++	struct erc_note *n;
++
++	if (erc_nnotes == erc_maxnotes) {
++		erc_maxnotes = erc_maxnotes ? erc_maxnotes * 2 : 16;
++		erc_notes = xrealloc(erc_notes, (size_t)erc_maxnotes *
++				     sizeof(*erc_notes));
++	}
++	n = &erc_notes[erc_nnotes++];
++	n->failed = failed;
++	snprintf(n->drive, sizeof(n->drive), "/dev/%s",
++		 erc_disk_name(d->disk));
++	/* an event names an array, as the others do; the drive is the disc */
++	snprintf(n->md, sizeof(n->md), "%s", d->md[0] ? d->md : n->drive);
++	snprintf(n->msg, sizeof(n->msg), "%s", msg);
++}
++
++static void erc_flush_notes(void)
++{
++	int i;
++
++	for (i = 0; i < erc_nnotes; i++)
++		alert(erc_notes[i].failed ? EVENT_ERC_FAILED : EVENT_ERC_WARNING,
++		      erc_notes[i].msg, 0, erc_notes[i].md,
++		      erc_notes[i].drive);
++	erc_nnotes = 0;
++}
++
++static void erc_mark(dev_t member, bool lost, const char *devnm)
++{
++	struct erc_disk *d;
++	dev_t disk;
++	int j;
++
++	if (erc_whole_disk(member, &disk) < 0)
++		return;
++	for (j = 0; j < erc_ndisks; j++)
++		if (erc_disks[j].disk == disk)
++			break;
++	if (j == erc_ndisks) {
++		if (erc_ndisks == erc_maxdisks) {
++			erc_maxdisks = erc_maxdisks ? erc_maxdisks * 2 : 16;
++			erc_disks = xrealloc(erc_disks, (size_t)erc_maxdisks *
++					     sizeof(*erc_disks));
++		}
++		memset(&erc_disks[j], 0, sizeof(erc_disks[j]));
++		erc_disks[j].disk = disk;
++		erc_ndisks++;
++	}
++	d = &erc_disks[j];
++	if (d->want < 1 + lost) {
++		d->want = 1 + lost;
++		snprintf(d->md, sizeof(d->md), "/dev/%s", devnm);
++	}
++}
++
++static void erc_mark_faulty(dev_t member)
++{
++	dev_t disk;
++	int j;
++
++	if (erc_whole_disk(member, &disk) < 0)
++		return;
++	for (j = 0; j < erc_ndisks; j++)
++		if (erc_disks[j].disk == disk)
++			erc_disks[j].faulty = true;
++}
++
++static void erc_mark_state(const struct state *st, bool lost)
++{
++	int i;
++
++	for (i = 0; i < MAX_DISKS; i++) {
++		if (!st->devid[i] ||
++		    (st->devstate[i] & (1 << MD_DISK_REMOVED)))
++			continue;
++		if (st->devstate[i] & (1 << MD_DISK_FAULTY))
++			erc_mark_faulty(st->devid[i]);
++		else
++			erc_mark(st->devid[i], lost, st->devnm);
++	}
++}
++
++/* Forget what was set on a drive, as for one never seen. */
++static void erc_forget(struct erc_disk *d)
++{
++	dev_t disk = d->disk;
++
++	memset(d, 0, sizeof(*d));
++	d->disk = disk;
++}
++
++/*
++ * Whether the drive under the number is still the one that was set.  One
++ * that reports no name cannot be told apart, and is taken to be.
++ */
++static bool erc_same_drive(const struct erc_disk *d)
++{
++	char ident[sizeof(d->ident)];
++
++	erc_disk_ident(d->disk, ident, (int)sizeof(ident));
++	return !d->ident[0] || !ident[0] || strcmp(d->ident, ident) == 0;
++}
++
++/* @now is when the command that failed came back */
++static void erc_backoff(struct erc_disk *d, int want, time_t now)
++{
++	int backoff, max = want == 2 ? ERC_RETRY_DEGRADED_SECS :
++		ERC_RETRY_MAX_SECS;
++
++	if (d->failed != want)
++		d->fails = 0;
++	backoff = ERC_RETRY_MIN_SECS << (d->fails < 6 ? d->fails : 6);
++	if (backoff > max)
++		backoff = max;
++	d->fails++;
++	d->failed = want;
++	d->next = now + backoff;
++	d->applied = 0;
++}
++
++/* set short, left wherever a failed change left it, or due to go long */
++static bool erc_release_due(const struct erc_disk *d)
++{
++	if (d->faulty && d->want == 0)
++		return false;
++	return d->applied == 1 || d->failed ||
++		(d->want == 2 && d->applied != 2);
++}
++
++static void erc_start(struct erc_disk *d, int job_for, unsigned int ds,
++		      int timeout, int flags)
++{
++	erc_job_start(&d->job, ds, timeout, flags);
++	d->job_for = job_for;
++	d->zero = false;
++}
++
++/* the degraded setting, read back after it is set (erc_finish_set()) */
++static void erc_start_degraded(struct erc_disk *d, const struct erc_policy *p,
++			       int job_for, int flags)
++{
++	erc_start(d, job_for, p->degraded, p->degraded_timeout,
++		  ERC_READBACK | flags);
++}
++
++/* one that aborts the degraded limit is asked to turn ERC off instead */
++static bool erc_try_zero(struct erc_disk *d, const struct erc_policy *p,
++			 int rv)
++{
++	int flags = d->job.flags;
++
++	if ((rv != 3 && rv != 4) || d->zero || p->degraded == 0)
++		return false;
++	erc_job_start(&d->job, 0, p->degraded_timeout, flags);
++	d->zero = true;
++	return true;
++}
++
++/*
++ * Start the job a drive is due for, if it has none.
++ *
++ * Return: true if it has a job to send a command for.
++ */
++static bool erc_due(struct erc_disk *d, const struct erc_policy *p,
++		    time_t now)
++{
++	int gentle = d->gentle ? ERC_GENTLE : 0;
++	bool backing_off = d->fails && d->failed == d->want && now < d->next;
++
++	if (d->job_for)
++		return true;
++	if (d->want == 0) {
++		/* one that left its arrays goes back without waiting */
++		if (!erc_release_due(d))
++			return false;
++		erc_start_degraded(d, p, ERC_FOR_RELEASE, 0);
++		return true;
++	}
++	if (backing_off)
++		return false;
++	if (d->want != d->applied) {
++		if (d->want == 2)
++			erc_start_degraded(d, p, ERC_FOR_DEGRADED, gentle);
++		else
++			erc_start(d, ERC_FOR_OPTIMAL, p->optimal,
++				  p->optimal_timeout, ERC_LOWER | gentle);
++		return true;
++	}
++	/* a refusal believed stands until the state changes */
++	if (d->refused == d->want ||
++	    now - d->when < (d->applied == 2 ? ERC_VERIFY_SECS :
++			     ERC_REFRESH_SECS))
++		return false;
++	d->gentle = true;
++	/*
++	 * The degraded setting is read back rather than sent again: a drive
++	 * back at its default after a power cycle is found, and the others
++	 * left alone.
++	 */
++	if (d->applied == 2 && !d->unsup)
++		erc_start(d, ERC_FOR_VERIFY, d->set_ds, p->degraded_timeout,
++			  ERC_VERIFY);
++	else if (d->applied == 2)
++		erc_start_degraded(d, p, ERC_FOR_DEGRADED, ERC_GENTLE);
++	else
++		erc_start(d, ERC_FOR_OPTIMAL, p->optimal, p->optimal_timeout,
++			  ERC_LOWER | ERC_GENTLE);
++	return true;
++}
++
++static void erc_failure(struct erc_disk *d, const struct erc_policy *p,
++			int want, int rv, time_t now)
++{
++	if (d->fail_told != want)
++		erc_note(d, true, rv == -2 ?
++			 "the drive did not answer setting its error recovery limit, will retry" :
++			 "cannot set the error recovery limit, will retry");
++	d->fail_told = want;
++	erc_backoff(d, want, now);
++	/* the timer may have been lowered meanwhile, or never raised */
++	if (rv == -2)
++		erc_raise_timer(d->disk, want == 2 ? p->degraded_timeout :
++				p->optimal_timeout);
++}
++
++/*
++ * A drive may report a limit in steps of its own.  What it reads back
++ * right after being set is taken as what it holds when that is a little
++ * longer than asked, by no more than such a step, and not the optimal
++ * limit; anything else is a setting that did not take.
++ *
++ * Return: false if it did not take.
++ */
++static bool erc_took(struct erc_disk *d, const struct erc_policy *p)
++{
++	int h = erc_job_held_ds(&d->job);
++	unsigned int asked = d->job.ds;
++
++	d->held = 0;
++	if (h < 0 || erc_job_holds(&d->job, asked) == 1)
++		return true;
++	if ((unsigned int)h > asked && (unsigned int)h != p->optimal &&
++	    (unsigned int)h - asked <= 2) {
++		d->held = h + 1;
++		return true;
++	}
++	return false;
++}
++
++/* a job to set the optimal or the degraded limit has finished */
++static void erc_finish_set(struct erc_disk *d, const struct erc_policy *p,
++			   int rv, time_t now)
++{
++	char msg[160];
++	int want = d->job_for;
++
++	if (d->job.clamped && !d->clamp_told) {
++		snprintf(msg, sizeof(msg),
++			 "a SCSI recovery time limit holds at most 65535 ms; using that for %u deciseconds",
++			 d->job.ds);
++		erc_note(d, false, msg);
++		d->clamp_told = true;
++	}
++	if (want == 2 && erc_try_zero(d, p, rv))
++		return;
++	d->job_for = 0;
++	if (rv == 2) {
++		d->when = now;	/* asleep: left for the next refresh */
++		return;
++	}
++	if (rv == 3 || rv == 4) {
++		/* aborted: once more next pass, then believed */
++		if (d->refused != want) {
++			d->refused = want;
++			d->failed = want;
++			d->fails = 0;
++			d->applied = 0;
++			return;
++		}
++		if (!d->refuse_told) {
++			if (want == 2)
++				snprintf(msg, sizeof(msg),
++					 "refused the degraded limit of %u deciseconds and turning error recovery control off; it may still hold a short limit",
++					 p->degraded);
++			else if (rv == 4)
++				snprintf(msg, sizeof(msg),
++					 "took a read recovery limit of %u deciseconds but refused it for writes; its write limit is left at whatever it had",
++					 p->optimal);
++			else
++				snprintf(msg, sizeof(msg),
++					 "refused an error recovery limit of %u deciseconds; it is left at whatever limit it had",
++					 p->optimal);
++			erc_note(d, want == 2, msg);
++			d->refuse_told = true;
++		}
++		rv = 1;
++	} else if (rv == 0) {
++		if (want == 2 && !erc_took(d, p)) {
++			snprintf(msg, sizeof(msg),
++				 "reads back %d deciseconds after being set to %u; the setting did not take",
++				 erc_job_held_ds(&d->job), d->job.ds);
++			if (d->fail_told != want)
++				erc_note(d, true, msg);
++			d->fail_told = want;
++			erc_backoff(d, want, now);
++			return;
++		}
++		if (d->zero && !d->refuse_told) {
++			snprintf(msg, sizeof(msg),
++				 "refused an error recovery limit of %u deciseconds; error recovery control is turned off instead",
++				 p->degraded);
++			erc_note(d, false, msg);
++			d->refuse_told = true;
++		}
++		d->set_ds = d->job.ds;
++		d->refused = 0;
++	} else if (rv == 1 && !d->unsup_told) {
++		erc_note(d, false, "has no error recovery control to set");
++		d->unsup_told = true;
++	} else if (rv < 0) {
++		erc_failure(d, p, want, rv, now);
++		return;
++	}
++	d->fail_told = 0;
++	d->unsup = rv == 1 || rv == 5;
++	d->failed = 0;
++	d->fails = 0;
++	d->gentle = false;
++	d->applied = want;
++	d->when = now;
++}
++
++/* a read back of the degraded setting has finished */
++static void erc_finish_verify(struct erc_disk *d, const struct erc_policy *p,
++			      int rv, time_t now)
++{
++	bool holds = rv == 0 &&
++		(erc_job_holds(&d->job, d->set_ds) == 1 ||
++		 (d->held && erc_job_held_ds(&d->job) == d->held - 1));
++
++	d->job_for = 0;
++	if (rv == 1 || rv == 2 || holds) {
++		/* the command timer may have been lowered meanwhile */
++		erc_raise_timer(d->disk, p->degraded_timeout);
++		d->when = now;
++		return;
++	}
++	if (rv == -2) {
++		erc_failure(d, p, 2, rv, now);
++		return;
++	}
++	/* lost the setting, or cannot tell: set it again */
++	erc_start_degraded(d, p, ERC_FOR_DEGRADED, ERC_GENTLE);
++}
++
++/*
++ * A drive that left every array is put back to the degraded setting once.
++ * One that does not answer, or is gone, is not tried again.
++ */
++static void erc_finish_release(struct erc_disk *d, const struct erc_policy *p,
++			       int rv)
++{
++	char msg[160];
++
++	if (erc_try_zero(d, p, rv))
++		return;
++	if ((rv == 3 || rv == 4 || (rv == 0 && d->zero)) && !d->refuse_told) {
++		if (rv == 0)
++			snprintf(msg, sizeof(msg),
++				 "left its arrays and refused an error recovery limit of %u deciseconds; error recovery control is turned off instead",
++				 p->degraded);
++		else
++			snprintf(msg, sizeof(msg),
++				 "left its arrays and refused the degraded limit of %u deciseconds; it may still hold a short limit",
++				 p->degraded);
++		erc_note(d, rv != 0, msg);
++	}
++	erc_forget(d);
++}
++
++/*
++ * Follow the ERC line of the config file: a short recovery limit while
++ * every array on a disk has redundancy, the drive's own limit (and a longer
++ * command timer) once any of them has none.  The setting belongs to the
++ * disk, which several arrays may share through partitions, so it is
++ * decided per disk after all arrays have been looked at, including those
++ * in /proc/mdstat that this monitor was not asked to watch.  /proc/mdstat
++ * is read afresh: check_array() marks the entries it used by clearing
++ * their names.  A disk is set when its state changes, when it first
++ * appears, and every ERC_REFRESH_SECS; one that failed is tried again
++ * after a growing interval.
++ *
++ * Each drive is sent one command a pass, in a job that runs over as many
++ * passes as it needs, so that a drive that is slow to answer delays the
++ * others by one command at a time; no command is started once the pass
++ * has used its time.
++ *
++ * Return: true if drives are left with commands to send, for a next pass
++ * that does not wait for the delay.
++ */
++static bool update_erc(struct state *statelist)
++{
++	const struct erc_policy *p = conf_get_erc_policy();
++	struct mdstat_ent *mdstat, *ent;
++	struct state *st;
++	time_t now = erc_now(), start = now;
++	bool more = false;
++	int j, tier;
++
++	/* with no clock, neither the refresh nor a retry can be timed */
++	if (!p || now == 0)
++		return false;
++	/* without /proc/mdstat this pass would forget every drive */
++	mdstat = mdstat_read(0, 0);
++	if (!mdstat)
++		return false;
++
++	for (j = 0; j < erc_ndisks; j++) {
++		erc_disks[j].want = 0;
++		erc_disks[j].faulty = false;
++	}
++
++	for (st = statelist; st; st = st->next) {
++		if (st->err || st->raid == 0 || is_container(st->level))
++			continue;
++		erc_mark_state(st, erc_no_redundancy(st->level, st->active,
++						     st->raid, st->devnm) ||
++			       erc_syncing(st->devnm));
++	}
++
++	for (ent = mdstat; ent; ent = ent->next) {
++		struct dev_member *m;
++		int level, active, raid;
++		bool lost;
++
++		for (st = statelist; st; st = st->next)
++			if (st->err == 0 && strcmp(st->devnm, ent->devnm) == 0)
++				break;
++		if (st)
++			continue;
++		/*
++		 * RAID0 and linear show no [n/m], and the monitor does not
++		 * watch them (st->err is set), so they are only counted here.
++		 */
++		raid = ent->raid_disks > 0 ? ent->raid_disks : ent->devcnt;
++		if (!ent->level || raid <= 0)
++			continue;
++		level = map_name(pers, ent->level);
++		if (level == UnSet || is_container(level))
++			continue;
++		active = raid;
++		if (ent->pattern) {
++			char *c;
++
++			active = 0;
++			for (c = ent->pattern; *c; c++)
++				active += *c == 'U';
++		}
++		lost = erc_no_redundancy(level, active, raid, ent->devnm) ||
++			erc_syncing(ent->devnm);
++		for (m = ent->members; m; m = m->next) {
++			char path[PATH_MAX], state[128];
++			dev_t devid = devnm2devid(m->name);
++
++			/* a faulty member still listed is not on the array */
++			snprintf(path, sizeof(path), "/sys/block/%s/md/dev-%s/state",
++				 ent->devnm, m->name);
++			if (load_sys(path, state, sizeof(state)) == 0 &&
++			    strstr(state, "faulty")) {
++				if (devid)
++					erc_mark_faulty(devid);
++				continue;
++			}
++			if (devid)
++				erc_mark(devid, lost, ent->devnm);
++		}
++	}
++	free_mdstat(mdstat);
++
++	/*
++	 * Another drive under the same number starts from nothing; one that
++	 * is in no array then is no drive this monitor set, and is let go
++	 * without being sent anything.  When a drive is to get the other
++	 * setting, the job under way is dropped, and so is what was learnt
++	 * about its answers to the old one.
++	 */
++	for (j = 0; j < erc_ndisks; j++) {
++		struct erc_disk *d = &erc_disks[j];
++		char ident[sizeof(d->ident)];
++
++		erc_disk_ident(d->disk, ident, (int)sizeof(ident));
++		if (d->ident[0] && ident[0] && strcmp(d->ident, ident) != 0) {
++			int want = d->want;
++
++			erc_forget(d);
++			d->want = want;
++		}
++		if (ident[0])
++			snprintf(d->ident, sizeof(d->ident), "%s", ident);
++		if (d->want != d->last_want) {
++			d->job_for = 0;
++			d->held = 0;
++			d->refused = 0;
++			d->refuse_told = false;
++			d->gentle = false;
++			memset(&d->sct, 0, sizeof(d->sct));
++			d->last_want = d->want;
++		}
++	}
++
++	/*
++	 * Raise the timer of every drive that is to change before sending
++	 * any drive a command: sysfs costs nothing, and a drive must not sit
++	 * at a short timer while the others are seen to.
++	 */
++	for (j = 0; j < erc_ndisks; j++) {
++		struct erc_disk *d = &erc_disks[j];
++
++		if (d->want != 0 && d->want != d->applied)
++			erc_raise_timer(d->disk, d->want == 2 ?
++					p->degraded_timeout : p->optimal_timeout);
++	}
++
++	/*
++	 * Drives losing redundancy first, then those regaining it, then the
++	 * refreshes, then the drives that left their arrays.
++	 */
++	for (tier = 0; tier < 4; tier++) {
++		for (j = 0; j < erc_ndisks; j++) {
++			struct erc_disk *d = &erc_disks[j];
++			int rv, t;
++
++			if (erc_stop)
++				goto out;
++			if (d->want == 0) {
++				t = 3;
++			} else if (d->want != d->applied && !d->job_for) {
++				t = d->want == 2 ? 0 : 1;
++			} else if (d->job_for == ERC_FOR_DEGRADED ||
++				   d->job_for == ERC_FOR_OPTIMAL) {
++				t = d->want == d->applied ? 2 :
++					d->job_for == ERC_FOR_DEGRADED ? 0 : 1;
++			} else {
++				t = 2;
++			}
++			if (t != tier)
++				continue;
++			if (!erc_due(d, p, now)) {
++				if (d->want == 0)
++					erc_forget(d);
++				continue;
++			}
++			if (erc_now() - start >= ERC_PASS_BUDGET_SECS) {
++				more = true;
++				continue;
++			}
++			rv = erc_step(d->disk, &d->job, &d->sct);
++			d->unanswered = rv == -2;
++			if (rv == ERC_MORE) {
++				more = true;
++				continue;
++			}
++			/* backoff counts from the answer, not the pass */
++			switch (d->job_for) {
++			case ERC_FOR_VERIFY:
++				erc_finish_verify(d, p, rv, erc_now());
++				break;
++			case ERC_FOR_RELEASE:
++				erc_finish_release(d, p, rv);
++				break;
++			default:
++				erc_finish_set(d, p, rv, erc_now());
++				break;
++			}
++			if (d->job_for)
++				more = true;
++		}
++	}
++out:
++	erc_flush_notes();
++	return more && !erc_stop;
++}
++
++/*
++ * A monitor that stops leaves the drives where it last set them, which
++ * would be the short limit with nothing left to follow the arrays.  Put
++ * every drive it set back to the degraded setting, the safe one.
++ */
++static void erc_release(void)
++{
++	const struct erc_policy *p = conf_get_erc_policy();
++	time_t start;
++	int j, round;
++
++	if (!p)
++		return;
++	/* a drive swapped in since the last pass was never set */
++	for (j = 0; j < erc_ndisks; j++)
++		if (!erc_same_drive(&erc_disks[j]))
++			erc_forget(&erc_disks[j]);
++	/* every timer goes up first, as sysfs costs nothing */
++	for (j = 0; j < erc_ndisks; j++)
++		if (erc_release_due(&erc_disks[j]))
++			erc_raise_timer(erc_disks[j].disk, p->degraded_timeout);
++	/*
++	 * The drives at the short limit on arrays that still have redundancy
++	 * go first, then the rest that answered last time, all left asleep
++	 * if they are in Standby; then the ones in Standby, woken, and last
++	 * the ones whose last command went unanswered.  All of them share
++	 * one budget, which is looked at before each command, so that
++	 * stopping does not hang for more than one command.
++	 */
++	start = erc_now();
++	for (round = 0; round < 4; round++) {
++		for (j = 0; j < erc_ndisks; j++) {
++			struct erc_disk *d = &erc_disks[j];
++			int rv, r;
++
++			if (!erc_release_due(d))
++				continue;
++			if (d->unanswered)
++				r = 3;
++			else if (d->asleep)
++				r = 2;
++			else
++				r = d->applied == 1 && d->want == 1 ? 0 : 1;
++			if (r != round)
++				continue;
++			erc_start_degraded(d, p, ERC_FOR_RELEASE,
++					   round < 2 ? ERC_GENTLE : 0);
++			do {
++				if (erc_now() - start >= ERC_PASS_BUDGET_SECS)
++					return;
++				rv = erc_step(d->disk, &d->job, &d->sct);
++				if (rv != ERC_MORE && erc_try_zero(d, p, rv))
++					rv = ERC_MORE;
++			} while (rv == ERC_MORE);
++			d->asleep = rv == 2;
++			if (rv != 2)
++				erc_forget(d);
++		}
++	}
++}
++
++static void erc_stop_handler(int sig)
++{
++	int saved = errno;
++	ssize_t n;
++
++	erc_stop = 1;
++	/* if the pipe is full, a wake-up is already there */
++	n = write(erc_wake[1], "", 1);
++	(void)n;
++	errno = saved;
++}
++
+ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+ 		       int increments, char *prefer)
+ {
+@@ -947,6 +1813,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+ 	st->failed = array.failed_disks;
+ 	st->utime = array.utime;
+ 	st->raid = array.raid_disks;
++	st->level = is_container ? LEVEL_CONTAINER : array.level;
+ 	st->err = 0;
+ 	if ((st->active < st->raid) && st->spare == 0)
+ 		retval = 1;
+diff --git a/mdstat.c b/mdstat.c
+index 8eebd7a..14eaa8d 100644
+--- a/mdstat.c
++++ b/mdstat.c
+@@ -347,20 +347,35 @@ void mdstat_close(void)
+  */
+ int mdstat_wait(int seconds)
+ {
+-	fd_set fds;
++	return mdstat_wait_wake(seconds, -1);
++}
++
++/*
++ * mdstat_wait_wake() - mdstat_wait() that also returns when @wake_fd,
++ * if not -1, becomes readable.
++ */
++int mdstat_wait_wake(int seconds, int wake_fd)
++{
++	fd_set fds, rfds;
+ 	struct timeval tm;
+ 	int maxfd = 0;
+ 	FD_ZERO(&fds);
++	FD_ZERO(&rfds);
+ 	if (mdstat_fd >= 0) {
+ 		FD_SET(mdstat_fd, &fds);
+ 		maxfd = mdstat_fd;
+ 	} else
+ 		return -1;
++	if (wake_fd >= 0) {
++		FD_SET(wake_fd, &rfds);
++		if (wake_fd > maxfd)
++			maxfd = wake_fd;
++	}
+ 
+ 	tm.tv_sec = seconds;
+ 	tm.tv_usec = 0;
+ 
+-	return select(maxfd + 1, NULL, NULL, &fds, &tm);
++	return select(maxfd + 1, &rfds, NULL, &fds, &tm);
+ }
+ 
+ void mdstat_wait_fd(int fd, const sigset_t *sigmask)
+diff --git a/mdstat.h b/mdstat.h
+index 227a68b..fa4e56a 100644
+--- a/mdstat.h
++++ b/mdstat.h
+@@ -38,6 +38,7 @@ void mdstat_close(void);
+ 
+ void mdstat_wait_fd(int fd, const sigset_t *sigmask);
+ int mdstat_wait(int seconds);
++int mdstat_wait_wake(int seconds, int wake_fd);
+ int mddev_busy(char *devnm);
+ 
+ bool is_mdstat_ent_external(struct mdstat_ent *ent);
+diff --git a/tests/07monitor-erc b/tests/07monitor-erc
+new file mode 100644
+index 0000000..d7c1ecb
+--- /dev/null
++++ b/tests/07monitor-erc
+@@ -0,0 +1,261 @@
++# The ERC line: the monitor sets the member drives' command timer, and
++# their recovery limit where the drive has one, according to whether the
++# array still has redundancy.  scsi_debug gives SCSI disks whose timer can
++# be read back; it does not let the recovery limit be changed, which also
++# covers a drive that refuses.
++
++# Parameters only apply when the module is loaded, so start from scratch.
++if [ -d /sys/module/scsi_debug ]; then
++	udevadm settle
++	rmmod scsi_debug || skip "scsi_debug is loaded and in use"
++fi
++# One store per host: by default every scsi_debug disk shares one store,
++# and md then finds the same superblock on all of them.
++modprobe scsi_debug add_host=4 per_host_store=1 dev_size_mb=64 2>/dev/null ||
++	skip "scsi_debug is not available"
++udevadm settle
++sd=$(for h in /sys/bus/pseudo/drivers/scsi_debug/adapter*/host*/target*/*/block/*; do
++	basename $h; done)
++set -- $sd
++[ $# -eq 4 ] || { rmmod scsi_debug; skip "scsi_debug gave $# disks"; }
++s0=/dev/$1 s1=/dev/$2 s2=/dev/$3 s3=/dev/$4
++speed=$(cat /proc/sys/dev/raid/speed_limit_max)
++
++# Whatever way the test ends: no monitor left, the arrays stopped, the
++# resync speed and scsi_debug as they were.
++erc_cleanup() {
++	set +e
++	[ -n "$mpid" ] && kill -TERM $mpid 2> /dev/null && wait $mpid
++	$mdadm -S $md1 $md0 2> /dev/null
++	echo $speed > /proc/sys/dev/raid/speed_limit_max
++	for i in $(seq 50); do
++		udevadm settle
++		rmmod scsi_debug 2> /dev/null && break
++		sleep 0.1
++	done
++}
++trap erc_cleanup EXIT
++
++timer() {
++	cat /sys/block/$1/device/timeout
++}
++
++# expect_timers <seconds> <disk>...
++expect_timers() {
++	local want=$1 d t
++	shift
++	for d in "$@"; do
++		t=$(timer $d)
++		if [ "$t" != "$want" ]; then
++			cat $targetdir/monitor.err /proc/mdstat >&2
++			die "$d timeout is $t, expected $want"
++		fi
++	done
++}
++
++# wait_timers <seconds> <disk>...: give the monitor up to ten seconds
++wait_timers() {
++	local want=$1 i d ok
++	shift
++	for i in $(seq 100); do
++		ok=1
++		for d in "$@"; do
++			[ "$(timer $d)" = "$want" ] || ok=
++		done
++		[ -n "$ok" ] && return
++		sleep 0.1
++	done
++	expect_timers $want "$@"
++}
++
++# expect_steady <seconds> <disk>...: for something the monitor is not to
++# do, there is nothing to wait for; watch the timers for two seconds.
++expect_steady() {
++	local i
++	for i in $(seq 20); do
++		expect_timers "$@"
++		sleep 0.1
++	done
++}
++
++# wait_event <name>: the monitor reports it through --program
++wait_event() {
++	local i
++	for i in $(seq 100); do
++		grep -q "^$1 " $targetdir/events 2> /dev/null && return
++		sleep 0.1
++	done
++	cat $targetdir/events $targetdir/monitor.err >&2
++	die "the monitor sent no $1 event"
++}
++
++set_timers() {
++	local d
++	for d in $sd; do echo $1 > /sys/block/$d/device/timeout; done
++}
++
++restart() {
++	mdadm -S $md0
++	mdadm --zero-superblock $s0 $s1 $s2 $s3
++	set_timers 30
++}
++
++# The ERC line is followed only by a running monitor: start one on the
++# arrays given, and stop it again, which leaves the degraded setting.
++# --no-sharing keeps it out of autorebuild.pid, which would turn the next
++# one away.  Its events are written to $targetdir/events.
++printf '#!/bin/sh\necho "$1 $2 $3" >> %s\n' $targetdir/events > $targetdir/alert
++chmod +x $targetdir/alert
++start_monitor() {
++	rm -f $targetdir/events
++	$mdadm --monitor --no-sharing --delay=1 --config=$conf \
++		--program=$targetdir/alert "$@" 2> $targetdir/monitor.err &
++	mpid=$!
++}
++
++stop_monitor() {
++	kill -TERM $mpid
++	wait $mpid
++	mpid=
++	cat $targetdir/monitor.err >&2
++}
++
++conf=$targetdir/erc.conf
++echo "ERC optimal=70 degraded=0 optimal-timeout=40 degraded-timeout=180" > $conf
++set_timers 30
++
++mdadm -CR $md0 -l5 -n4 --assume-clean $s0 $s1 $s2 $s3 ||
++	die "cannot create the array on scsi_debug disks"
++start_monitor $md0
++wait_timers 40 $1 $2 $3 $4
++# scsi_debug does not let the limit be changed, which is reported
++wait_event ErcWarning
++
++# A member that fails leaves the array; its drive is let go without
++# being sent anything, as it may not answer, while the others go long.
++# The same pass decides both.
++mdadm $md0 --fail $s3
++wait_timers 180 $1 $2 $3
++expect_timers 40 $4
++mdadm $md0 --remove $s3
++udevadm settle
++expect_steady 180 $1 $2 $3
++expect_steady 40 $4
++
++# The drives do not take the short limit, so the timer must not come
++# down to match it: a drive still retrying would be reset.  The monitor
++# has seen the rebuild end once it reports the new member active, which
++# it does whether or not a pass fell while the rebuild ran.
++mdadm --zero-superblock $s3
++mdadm $md0 --add $s3
++check wait
++wait_event SpareActive
++expect_steady 180 $1 $2 $3
++stop_monitor
++
++# A mirror with a slot never filled still has a copy to spare, and a
++# monitor that stops puts its drives back to the degraded setting.
++restart
++mdadm -CR $md0 -l1 -n3 --assume-clean $s0 $s1 missing
++start_monitor $md0
++wait_timers 40 $1 $2
++for sig in TERM HUP; do
++	kill -$sig $mpid
++	wait $mpid
++	mpid=
++	expect_timers 180 $1 $2
++	set_timers 30
++	[ $sig = TERM ] && start_monitor $md0 && wait_timers 40 $1 $2
++done
++
++# RAID0 has no copy to spare at all.  The monitor has nothing to watch
++# there; whether it stops by itself or is stopped, the drives are left at
++# the degraded setting.
++restart
++mdadm -CR $md0 -l0 -n2 $s0 $s1
++rc=0
++timeout 30 $mdadm --monitor --no-sharing --delay=1 --config=$conf $md0 || rc=$?
++[ $rc = 0 -o $rc = 124 ] || die "the monitor on RAID0 ended with $rc"
++expect_timers 180 $1 $2
++
++# A resync after an unclean shutdown counts as no redundancy.
++restart
++echo 1000 > /proc/sys/dev/raid/speed_limit_max
++mdadm -CR $md0 -l1 -n2 $s0 $s1
++grep -q resync /proc/mdstat || die "no resync to look at"
++start_monitor $md0
++wait_timers 180 $1 $2
++stop_monitor
++echo $speed > /proc/sys/dev/raid/speed_limit_max
++
++# A degraded limit left to the drive gets a long timer by default.
++restart
++echo "ERC optimal=70" > $conf
++mdadm -CR $md0 -l5 -n4 $s0 $s1 $s2 missing
++start_monitor $md0
++wait_timers 180 $1 $2 $3
++stop_monitor
++grep -q "degraded-timeout not given" $targetdir/monitor.err ||
++	die "no warning for the missing degraded-timeout"
++
++# --oneshot sets nothing.
++set_timers 45
++echo "ERC optimal=70 degraded=0 optimal-timeout=40 degraded-timeout=180" > $conf
++mdadm --monitor --oneshot --syslog --config=$conf $md0
++expect_timers 45 $sd
++
++# A line in error is ignored, and the monitor still runs.  A limit not
++# shorter than the kernel's default timer is an error too, also when the
++# degraded timer is left alone.
++for line in 'ERC optimal=70\nERC optimal=50' 'ERC degraded=0' \
++	    'ERC optimal=70 optimal-timeout=5' 'ERC optimal=70 optimal-timeout=7' \
++	    'ERC optimal=300' 'ERC optimal=300 degraded-timeout=0' \
++	    'ERC optimal=70 retries=3' 'ERC optimal=7x'; do
++	printf "$line\n" > $conf
++	mdadm --monitor --oneshot --syslog --config=$conf $md0 ||
++		die "the monitor stopped on '$line'"
++	grep -q "ERC line is ignored" $targetdir/stderr ||
++		die "no complaint about '$line'"
++	expect_timers 45 $sd
++done
++# A word the line does not know is named as such, whatever follows '='.
++printf 'ERC optimal=70 retries=x\n' > $conf
++mdadm --monitor --oneshot --syslog --config=$conf $md0
++grep -q "unrecognised word on ERC line: retries=x" $targetdir/stderr ||
++	die "retries=x not called an unrecognised word"
++# Only the monitor, which acts on the line, says what is wrong with it.
++mdadm --examine --scan --config=$conf > /dev/null || true
++grep -q ERC $targetdir/stderr && die "--examine complained about the ERC line"
++
++# Without an ERC line nothing is touched.
++echo > $conf
++mdadm --monitor --oneshot --syslog --config=$conf $md0
++expect_timers 45 $sd
++
++# A drive with a faulty member in one array and a working one in another
++# is still in use, and a monitor that stops puts it back too.
++restart
++for d in $s0 $s1 $s2; do
++	printf 'size=28M\nsize=28M\n' | sfdisk -q $d ||
++		die "cannot partition $d"
++done
++udevadm settle
++echo "ERC optimal=70 degraded=0 optimal-timeout=40 degraded-timeout=180" > $conf
++mdadm -CR $md0 -l1 -n3 --assume-clean ${s0}1 ${s1}1 ${s2}1
++mdadm -CR $md1 -l1 -n2 --assume-clean ${s1}2 ${s2}2
++start_monitor $md0 $md1
++wait_timers 40 $1 $2 $3
++mdadm $md0 --fail ${s2}1
++wait_event Fail
++expect_steady 40 $1 $2 $3
++stop_monitor
++expect_timers 180 $1 $2 $3
++mdadm -S $md1
++mdadm -S $md0
++mdadm --zero-superblock ${s0}1 ${s1}1 ${s2}1 ${s1}2 ${s2}2
++for d in $s0 $s1 $s2; do
++	sfdisk -q --delete $d
++done
++
++mdadm -S $md0
++mdadm --zero-superblock $s0 $s1 $s2 $s3
+diff --git a/udev.c b/udev.c
+index ed1ab77..8694cb5 100644
+--- a/udev.c
++++ b/udev.c
+@@ -120,6 +120,7 @@ static enum udev_status udev_initialize(void)
+ /*
+  * udev_wait_for_events() - Waits for events from udev.
+  * @seconds: Timeout in seconds.
++ * @wake_fd: if not -1, also return (as a timeout) when it is readable.
+  *
+  * Function waits udev events, wakes up on event or timeout.
+  *
+@@ -129,7 +130,7 @@ static enum udev_status udev_initialize(void)
+  * UDEV_STATUS_ERROR on error
+  * UDEV_STATUS_ERROR_NO_UDEV when udev is not running, there are no events to wait for
+  */
+-enum udev_status udev_wait_for_events(int seconds)
++enum udev_status udev_wait_for_events(int seconds, int wake_fd)
+ {
+ 	int fd;
+ 	fd_set readfds;
+@@ -153,10 +154,13 @@ enum udev_status udev_wait_for_events(int seconds)
+ 
+ 	FD_ZERO(&readfds);
+ 	FD_SET(fd, &readfds);
++	if (wake_fd >= 0)
++		FD_SET(wake_fd, &readfds);
+ 	tv.tv_sec = seconds;
+ 	tv.tv_usec = 0;
+ 
+-	if (select(fd + 1, &readfds, NULL, NULL, &tv) > 0 && FD_ISSET(fd, &readfds)) {
++	if (select((fd > wake_fd ? fd : wake_fd) + 1, &readfds, NULL, NULL, &tv) > 0 &&
++	    FD_ISSET(fd, &readfds)) {
+ 		struct udev_device *dev = udev_monitor_receive_device(udev_monitor);
+ 
+ 		if (dev) {
+diff --git a/udev.h b/udev.h
+index 605f1b4..bdaaed1 100644
+--- a/udev.h
++++ b/udev.h
+@@ -32,7 +32,7 @@ void udev_detect(void);
+ bool udev_is_available(void);
+ 
+ #ifndef NO_LIBUDEV
+-enum udev_status udev_wait_for_events(int seconds);
++enum udev_status udev_wait_for_events(int seconds, int wake_fd);
+ #endif
+ 
+ enum udev_status udev_block(char *devnm);
+-- 
+2.54.0 (Apple Git-157)
+
