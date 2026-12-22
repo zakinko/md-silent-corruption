@@ -1,4 +1,4 @@
-From 6e57512df984afa9d3a98917e10ab53daf7bd017 Mon Sep 17 00:00:00 2001
+From 5ddc13208b292c560708b9692eacd059d215262c Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -30,8 +30,8 @@ The command timer is raised whatever the drive answers but lowered only
 when the drive took the shorter limit, and a degraded limit left to the
 drive gets a 180 second timer unless one is given.  The limit does not
 survive a power cycle, so a drive is set again every ten minutes as
-well as when its state changes, and one that failed is retried on the
-next pass.  Drives behind USB are left alone.
+well as when its state changes, skipping ATA drives in Standby, and one
+that failed is retried on the next pass.  Drives behind USB are left alone.
 
 The monitor no longer refuses to run with --scan when the config has an
 ERC line but no mail address or program, since setting the limits is
@@ -40,13 +40,13 @@ then the reason it runs.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile            |   2 +-
- config.c            |  79 ++++++++-
- erc.c               | 390 ++++++++++++++++++++++++++++++++++++++++++++
- man/mdadm.conf.5.in |  58 +++++++
- mdadm.h             |  21 +++
- mdmonitor.c         | 184 ++++++++++++++++++++-
- tests/07monitor-erc | 112 +++++++++++++
- 7 files changed, 843 insertions(+), 3 deletions(-)
+ config.c            |  83 +++++++-
+ erc.c               | 453 ++++++++++++++++++++++++++++++++++++++++++++
+ man/mdadm.conf.5.in |  58 ++++++
+ mdadm.h             |  24 +++
+ mdmonitor.c         | 202 +++++++++++++++++++-
+ tests/07monitor-erc | 121 ++++++++++++
+ 7 files changed, 940 insertions(+), 3 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -64,7 +64,7 @@ index df6ca60..e149a93 100644
  CHECK_OBJS = restripe.o uuid.o sysfs.o maps.o lib.o xmalloc.o dlink.o
  
 diff --git a/config.c b/config.c
-index 2556ce5..4d47773 100644
+index 2556ce5..648910a 100644
 --- a/config.c
 +++ b/config.c
 @@ -85,7 +85,7 @@ char DefaultAltConfDir[] = CONFFILE2 ".d";
@@ -84,7 +84,7 @@ index 2556ce5..4d47773 100644
  	[LTEnd]    = NULL
  };
  
-@@ -816,6 +817,73 @@ void monitordelayline(char *line)
+@@ -816,6 +817,77 @@ void monitordelayline(char *line)
  	}
  }
  
@@ -106,6 +106,11 @@ index 2556ce5..4d47773 100644
 +	char *w, *ep;
 +	long v;
 +
++	if (erc_policy.seen) {
++		pr_err("more than one ERC line\n");
++		erc_policy.bad = true;
++		return;
++	}
 +	erc_policy.seen = true;
 +	for (w = dl_next(line); w != line; w = dl_next(w)) {
 +		char *eq = strchr(w, '=');
@@ -147,8 +152,7 @@ index 2556ce5..4d47773 100644
 +	    (erc_policy.degraded == 0 ||
 +	     erc_policy.degraded >= 10 * (unsigned int)(erc_policy.optimal_timeout ?
 +				      erc_policy.optimal_timeout : ERC_KERNEL_TIMEOUT))) {
-+		pr_err("ERC: degraded-timeout not given, using %d seconds\n",
-+		       ERC_DEGRADED_TIMEOUT);
++		erc_policy.timeout_defaulted = true;
 +		erc_policy.degraded_timeout = ERC_DEGRADED_TIMEOUT;
 +	}
 +	if (erc_policy.degraded_timeout && !erc_policy.optimal_timeout)
@@ -158,7 +162,7 @@ index 2556ce5..4d47773 100644
  static bool sata_opal_encryption_no_verify;
  void encryption_no_verify_line(char *line)
  {
-@@ -1047,6 +1115,9 @@ void conf_file(FILE *f)
+@@ -1047,6 +1119,9 @@ void conf_file(FILE *f)
  		case Probing:
  			probing_line(line);
  			break;
@@ -168,7 +172,7 @@ index 2556ce5..4d47773 100644
  		case ImsmDisableOrom:
  			imsm_disable_orom_line(line);
  			break;
-@@ -1207,6 +1278,12 @@ char *conf_get_homecluster(void)
+@@ -1207,6 +1282,12 @@ char *conf_get_homecluster(void)
  	return home_cluster;
  }
  
@@ -183,10 +187,10 @@ index 2556ce5..4d47773 100644
  	load_conffile();
 diff --git a/erc.c b/erc.c
 new file mode 100644
-index 0000000..8af9a0f
+index 0000000..58bd40c
 --- /dev/null
 +++ b/erc.c
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,453 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Switch the drive's error recovery time limit with the array's redundancy.
@@ -275,16 +279,24 @@ index 0000000..8af9a0f
 +	p[1] = (unsigned char)(v >> 8);
 +}
 +
++/*
++ * @got, if not NULL, is set to the number of bytes the device returned.
++ * @sense, if not NULL, receives ERC_SENSE_LEN bytes of sense data, and
++ * CHECK CONDITION is then not a failure.
++ */
 +static int erc_sg_io(int fd, unsigned char *cdb, unsigned char cdb_len,
-+		     int dir, void *buf, unsigned int len)
++		     int dir, void *buf, unsigned int len, unsigned int *got,
++		     unsigned char *sensebuf)
 +{
-+	unsigned char sense[ERC_SENSE_LEN] = {0};
++	unsigned char own[ERC_SENSE_LEN] = {0};
++	unsigned char *sense = sensebuf ? sensebuf : own;
 +	sg_io_hdr_t sg = {0};
 +
 +	sg.interface_id = 'S';
 +	sg.cmd_len = cdb_len;
 +	sg.cmdp = cdb;
-+	sg.mx_sb_len = sizeof(sense);
++	memset(sense, 0, ERC_SENSE_LEN);
++	sg.mx_sb_len = ERC_SENSE_LEN;
 +	sg.sbp = sense;
 +	sg.dxfer_direction = dir;
 +	sg.dxfer_len = len;
@@ -293,8 +305,12 @@ index 0000000..8af9a0f
 +
 +	if (ioctl(fd, SG_IO, &sg) < 0)
 +		return -1;
-+	if ((sg.info & SG_INFO_OK_MASK) != SG_INFO_OK)
++	if ((sg.info & SG_INFO_OK_MASK) != SG_INFO_OK &&
++	    !(sensebuf && sg.sb_len_wr > 0 && sg.host_status == 0))
 +		return -1;
++	if (got)
++		*got = sg.resid > 0 && (unsigned int)sg.resid < len ?
++			len - (unsigned int)sg.resid : (sg.resid > 0 ? 0 : len);
 +	return 0;
 +}
 +
@@ -304,6 +320,7 @@ index 0000000..8af9a0f
 +		    void *buf)
 +{
 +	unsigned char cdb[16] = {0};
++	unsigned int got;
 +
 +	cdb[0] = ATA_PASS_THROUGH_16;
 +	cdb[1] = out ? ATA_PROT_PIO_DATA_OUT << 1 : ATA_PROT_PIO_DATA_IN << 1;
@@ -315,14 +332,46 @@ index 0000000..8af9a0f
 +	cdb[12] = lba_high;
 +	cdb[14] = command;
 +
-+	return erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb),
-+			 out ? SG_DXFER_TO_DEV : SG_DXFER_FROM_DEV,
-+			 buf, ERC_SECTOR);
++	if (erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb),
++		      out ? SG_DXFER_TO_DEV : SG_DXFER_FROM_DEV,
++		      buf, ERC_SECTOR, &got, NULL) < 0)
++		return -1;
++	return !out && got < ERC_SECTOR ? -1 : 0;
++}
++
++/*
++ * ACS-3 CHECK POWER MODE: the COUNT field is 00h in Standby.  It comes
++ * back through the sense data that CK_COND asks for (SAT-3 ATA Status
++ * Return descriptor, or the fixed format's INFORMATION field).
++ */
++#define ATA_CMD_CHECK_POWER_MODE	(0xe5)
++#define ATA_PROT_NON_DATA		(3)
++#define ATA_PT_CK_COND			(0x20)
++
++static int ata_in_standby(int fd)
++{
++	unsigned char cdb[16] = {0}, sense[ERC_SENSE_LEN];
++	unsigned int count;
++
++	cdb[0] = ATA_PASS_THROUGH_16;
++	cdb[1] = ATA_PROT_NON_DATA << 1;
++	cdb[2] = ATA_PT_CK_COND;
++	cdb[14] = ATA_CMD_CHECK_POWER_MODE;
++	if (erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb), SG_DXFER_NONE,
++		      NULL, 0, NULL, sense) < 0)
++		return 0;
++	if ((sense[0] & 0x7f) == 0x72 && sense[8] == 0x09)
++		count = sense[8 + 5];
++	else if ((sense[0] & 0x7f) == 0x70)
++		count = sense[6];
++	else
++		return 0;
++	return count == 0;
 +}
 +
 +static int ata_has_sct_erc(int fd)
 +{
-+	unsigned char id[ERC_SECTOR];
++	unsigned char id[ERC_SECTOR] = {0};
 +	unsigned int w;
 +
 +	if (ata_pt16(fd, 0, ATA_CMD_IDENTIFY, 0, 0, 0, 0, id) < 0)
@@ -362,20 +411,20 @@ index 0000000..8af9a0f
 +			 unsigned char **page)
 +{
 +	unsigned char cdb[10] = {0};
-+	unsigned int data_len, bd_len;
++	unsigned int data_len, bd_len, got;
 +
 +	memset(buf, 0, MODE_BUF_LEN);
 +	cdb[0] = SCSI_MODE_SENSE_10;
 +	cdb[2] = (unsigned char)(pc << 6 | RW_ERR_RECOVERY_PAGE);
 +	put_be16(cdb + 7, MODE_BUF_LEN);
 +	if (erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb),
-+		      SG_DXFER_FROM_DEV, buf, MODE_BUF_LEN) < 0)
++		      SG_DXFER_FROM_DEV, buf, MODE_BUF_LEN, &got, NULL) < 0)
 +		return -1;
 +
 +	data_len = ((unsigned int)buf[0] << 8 | buf[1]) + 2;
 +	bd_len = (unsigned int)buf[6] << 8 | buf[7];
-+	if (data_len > MODE_BUF_LEN)
-+		data_len = MODE_BUF_LEN;
++	if (data_len > got)
++		data_len = got;
 +	if (MODE_HDR10_LEN + bd_len + RW_ERR_RECOVERY_LEN > data_len)
 +		return -1;
 +	*page = buf + MODE_HDR10_LEN + bd_len;
@@ -394,10 +443,14 @@ index 0000000..8af9a0f
 +	unsigned char cdb[10] = {0};
 +	int len;
 +
++	static bool warned;
++
 +	if (ms > 0xffff) {
-+		pr_err("%u ms is beyond the 65535 ms a SCSI recovery time limit can hold\n",
-+		       ms);
-+		return -1;
++		if (!warned)
++			pr_err("%u ms is beyond the 65535 ms a SCSI recovery time limit can hold\n",
++			       ms);
++		warned = true;
++		return 1;
 +	}
 +	if (mode_sense_rw(fd, MODE_PC_CHANGEABLE, chg, &mpage) < 0)
 +		return -1;
@@ -423,7 +476,7 @@ index 0000000..8af9a0f
 +	cdb[1] = MODE_SELECT_PF;	/* SP=0: do not save */
 +	put_be16(cdb + 7, (unsigned int)len);
 +	return erc_sg_io(fd, cdb, (unsigned char)sizeof(cdb), SG_DXFER_TO_DEV,
-+			 cur, (unsigned int)len);
++			 cur, (unsigned int)len, NULL, NULL);
 +}
 +
 +/*
@@ -531,6 +584,7 @@ index 0000000..8af9a0f
 + * @devid: the member, a whole disk or a partition.
 + * @deciseconds: the recovery time limit, 0 to leave it to the drive.
 + * @timeout: the SCSI command timer in seconds, 0 to keep it.
++ * @refresh: only setting it again; leave an ATA drive in Standby asleep.
 + *
 + * Only SCSI disks, which is how the kernel presents ATA disks too, are
 + * touched.  Disks behind USB are left alone: many USB bridges mistranslate
@@ -543,13 +597,17 @@ index 0000000..8af9a0f
 + * Return: 0 if the drive took the limit, 1 if it has no limit to set or
 + * does not let it be changed, -1 if setting it failed.
 + */
-+int erc_apply(dev_t devid, unsigned int deciseconds, int timeout)
++int erc_apply(dev_t devid, unsigned int deciseconds, int timeout,
++	      bool refresh)
 +{
 +	char sysdir[PATH_MAX], path[PATH_MAX + 32];
 +	const char *disk;
-+	int fd, rv, raise_first;
++	struct stat stb;
++	dev_t whole;
++	int fd, rv, raise_first, ata;
 +
-+	if (erc_disk_sysdir(devid, sysdir, sizeof(sysdir), &disk) < 0)
++	if (erc_disk_sysdir(devid, sysdir, sizeof(sysdir), &disk) < 0 ||
++	    erc_whole_disk(devid, &whole) < 0)
 +		return -1;
 +	if (!erc_sys_has(sysdir, "device/scsi_level") || strstr(sysdir, "/usb"))
 +		return 1;
@@ -567,7 +625,16 @@ index 0000000..8af9a0f
 +	fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 +	if (fd < 0)
 +		return -1;
-+	if (erc_is_ata(sysdir))
++	/* /dev may name another disk than sysfs does by now */
++	if (fstat(fd, &stb) < 0 || !S_ISBLK(stb.st_mode) ||
++	    stb.st_rdev != whole) {
++		close(fd);
++		return -1;
++	}
++	ata = erc_is_ata(sysdir);
++	if (refresh && ata && ata_in_standby(fd))
++		rv = 0;		/* waking a spun-down drive costs more */
++	else if (ata)
 +		rv = ata_set_erc(fd, deciseconds);
 +	else
 +		rv = scsi_set_rtl(fd, deciseconds * 100);
@@ -654,10 +721,10 @@ index a5b3f32..b3cfec6 100644
  .SH SEE ALSO
  .BR mdadm (8),
 diff --git a/mdadm.h b/mdadm.h
-index baffb2b..599f351 100644
+index baffb2b..bdcb3b3 100644
 --- a/mdadm.h
 +++ b/mdadm.h
-@@ -1583,6 +1583,27 @@ extern char *conf_get_program(void);
+@@ -1583,6 +1583,30 @@ extern char *conf_get_program(void);
  extern char *conf_get_homehost(int *require_homehostp);
  extern char *conf_get_homecluster(void);
  extern int conf_get_monitor_delay(void);
@@ -670,10 +737,12 @@ index baffb2b..599f351 100644
 + * @degraded_timeout: SCSI command timer while degraded, seconds, 0 to keep.
 + * @seen: there is an ERC line.
 + * @bad: the line has an error; nothing is set.
++ * @timeout_defaulted: degraded_timeout was not given and is the default.
 + */
 +struct erc_policy {
 +	bool seen;
 +	bool bad;
++	bool timeout_defaulted;
 +	unsigned int optimal;
 +	unsigned int degraded;
 +	int optimal_timeout;
@@ -681,12 +750,13 @@ index baffb2b..599f351 100644
 +};
 +extern const struct erc_policy *conf_get_erc_policy(void);
 +extern int erc_whole_disk(dev_t devid, dev_t *disk);
-+extern int erc_apply(dev_t devid, unsigned int deciseconds, int timeout);
++extern int erc_apply(dev_t devid, unsigned int deciseconds, int timeout,
++		     bool refresh);
  extern bool conf_get_sata_opal_encryption_no_verify(void);
  extern bool conf_get_probing_ddf_extended(void);
  extern bool conf_get_imsm_disable_orom(void);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a70986..70fa301 100644
+index 4a70986..52b8b93 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -61,6 +61,7 @@ struct state {
@@ -701,11 +771,11 @@ index 4a70986..70fa301 100644
  static void wait_for_events(int *delay_for_event, int c_delay);
  static void wait_for_events_mdstat(int *delay_for_event, int c_delay);
  static int write_autorebuild_pid(void);
-+static void update_erc(struct state *statelist, struct mdstat_ent *mdstat);
++static void update_erc(struct state *statelist);
  
  int Monitor(struct mddev_dev *devlist,
  	    char *mailaddr, char *alert_cmd,
-@@ -203,7 +205,13 @@ int Monitor(struct mddev_dev *devlist,
+@@ -203,7 +205,16 @@ int Monitor(struct mddev_dev *devlist,
  
  	mailfrom = conf_get_mailfrom();
  
@@ -714,21 +784,24 @@ index 4a70986..70fa301 100644
 +		pr_err("The ERC line is not valid - not monitoring.\n");
 +		return 1;
 +	}
++	if (conf_get_erc_policy() && conf_get_erc_policy()->timeout_defaulted)
++		pr_err("ERC: degraded-timeout not given, using %d seconds\n",
++		       conf_get_erc_policy()->degraded_timeout);
 +
 +	if (c->scan && !mailaddr && !alert_cmd && !dosyslog &&
 +	    !conf_get_erc_policy()) {
  		pr_err("No mail address or alert command - not monitoring.\n");
  		return 1;
  	}
-@@ -319,6 +327,7 @@ int Monitor(struct mddev_dev *devlist,
+@@ -319,6 +330,7 @@ int Monitor(struct mddev_dev *devlist,
  			if (st->err == 0 && !anyredundant)
  				anyredundant = 1;
  		}
-+		update_erc(statelist, mdstat);
++		update_erc(statelist);
  
  		/* now check if there are any new devices found in mdstat */
  		if (c->scan)
-@@ -749,6 +758,178 @@ static void alert(const enum event event_enum, const char *description, const ui
+@@ -749,6 +761,193 @@ static void alert(const enum event event_enum, const char *description, const ui
  		log_event_to_syslog(&data);
  }
  
@@ -803,15 +876,17 @@ index 4a70986..70fa301 100644
 + * command timer) once any of them has none.  The setting belongs to the
 + * disk, which several arrays may share through partitions, so it is
 + * decided per disk after all arrays have been looked at, including those
-+ * in /proc/mdstat that this monitor was not asked to watch.  A disk is set
++ * in /proc/mdstat that this monitor was not asked to watch.  /proc/mdstat
++ * is read afresh: check_array() marks the entries it used by clearing
++ * their names.  A disk is set
 + * when its state changes, when it first appears, every ERC_REFRESH_SECS,
 + * and on each pass until setting it succeeds.  Nothing is kept between
 + * runs, so --oneshot gives the same result as a running monitor.
 + */
-+static void update_erc(struct state *statelist, struct mdstat_ent *mdstat)
++static void update_erc(struct state *statelist)
 +{
 +	const struct erc_policy *p = conf_get_erc_policy();
-+	struct mdstat_ent *ent;
++	struct mdstat_ent *mdstat, *ent;
 +	struct state *st;
 +	time_t now = time(NULL);
 +	int i, j;
@@ -837,6 +912,7 @@ index 4a70986..70fa301 100644
 +		}
 +	}
 +
++	mdstat = mdstat_read(0, 0);
 +	for (ent = mdstat; ent; ent = ent->next) {
 +		struct dev_member *m;
 +		int level, active, raid;
@@ -867,15 +943,24 @@ index 4a70986..70fa301 100644
 +		}
 +		lost = erc_no_redundancy(level, active, raid);
 +		for (m = ent->members; m; m = m->next) {
++			char path[PATH_MAX], state[64];
 +			dev_t devid = devnm2devid(m->name);
 +
++			/* a faulty member still listed is not on the array */
++			snprintf(path, sizeof(path), "/sys/block/%s/md/dev-%s/state",
++				 ent->devnm, m->name);
++			if (load_sys(path, state, sizeof(state)) == 0 &&
++			    strstr(state, "faulty"))
++				continue;
 +			if (devid)
 +				erc_mark(devid, lost);
 +		}
 +	}
++	free_mdstat(mdstat);
 +
 +	for (j = 0; j < erc_ndisks; j++) {
 +		struct erc_disk *d = &erc_disks[j];
++		bool refresh;
 +		int rv;
 +
 +		if (d->want == 0) {
@@ -884,12 +969,15 @@ index 4a70986..70fa301 100644
 +			d->failed = 0;
 +			continue;
 +		}
-+		if (d->want == d->applied && now - d->when < ERC_REFRESH_SECS)
++		refresh = d->want == d->applied;
++		if (refresh && now - d->when < ERC_REFRESH_SECS)
 +			continue;
 +		if (d->want == 2)
-+			rv = erc_apply(d->disk, p->degraded, p->degraded_timeout);
++			rv = erc_apply(d->disk, p->degraded, p->degraded_timeout,
++				       refresh);
 +		else
-+			rv = erc_apply(d->disk, p->optimal, p->optimal_timeout);
++			rv = erc_apply(d->disk, p->optimal, p->optimal_timeout,
++				       refresh);
 +		if (rv < 0) {
 +			if (d->failed != d->want)
 +				pr_err("cannot set the error recovery limit of %u:%u, will retry\n",
@@ -907,7 +995,7 @@ index 4a70986..70fa301 100644
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
  {
-@@ -947,6 +1128,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -947,6 +1146,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	st->failed = array.failed_disks;
  	st->utime = array.utime;
  	st->raid = array.raid_disks;
@@ -917,10 +1005,10 @@ index 4a70986..70fa301 100644
  		retval = 1;
 diff --git a/tests/07monitor-erc b/tests/07monitor-erc
 new file mode 100644
-index 0000000..3c3dd03
+index 0000000..8a8d3cd
 --- /dev/null
 +++ b/tests/07monitor-erc
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,121 @@
 +# The ERC line: the monitor sets the member drives' command timer, and
 +# their recovery limit where the drive has one, according to whether the
 +# array still has redundancy.  scsi_debug gives SCSI disks whose timer can
@@ -981,7 +1069,13 @@ index 0000000..3c3dd03
 +monitor
 +expect_timers 40 $1 $2 $3 $4
 +
++# A member that is faulty but not yet removed is not on the array any
++# more, so its drive is not set for it.
 +mdadm $md0 --fail $s3
++monitor
++expect_timers 180 $1 $2 $3
++expect_timers 40 $4
++
 +mdadm $md0 --remove $s3
 +monitor
 +expect_timers 180 $1 $2 $3
@@ -1015,7 +1109,10 @@ index 0000000..3c3dd03
 +	die "no warning for the missing degraded-timeout"
 +expect_timers 180 $1 $2 $3
 +
-+# An ERC line that would set nothing is an error.
++# Two ERC lines are an error, as is one that would set nothing.
++printf 'ERC optimal=70\nERC optimal=50\n' > $conf
++monitor && die "the monitor accepted two ERC lines"
++
 +echo "ERC degraded=0" > $conf
 +monitor && die "the monitor accepted an ERC line without optimal="
 +
