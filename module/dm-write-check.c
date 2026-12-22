@@ -85,8 +85,6 @@
 /* reads of a block that must all disagree before the disk is blamed */
 #define WC_RECHECKS		3
 
-#define WC_NONE			U32_MAX
-
 enum wc_state {
 	WC_FREE,	/* slot holds no block */
 	WC_STALE,	/* being, or been, overwritten; checksum is void */
