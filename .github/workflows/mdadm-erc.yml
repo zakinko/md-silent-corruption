@@ -65,11 +65,43 @@ jobs:
           exit $fail
       - name: sparse-cppcheck
         run: |
-          cd fix
-          for f in erc.c mdmonitor.c config.c; do
-            sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | grep -E "^$f" || echo "sparse: $f clean"
+          # Every .c the patch touches, in the base and with the patch.
+          # Full output is logged, headers included.  A finding is keyed by
+          # file and message without line numbers: each one counts in a .c,
+          # but one in a header repeats with every file that includes it and
+          # counts once.  System headers are only logged.  A finding that is
+          # not in the base fails the step.
+          export LC_ALL=C
+          files="erc.c mdmonitor.c config.c mdstat.c udev.c"
+          w=$PWD
+          for t in base fix; do
+            cd $w/$t
+            : > $w/s-$t.raw; : > $w/c-$t.raw
+            for f in $files; do
+              [ -f $f ] || continue
+              echo "== sparse $t $f"
+              sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DNO_COROSYNC -DNO_DLM -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | tee -a $w/s-$t.raw
+              echo "== cppcheck $t $f"
+              cppcheck --enable=warning,style,portability --inline-suppr -q $f 2>&1 | tee -a $w/c-$t.raw
+            done
+            cd $w
+            for k in s c; do
+              grep -E '^[^/ ][^ ]*:[0-9]+:[0-9]+: (error|warning|style|portability|performance):' $k-$t.raw | sed -E 's/:[0-9]+:[0-9]+:/:/' > $k-$t.all || true
+              { grep -E '^[^:]*\.c:' $k-$t.all || true; grep -vE '^[^:]*\.c:' $k-$t.all | sort -u || true; } | sort > $k-$t.txt
+            done
           done
-          cppcheck --enable=warning,style,portability --inline-suppr -q erc.c 2>&1 || true
+          # a header sparse cannot open stops it before the file: nothing measured
+          if grep -h 'unable to open' s-*.raw; then echo "sparse did not read the sources"; exit 1; fi
+          command -v sparse cppcheck
+          echo "== findings: tree sparse cppcheck"
+          for t in base fix; do echo "$t $(wc -l < s-$t.txt) $(wc -l < c-$t.txt)"; done
+          bad=0
+          for k in s c; do
+            echo "== new $k findings"
+            comm -13 $k-base.txt $k-fix.txt | tee $k-new.txt
+            [ ! -s $k-new.txt ] || bad=1
+          done
+          exit $bad
       - name: build
         run: |
           for t in base fix prev; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
