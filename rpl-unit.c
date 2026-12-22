@@ -30,7 +30,7 @@ static int fixed(unsigned char mid, unsigned char high, unsigned char ascq)
 {
 	unsigned char s[RPL_SENSE_LEN] = { 0x70 };
 
-	s[12] = 0; s[13] = ascq;
+	s[4] = 0x50; s[12] = 0; s[13] = ascq;
 	s[10] = mid; s[11] = high;
 	return ata_status_from_sense(s);
 }
@@ -47,6 +47,18 @@ int main(void)
 	expect("fixed 4F/C2 good", fixed(0x4f, 0xc2, 0x1d), 0);
 	expect("fixed F4/2C failing", fixed(0xf4, 0x2c, 0x1d), 1);
 	expect("fixed without 00/1D", fixed(0xf4, 0x2c, 0x00), -1);
+	{
+		unsigned char d[RPL_SENSE_LEN] = { 0x72 };
+		unsigned char f[RPL_SENSE_LEN] = { 0x70 };
+		unsigned char c = 0xaa, m, h;
+
+		d[8] = 0x09; d[9] = 12; d[8 + 5] = 0x00;
+		expect("desc count standby", ata_regs_from_sense(d, &c, &m, &h) && c == 0, 1);
+		f[4] = 0x50; f[6] = 0xff; f[13] = 0x1d;
+		expect("fixed count active", ata_regs_from_sense(f, &c, &m, &h) && c == 0xff, 1);
+		f[4] = 0;
+		expect("fixed without status", ata_regs_from_sense(f, &c, &m, &h), 0);
+	}
 	{
 		unsigned char d[RPL_SECTOR] = {0};
 
