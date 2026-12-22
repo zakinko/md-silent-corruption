@@ -58,7 +58,7 @@ jobs:
             for f in $files; do
               [ -f $f ] || continue
               echo "== sparse $t $f"
-              sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | tee -a $GITHUB_WORKSPACE/s-$t.raw || true
+              sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DNO_COROSYNC -DNO_DLM -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | tee -a $GITHUB_WORKSPACE/s-$t.raw || true
               echo "== cppcheck $t $f"
               cppcheck --enable=warning,style,portability --inline-suppr -q $f 2>&1 | tee -a $GITHUB_WORKSPACE/c-$t.raw || true
             done
@@ -68,6 +68,8 @@ jobs:
             grep -E ':[0-9]+:[0-9]+: (error|warning|style|portability|performance):' c-$t.raw | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > c-$t.txt || true
           done
           cd $GITHUB_WORKSPACE
+          # a header sparse cannot open stops it before the file: nothing measured
+          if grep -h 'unable to open' s-*.raw; then echo "sparse did not read the sources"; exit 1; fi
           echo "== findings (distinct, by file and message): tree sparse cppcheck"
           for t in base fix1 fix; do echo "$t $(wc -l < s-$t.txt) $(wc -l < c-$t.txt)"; done
           bad=0
