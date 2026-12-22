@@ -17,6 +17,8 @@ same() { echo 3 > /proc/sys/vm/drop_caches
 stop() { mdadm --stop /dev/md0 2>&1; }
 mk() {		# level: raid0 and linear alike
 	k=; [ $1 = raid0 ] && k=--chunk=64
+	# v0.90 cannot store the layout of raid0, and mdadm wants to be told
+	[ $1$V = raid00.90 ] && k="$k --layout=dangerous"
 	mdadm --create /dev/md0 --run --quiet --metadata=$V --level=$1 \
 		--raid-devices=2 $k $A $B
 }

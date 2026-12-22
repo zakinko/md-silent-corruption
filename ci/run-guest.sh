@@ -5,7 +5,8 @@
 set -u
 kernel=$1 initrd=$2 logs=$3 want=$4 rc=0
 mkdir -p "$logs"
-for c in plain takeover raid0-sysfs raid0-mdadm linear-sysfs linear-mdadm raid0-0.90 linear-0.90 bitmap-file bitmap-location; do
+[ -n "${CASES:-}" ] || CASES="plain takeover raid0-sysfs raid0-mdadm linear-sysfs linear-mdadm raid0-0.90 linear-0.90 bitmap-file bitmap-location"
+for c in $CASES; do
 	log=$logs/$c.log
 	timeout 240 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 2G \
 		-nographic -no-reboot -kernel "$kernel" -initrd "$initrd" \

@@ -4,8 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       jobs:
-        description: 'all, qemu or static'
+        description: 'all, qemu, plain or static'
         default: all
+      cases:
+        description: 'cases of ci/run-guest.sh, all if empty'
+        default: ''
 
 concurrency:
   group: test-${{ github.ref }}-${{ inputs.jobs }}
@@ -19,8 +22,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [plain, debug]
+        kind: ${{ fromJSON(inputs.jobs == 'plain' && '["plain"]' || '["plain","debug"]') }}
     name: ${{ matrix.kind }}
+    env:
+      CASES: ${{ inputs.cases }}
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -60,7 +65,7 @@ jobs:
           path: logs/
 
   static:
-    if: inputs.jobs != 'qemu'
+    if: inputs.jobs == 'all' || inputs.jobs == 'static'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
