@@ -115,5 +115,19 @@ int main(void)
 		b[7] = 4; b[3] = 4;
 		expect("IE page too short", ie_page_failing(b), -1);
 	}
+	{
+		unsigned char f[RPL_SENSE_LEN] = { 0x70, 0, 0x02 };
+		unsigned char d[RPL_SENSE_LEN] = { 0x72, 0x02, 0x04 };
+
+		f[12] = 0x04;
+		expect("sense fixed not ready", sense_key(f) == 2 && sense_asc(f) == 4, 1);
+		expect("sense desc not ready", sense_key(d) == 2 && sense_asc(d) == 4, 1);
+		d[0] = 0x73;
+		expect("sense desc deferred", sense_key(d), 2);
+	}
+	expect("ident same kind differs", ident_differs("wwid:a", "wwid:b"), 1);
+	expect("ident other kind", ident_differs("wwid:a", "serial:61"), 0);
+	expect("ident same", ident_differs("serial:61", "serial:61"), 0);
+	expect("ident empty", ident_differs("", "serial:61"), 0);
 	return fails != 0;
 }

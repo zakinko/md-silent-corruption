@@ -1,4 +1,4 @@
-From 2ad6d5183d944dd15f402d1e2519a39a72dac2b0 Mon Sep 17 00:00:00 2001
+From 0b50711bd263b52f7762303e1e1d8b3dcafd1949 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -39,13 +39,13 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile                |    2 +-
  config.c                |   76 +-
- man/mdadm.8.in          |   49 +-
- man/mdadm.conf.5.in     |  136 ++++
+ man/mdadm.8.in          |   50 +-
+ man/mdadm.conf.5.in     |  148 ++++
  mdadm.h                 |   29 +
  mdmonitor.c             |   64 +-
- replace.c               | 1625 +++++++++++++++++++++++++++++++++++++++
+ replace.c               | 1757 +++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace |  167 ++++
- 8 files changed, 2143 insertions(+), 5 deletions(-)
+ 8 files changed, 2288 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -185,10 +185,10 @@ index 2556ce5a..2687cc46 100644
  {
  	load_conffile();
 diff --git a/man/mdadm.8.in b/man/mdadm.8.in
-index 7b9b87c7..a8989796 100644
+index 7b9b87c7..6044b47b 100644
 --- a/man/mdadm.8.in
 +++ b/man/mdadm.8.in
-@@ -2593,6 +2593,50 @@ array, it will report a
+@@ -2593,6 +2593,51 @@ array, it will report a
  message.
  (syslog priority: Warning)
  
@@ -200,7 +200,7 @@ index 7b9b87c7..a8989796 100644
 +.BR mdadm.conf ,
 +and there is no spare large enough to copy it to, or a spare's drive
 +also predicts its failure.  It is also reported for such a spare.  The
-+second argument is the member or spare device.  It is reported once for
++second device is the member or spare device.  It is reported once for
 +each device.
 +(syslog priority: Warning)
 +
@@ -212,14 +212,14 @@ index 7b9b87c7..a8989796 100644
 +.B REPLACE
 +line of
 +.BR mdadm.conf .
-+The second argument is the member device.
++The second device is the member device.
 +(syslog priority: Warning)
 +
 +.TP
 +.B DuplicateDiskId
 +More than one disk reports the same wwid or serial number, so the
 +.B REPLACE
-+line does not use it to tell them apart.  The second argument is a
++line does not use it to tell them apart.  The second device is a
 +disk of the array that reports it; the paths of a dm-multipath device
 +and the hidden paths of an NVMe multipath device are not counted.  It
 +is reported once for each wwid or serial number.
@@ -233,13 +233,14 @@ index 7b9b87c7..a8989796 100644
 +status cannot be read, or it has stayed in standby for four intervals.  With
 +.BR \-\-oneshot ,
 +also a drive that the single pass did not read, with the reason.  The
-+second argument is the drive.  It is reported once for each drive.
++second device is the drive.  It is reported once for each drive, and
++again only after its status has been read in between.
 +(syslog priority: Warning)
 +
  .TP
  .B TestMessage
  An array was found at startup, and the
-@@ -2605,7 +2649,10 @@ Only
+@@ -2605,7 +2650,10 @@ Only
  .B Fail,
  .B FailSpare,
  .B DegradedArray,
@@ -252,10 +253,10 @@ index 7b9b87c7..a8989796 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..11bfaf6a 100644
+index a5b3f323..6ec0139c 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,140 @@ metadata.
+@@ -621,6 +621,152 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -279,7 +280,9 @@ index a5b3f323..11bfaf6a 100644
 +Start a replacement when the member's drive predicts its own failure:
 +an ATA drive through SMART RETURN STATUS, a SCSI drive through the
 +Informational Exceptions log page, when it reports failure prediction
-+(additional sense code 5Dh).  Each physical drive is read once per
++(additional sense code 5Dh).  This includes 5Dh/FFh, the condition a
++drive reports when its TEST bit is set, so setting that bit starts a
++replacement as a real prediction would.  Each physical drive is read once per
 +interval however many arrays or partitions it holds.  This needs a
 +spare in the array that is at least as large as the member, and a
 +.B ReplacementStarted
@@ -294,14 +297,19 @@ index a5b3f323..11bfaf6a 100644
 +pick it.
 +
 +NVMe drives are not read: they do not answer these commands through
-+SG_IO.  Drives behind a USB bridge (usb-storage or uas) are not sent
++SG_IO.  Nor are members on loop, md or dm devices, which have no
++drive of their own.  Drives behind a USB bridge (the USB interface is
++bound to usb-storage, one of its ums-* drivers, or uas) are not sent
 +any command either: some bridges hang or reset on one they do not
-+know.  An ATA drive that has spun down, as spares often have, is
-+asked with CHECK POWER MODE first and left asleep; it is read on a
-+later pass once it is spinning.  A SCSI drive is read as it is, and a
-+drive that has no Informational Exceptions log page is asked through
-+ATA PASS-THROUGH even when the kernel does not list it as ATA.  The
-+counters are only read when one of the limits below is set.
++know.  None of these is reported.  An ATA drive that has spun down, as
++spares often have, is asked with CHECK POWER MODE first and left
++asleep, and a SCSI drive that answers NOT READY is taken to have spun
++down too; either is asked again an interval later.  A SCSI drive is
++read through its Informational Exceptions log page first, and one
++that has no such page is asked through ATA PASS-THROUGH even when the
++kernel does not list it as ATA.  The counters are only read when one
++of the limits below is set, and not with
++.BR \-\-oneshot .
 +
 +The drives of all monitored arrays are read at the end of each pass
 +of the monitor, after its other checks, as one list, each pass
@@ -312,14 +320,14 @@ index a5b3f323..11bfaf6a 100644
 +command is sent, not how long the kernel spends recovering a drive
 +that does not answer: its error handling, with the resets it issues,
 +can take longer and holds up the whole pass.  So a drive that does not
-+answer, or answers too slowly to have its counters read in the pass,
-+keeps its last result and is not asked again for one interval (at
-+least a minute), then for twice as long each time, up to a day or the
-+interval, whichever is longer.  A drive whose counters were not read
-+because the pass had no time left is read first in the next pass.  An
-+ATA drive that has not answered twice is asked through the SCSI log
-+page instead, at least once, and through ATA again an interval after
-+that.  A drive that
++answer keeps its last result, and the way it was asked (ATA
++PASS-THROUGH or the SCSI log page) is not used again for one interval
++(at least a minute), then for twice as long each time, up to a day or
++the interval, whichever is longer; the other way is used meanwhile,
++and the wait is cleared only when the drive answers that way again.
++The ATA way waits the same when the counters are too slow to read in
++the pass.  A drive whose counters were not read because the pass had
++no time left is read first in the next pass.  A drive that
 +answers but whose result cannot be read keeps its last result, and so
 +does an ATA drive whose own status, read before, cannot be read while
 +its SCSI log page reports nothing.  A command that ends with UNIT ATTENTION or BUSY
@@ -330,8 +338,9 @@ index a5b3f323..11bfaf6a 100644
 +opened, does not answer, or answers neither command, is reported once
 +with
 +.BR SmartUnreadable ,
-+and so is an ATA drive that has stayed in standby for four intervals
-+(at least four minutes).
++and so is a drive that has stayed in standby for four intervals (at
++least four minutes).  It is reported again only after its own status
++has been read in between.
 +
 +A drive is told from another one later found under the same name by
 +its wwid
@@ -348,9 +357,12 @@ index a5b3f323..11bfaf6a 100644
 +serial number, as some USB enclosures do, it is not used to tell any
 +of them apart, and a
 +.B DuplicateDiskId
-+event is reported once for each on a disk of a monitored array.  The
-+paths of a dm-multipath device and the hidden paths of an NVMe
-+multipath device are not counted.
++event is reported once for each on a disk of a monitored array; a
++disk told apart by a wwid of its own is not reported for a shared
++serial number.  The paths of a dm-multipath device and the hidden
++paths of an NVMe multipath device are not counted.  A disk that could
++not be read in one pass leaves what was found shared as it was for
++that pass.
 +
 +With
 +.BR \-\-oneshot ,
@@ -380,14 +392,15 @@ index a5b3f323..11bfaf6a 100644
 +also start one when an ATA drive's reallocated, pending or offline
 +uncorrectable sector count has grown by
 +.I N
-+since the monitor first read it.  The first reading is the baseline,
-+so a single
++since the lowest count the monitor has read; the first reading is the
++first baseline, so a single
 +.B \-\-oneshot
 +pass never applies these.  A counter the drive starts to report later
 +gets its baseline then.  When a different drive appears under the same
 +name, the baselines are taken again.  A drive with neither a wwid of
 +its own nor a serial number cannot be told from another drive later
-+found under the same name, so its counters are not compared at all.
++found under the same name, so its counters are not compared at all;
++a verdict from its counters stays until they are read again.
 +.PP
 +The monitor keeps the baselines and what it has reported in its memory
 +only.  A restarted monitor takes new baselines.
@@ -396,7 +409,7 @@ index a5b3f323..11bfaf6a 100644
  .TP
  .B PROBING
  The
-@@ -766,6 +900,8 @@ sync_speed_max=1000000
+@@ -766,6 +912,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -606,10 +619,10 @@ index 4a709862..68ac6e2e 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..eaea9ab8
+index 00000000..6c86e05e
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,1625 @@
+@@ -0,0 +1,1757 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -650,8 +663,12 @@ index 00000000..eaea9ab8
 +#define RPL_NO_ANSWER		(-2)
 +/* no time was left in this pass to ask: asked on the next one */
 +#define RPL_NOT_ASKED		(-3)
-+/* UNIT ATTENTION, in the sense key */
++/* the drive is in standby (ATA) or not ready (SCSI): left asleep */
++#define RPL_STANDBY		(-4)
++/* sense keys, and LOGICAL UNIT NOT READY (ASC 04h) */
++#define SENSE_KEY_NOT_READY		(0x02)
 +#define SENSE_KEY_UNIT_ATTENTION	(0x06)
++#define ASC_NOT_READY			(0x04)
 +/* room for the ATA Status Return descriptor after other descriptors */
 +#define RPL_SENSE_LEN		(64)
 +#define RPL_SECTOR		(512)
@@ -732,6 +749,8 @@ index 00000000..eaea9ab8
 +#define ATA_FIXED_COUNT		(6)
 +#define ATA_FIXED_LBA_MID	(10)
 +#define ATA_FIXED_LBA_HIGH	(11)
++/* current and deferred errors alike (70h/71h, 72h/73h) */
++#define SENSE_FORMAT_MASK	(0x7e)
 +
 +/* SPC-4 LOG SENSE, Informational Exceptions log page (2Fh) */
 +#define SCSI_LOG_SENSE		(0x4d)
@@ -754,6 +773,12 @@ index 00000000..eaea9ab8
 +
 +/* default seconds between two SMART reads of one disk */
 +#define RPL_DEFAULT_INTERVAL	(30 * 60)
++
++enum rpl_path {
++	RPL_PATH_ATA,
++	RPL_PATH_IE,
++	RPL_NR_PATHS
++};
 +
 +enum rpl_attr {
 +	RPL_REALLOCATED,
@@ -786,15 +811,15 @@ index 00000000..eaea9ab8
 +	/* the drive has answered, last at CLOCK_MONOTONIC second checked */
 +	bool answered;
 +	time_t checked;
-+	/* a drive that does not answer is not asked again before next_try */
++	/* not asked again before next_try: in standby, or neither path free */
 +	time_t next_try;
-+	time_t backoff;
 +	/*
-+	 * ATA passes in a row with no answer; past two the IE page is
-+	 * asked, and once it has been, ATA again from ata_next
++	 * Each way of asking (ATA PASS-THROUGH, the IE log page) backs off
++	 * on its own when the drive does not answer it, and is reset only
++	 * when the drive answers that way.
 +	 */
-+	unsigned int ata_silent;
-+	time_t ata_next;
++	time_t backoff[RPL_NR_PATHS];
++	time_t path_next[RPL_NR_PATHS];
 +	/* in standby since; a drive asleep this long is reported */
 +	time_t standby_since;
 +	/* the last pass ran out of time before its counters: read it first */
@@ -866,10 +891,20 @@ index 00000000..eaea9ab8
 +/* the sense key of fixed or descriptor format sense data */
 +static unsigned char sense_key(const unsigned char *sense)
 +{
-+	if ((sense[0] & 0x7e) == SENSE_FIXED_FORMAT)
++	if ((sense[0] & SENSE_FORMAT_MASK) == SENSE_FIXED_FORMAT)
 +		return sense[2] & 0x0f;
-+	if ((sense[0] & 0x7e) == SENSE_DESC_FORMAT)
++	if ((sense[0] & SENSE_FORMAT_MASK) == SENSE_DESC_FORMAT)
 +		return sense[1] & 0x0f;
++	return 0;
++}
++
++/* the additional sense code of either format */
++static unsigned char sense_asc(const unsigned char *sense)
++{
++	if ((sense[0] & SENSE_FORMAT_MASK) == SENSE_FIXED_FORMAT)
++		return sense[SENSE_FIXED_ASC];
++	if ((sense[0] & SENSE_FORMAT_MASK) == SENSE_DESC_FORMAT)
++		return sense[2];
 +	return 0;
 +}
 +
@@ -976,7 +1011,8 @@ index 00000000..eaea9ab8
 +{
 +	if (len > RPL_SENSE_LEN)
 +		len = RPL_SENSE_LEN;
-+	if (len > SENSE_DESC_OFFSET && (sense[0] & 0x7f) == SENSE_DESC_FORMAT) {
++	if (len > SENSE_DESC_OFFSET &&
++	    (sense[0] & SENSE_FORMAT_MASK) == SENSE_DESC_FORMAT) {
 +		int end = SENSE_DESC_OFFSET + sense[SENSE_DESC_ADD_LEN];
 +		int i = SENSE_DESC_OFFSET;
 +
@@ -1000,7 +1036,7 @@ index 00000000..eaea9ab8
 +	}
 +	/* some status bit is always set when the registers are there */
 +	if (len > ATA_FIXED_LBA_HIGH && len > SENSE_FIXED_ASCQ &&
-+	    (sense[0] & 0x7e) == SENSE_FIXED_FORMAT &&
++	    (sense[0] & SENSE_FORMAT_MASK) == SENSE_FIXED_FORMAT &&
 +	    sense[SENSE_FIXED_ASC] == 0 &&
 +	    sense[SENSE_FIXED_ASCQ] == SENSE_ASCQ_ATA_PT_INFO &&
 +	    sense[ATA_FIXED_STATUS] &&
@@ -1096,6 +1132,7 @@ index 00000000..eaea9ab8
 +	unsigned char cdb[10] = {0};
 +	unsigned char sense[RPL_SENSE_LEN] = {0};
 +	unsigned char buf[LOG_BUF_LEN] = {0};
++	int resid = -1;
 +	int rc;
 +
 +	cdb[0] = SCSI_LOG_SENSE;
@@ -1103,11 +1140,16 @@ index 00000000..eaea9ab8
 +	cdb[8] = sizeof(buf);
 +
 +	rc = rpl_sg_io(fd, cdb, sizeof(cdb), SG_DXFER_FROM_DEV, buf,
-+		       sizeof(buf), sense, NULL, NULL);
++		       sizeof(buf), sense, NULL, &resid);
 +	/* RPL_NO_ANSWER or RPL_NOT_ASKED */
 +	if (rc < -1)
 +		return rc;
-+	if (rc != 0)
++	/* a SAS drive that has spun down answers NOT READY */
++	if (rc == 1 && sense_key(sense) == SENSE_KEY_NOT_READY &&
++	    sense_asc(sense) == ASC_NOT_READY)
++		return RPL_STANDBY;
++	/* the bytes that came must reach IE ASC and IE ASCQ */
++	if (rc != 0 || resid < 0 || resid > LOG_BUF_LEN - (LOG_IE_ASC + 2))
 +		return -1;
 +	return ie_page_failing(buf);
 +}
@@ -1238,59 +1280,76 @@ index 00000000..eaea9ab8
 +
 +/*
 + * Disks that report another device's identity: the paths of a
-+ * dm-multipath device, and the hidden paths of NVMe multipath
-+ * (nvmeXcYnZ), which report the namespace's.
++ * dm-multipath device (a holder whose dm uuid starts "mpath-"), and the
++ * hidden paths of NVMe multipath (nvmeXcYnZ), which report the
++ * namespace's.  Other dm holders (LVM, dm-crypt) sit on top of the disk
++ * and do not share its identity.
 + */
 +static bool is_path_of_another(const char *disk)
 +{
-+	char path[PATH_MAX], hidden[8];
++	char path[PATH_MAX], buf[16];
 +	const struct dirent *de;
-+	bool dm = false;
++	bool mpath = false;
 +	DIR *dir;
 +
-+	if (read_disk_file(disk, "hidden", hidden, sizeof(hidden)) > 0 &&
-+	    hidden[0] == '1')
++	if (read_disk_file(disk, "hidden", buf, sizeof(buf)) > 0 &&
++	    buf[0] == '1')
 +		return true;
 +	snprintf(path, sizeof(path), "/sys/block/%s/holders", disk);
 +	dir = opendir(path);
-+	while (dir && !dm && (de = readdir(dir)) != NULL)
-+		dm = strncmp(de->d_name, "dm-", 3) == 0;
++	while (dir && !mpath && (de = readdir(dir)) != NULL)
++		mpath = strncmp(de->d_name, "dm-", 3) == 0 &&
++			read_disk_file(de->d_name, "dm/uuid", buf,
++				       sizeof(buf)) > 0 &&
++			strncmp(buf, "mpath-", 6) == 0;
 +	if (dir)
 +		closedir(dir);
-+	return dm;
++	return mpath;
 +}
 +
 +/*
 + * Behind a USB bridge (usb-storage and its ums-* subdrivers, uas) the
 + * SCSI commands go to the bridge, which may hang on ones it does not
 + * know; such disks are not read, as the CACHE line leaves them too.
++ * The USB interface above the SCSI host is bound to the bridge's
++ * driver; the host's proc_name does not tell, as uas leaves it unset.
 + */
 +static bool is_usb(const char *disk)
 +{
-+	char path[PATH_MAX], dev[PATH_MAX], proc[64];
-+	const char *hctl;
-+	int host, fd;
++	char path[PATH_MAX], dev[PATH_MAX], link[PATH_MAX];
++	const char *drv;
++	char *p;
 +	ssize_t n;
 +
 +	snprintf(path, sizeof(path), "/sys/block/%s/device", disk);
 +	if (!realpath(path, dev))
 +		return false;
-+	hctl = strrchr(dev, '/');
-+	if (!hctl || sscanf(hctl + 1, "%d:", &host) != 1)
-+		return false;
-+	snprintf(path, sizeof(path), "/sys/class/scsi_host/host%d/proc_name",
-+		 host);
-+	fd = open(path, O_RDONLY);
-+	if (fd < 0)
-+		return false;
-+	n = read(fd, proc, sizeof(proc) - 1);
-+	close(fd);
-+	if (n <= 0)
-+		return false;
-+	proc[n] = 0;
-+	proc[strcspn(proc, "\n")] = 0;
-+	return strcmp(proc, "usb-storage") == 0 ||
-+	       strncmp(proc, "ums-", 4) == 0 || strcmp(proc, "uas") == 0;
++	while ((p = strrchr(dev, '/')) != NULL && p != dev) {
++		*p = 0;
++		snprintf(path, sizeof(path), "%s/driver", dev);
++		n = readlink(path, link, sizeof(link) - 1);
++		if (n <= 0)
++			continue;
++		link[n] = 0;
++		drv = strrchr(link, '/');
++		drv = drv ? drv + 1 : link;
++		if (strcmp(drv, "usb-storage") == 0 ||
++		    strcmp(drv, "uas") == 0 || strncmp(drv, "ums-", 4) == 0)
++			return true;
++	}
++	return false;
++}
++
++/*
++ * Disks whose failure prediction is not read at all, and not reported
++ * as unreadable: NVMe does not take these commands through SG_IO, and
++ * loop, md and dm devices have no drive of their own.
++ */
++static bool not_a_drive(const char *disk)
++{
++	return strncmp(disk, "nvme", 4) == 0 ||
++	       strncmp(disk, "loop", 4) == 0 ||
++	       strncmp(disk, "md", 2) == 0 || strncmp(disk, "dm-", 3) == 0;
 +}
 +
 +/*
@@ -1301,6 +1360,8 @@ index 00000000..eaea9ab8
 +struct rpl_dup {
 +	char key[RPL_IDENT_LEN];
 +	bool reported;
++	/* kept from the pass before, as a disk could not be read in this one */
++	bool carried;
 +	struct rpl_dup *next;
 +};
 +
@@ -1349,26 +1410,43 @@ index 00000000..eaea9ab8
 +/* list the wwids and serial numbers found on more than one disk */
 +static void scan_dups(void)
 +{
-+	struct rpl_dup *seen = NULL, *dups = NULL;
++	struct rpl_dup *seen = NULL, *dups = NULL, *d, *next;
 +	const struct dirent *de;
++	bool missed = false;
 +	DIR *dir;
 +
 +	if (rpl_dups_pass == rpl_pass)
 +		return;
 +	rpl_dups_pass = rpl_pass;
 +	dir = opendir("/sys/block");
++	missed = !dir;
 +	while (dir && (de = readdir(dir)) != NULL) {
 +		char key[RPL_IDENT_LEN];
 +
 +		if (de->d_name[0] == '.' || is_path_of_another(de->d_name))
 +			continue;
-+		wwid_key(de->d_name, key, sizeof(key));
++		if (wwid_key(de->d_name, key, sizeof(key)) < 0)
++			missed = true;
 +		count_key(key, &seen, &dups);
-+		serial_key(de->d_name, key, sizeof(key));
++		if (serial_key(de->d_name, key, sizeof(key)) < 0)
++			missed = true;
 +		count_key(key, &seen, &dups);
 +	}
 +	if (dir)
 +		closedir(dir);
++	/*
++	 * A disk that could not be read this pass may be the second holder
++	 * of a key: what was shared stays shared for one more pass.
++	 */
++	for (d = rpl_dups; missed && d; d = d->next) {
++		if (d->carried || find_dup(dups, d->key))
++			continue;
++		next = xcalloc(1, sizeof(*next));
++		*next = *d;
++		next->carried = true;
++		next->next = dups;
++		dups = next;
++	}
 +	free_dups(seen);
 +	free_dups(rpl_dups);
 +	rpl_dups = dups;
@@ -1404,6 +1482,10 @@ index 00000000..eaea9ab8
 +/* report a wwid or serial shared by several disks, once, for the array */
 +static void report_dups(struct mdinfo *sra, rpl_event_fn event)
 +{
++	static const char * const shared[] = {
++		"wwid shared with another disk; not used to tell disks apart",
++		"serial number shared with another disk; not used to tell disks apart",
++	};
 +	char key[RPL_IDENT_LEN], disk[NAME_MAX];
 +	char disc[NAME_MAX + 6];
 +	struct rpl_dup *d;
@@ -1417,19 +1499,20 @@ index 00000000..eaea9ab8
 +				     disk, sizeof(disk)))
 +			continue;
 +		for (k = 0; k < 2; k++) {
-+			if (k == 0)
++			if (k == 0) {
 +				wwid_key(disk, key, sizeof(key));
-+			else
++				/* a wwid of its own tells it apart already */
++				if (key[0] && !find_dup(rpl_dups, key))
++					break;
++			} else {
 +				serial_key(disk, key, sizeof(key));
++			}
 +			d = key[0] ? find_dup(rpl_dups, key) : NULL;
 +			if (!d || d->reported)
 +				continue;
 +			d->reported = true;
 +			dev_node(disk, disc, sizeof(disc));
-+			event(REPLACE_DUPLICATE_DISK_ID,
-+			      k == 0 ? "wwid shared with another disk; not used to tell disks apart" :
-+				       "serial number shared with another disk; not used to tell disks apart",
-+			      disc);
++			event(REPLACE_DUPLICATE_DISK_ID, shared[k], disc);
 +		}
 +	}
 +}
@@ -1443,6 +1526,26 @@ index 00000000..eaea9ab8
 +static bool both_differ(const char *a, const char *b)
 +{
 +	return a[0] && b[0] && strcmp(a, b) != 0;
++}
++
++/*
++ * Two identities of a disk tell different disks.  A wwid against a
++ * serial number says nothing: a wwid found shared, or readable again,
++ * turns one into the other on the same disk.
++ */
++static bool ident_differs(const char *a, const char *b)
++{
++	const char *ca = strchr(a, ':'), *cb = strchr(b, ':');
++
++	return ca && cb && ca - a == cb - b &&
++	       strncmp(a, b, (size_t)(ca - a)) == 0 && strcmp(a, b) != 0;
++}
++
++/* keep what was known when this read did not have it */
++static void keep_known(char *dst, size_t len, const char *src)
++{
++	if (src[0])
++		snprintf(dst, len, "%s", src);
 +}
 +
 +static struct rpl_drive *rpl_drive(const char *disk)
@@ -1463,11 +1566,11 @@ index 00000000..eaea9ab8
 +	 */
 +	if (d && (ret < 0 || both_same(strong, d->ident) ||
 +		  both_same(seq, d->seq) ||
-+		  (!both_differ(strong, d->ident) &&
++		  (!ident_differs(strong, d->ident) &&
 +		   !both_differ(seq, d->seq)))) {
 +		if (ret == 0) {
-+			snprintf(d->ident, sizeof(d->ident), "%s", strong);
-+			snprintf(d->seq, sizeof(d->seq), "%s", seq);
++			keep_known(d->ident, sizeof(d->ident), strong);
++			keep_known(d->seq, sizeof(d->seq), seq);
 +		}
 +		return d;
 +	}
@@ -1492,8 +1595,6 @@ index 00000000..eaea9ab8
 +	return d;
 +}
 +
-+/* the drive in standby, from ata_ask() */
-+#define RPL_STANDBY		(-4)
 +/* intervals a drive may stay in standby before it is reported */
 +#define RPL_STANDBY_INTERVALS	4
 +
@@ -1515,6 +1616,40 @@ index 00000000..eaea9ab8
 +static const char rpl_why_predicts[] = "drive predicts failure";
 +
 +/*
++ * The disk's node, opened by major:minor: a name under /dev may be
++ * missing or point elsewhere.
++ */
++static int open_disk(const char *disk)
++{
++	char nm[32];
++	int fd;
++
++	if (read_disk_file(disk, "dev", nm, sizeof(nm)) <= 0)
++		return -1;
++	nm[strcspn(nm, "\n")] = 0;
++	fd = dev_open(nm, O_RDONLY | O_NONBLOCK);
++	return fd;
++}
++
++/*
++ * A way of asking that the drive did not answer is not used again for
++ * one interval (at least a minute), then twice as long each time, up
++ * to a day or the interval, whichever is longer: each try can take the
++ * whole timeout and an error-handler reset.
++ */
++static void path_slow(struct rpl_drive *drv, int path, time_t now,
++		      time_t interval)
++{
++	time_t cap = max((time_t)24 * 60 * 60, interval);
++	time_t *b = &drv->backoff[path];
++
++	*b = *b ? *b * 2 : (interval ? interval : 60);
++	if (*b > cap)
++		*b = cap;
++	drv->path_next[path] = now + *b;
++}
++
++/*
 + * Read the drive's prediction, at most once per interval.  Return a
 + * description of why it should be replaced, or NULL.
 + */
@@ -1526,15 +1661,15 @@ index 00000000..eaea9ab8
 +	};
 +	time_t interval = rc->interval < 0 ? RPL_DEFAULT_INTERVAL :
 +					      rc->interval;
-+	/* the shortest wait before a drive that did not answer is tried */
 +	time_t pause = interval ? interval : 60;
 +	bool limits = rc->limit[0] || rc->limit[1] || rc->limit[2];
-+	bool ata_first = is_ata(drv->name), ata_tried = false, ata;
++	bool ata_first = is_ata(drv->name), ata = false;
++	bool ata_no_status = false, skipped = false;
++	int order[2] = { RPL_PATH_ATA, RPL_PATH_IE };
 +	unsigned char data[RPL_SECTOR];
-+	char path[PATH_MAX];
 +	time_t now = rpl_now();
-+	const char *found = NULL;
-+	int fd, i, ret, failing = -1;
++	const char *found;
++	int fd, i, k, ret, failing = -1;
 +
 +	/* once per pass however many members share the disk */
 +	if (drv->pass == rpl_pass || now < drv->next_try ||
@@ -1546,11 +1681,23 @@ index 00000000..eaea9ab8
 +	drv->first = false;
 +
 +	/* a USB bridge may hang or reset on a command it does not know */
-+	if (is_usb(drv->name))
++	if (not_a_drive(drv->name) || is_usb(drv->name))
 +		return drv->why;
 +
-+	dev_node(drv->name, path, sizeof(path));
-+	fd = open(path, O_RDONLY | O_NONBLOCK);
++	/*
++	 * Both ways of asking are waiting out a drive that did not answer:
++	 * nothing is sent until the first of them is free again.
++	 */
++	if (now < drv->path_next[RPL_PATH_ATA] &&
++	    now < drv->path_next[RPL_PATH_IE]) {
++		drv->next_try = min(drv->path_next[RPL_PATH_ATA],
++				    drv->path_next[RPL_PATH_IE]);
++		drv->unread = "does not answer";
++		drv->unread_always = true;
++		return drv->why;
++	}
++
++	fd = open_disk(drv->name);
 +	if (fd < 0) {
 +		drv->unread = "cannot be opened";
 +		drv->unread_always = true;
@@ -1558,56 +1705,54 @@ index 00000000..eaea9ab8
 +	}
 +
 +	/*
-+	 * A device that lists the ATA Information VPD page may still not
-+	 * pass ATA commands through (scsi_debug lists it), so fall back to
-+	 * the SCSI log page when the ATA status cannot be read, and for an
-+	 * interval when the ATA commands have gone unanswered twice in a
-+	 * row (a SAT layer that drops them).  A device that does not list
-+	 * the page and has no log page is asked through ATA PASS-THROUGH
-+	 * all the same.
++	 * A drive behind a SAT layer (it lists the ATA Information VPD
++	 * page) is asked for its own ATA status first, others for the SCSI
++	 * log page first; the other way is tried when the first gives no
++	 * status, or is waiting out a drive that did not answer it.  A SAT
++	 * layer may list the page and still not pass ATA commands through
++	 * (scsi_debug does).  When the drive does not answer at all,
++	 * nothing more is sent to it in this pass.
 +	 */
-+	if (ata_first && (drv->ata_silent < 2 ||
-+			  (drv->ata_next && now >= drv->ata_next))) {
-+		ata_tried = true;
-+		failing = ata_ask(fd);
-+		if (failing == RPL_NO_ANSWER && ++drv->ata_silent >= 2)
-+			/* the IE page is tried once before ATA again */
-+			drv->ata_next = 0;
-+		if (failing < -1)
-+			goto unanswered;
-+		drv->ata_silent = 0;
-+		drv->ata_next = 0;
-+		if (failing >= 0)
-+			drv->ata_read = true;
++	if (!ata_first) {
++		order[0] = RPL_PATH_IE;
++		order[1] = RPL_PATH_ATA;
 +	}
-+	if (ata_first && !ata_tried && !drv->ata_next)
-+		drv->ata_next = now + pause;
-+	ata = failing >= 0;
-+	if (!ata) {
-+		ret = scsi_ie_failing(fd);
-+		if (ret < -1) {
-+			failing = ret;
-+			goto unanswered;
++	for (k = 0; k < 2 && failing == -1; k++) {
++		int path = order[k];
++
++		if (now < drv->path_next[path]) {
++			skipped = true;
++			continue;
 +		}
-+		if (ret == -1 && !ata_first) {
-+			ret = ata_ask(fd);
-+			if (ret < -1) {
-+				failing = ret;
-+				goto unanswered;
-+			}
-+			ata = ret >= 0;
-+		} else if (ret == 0 && ata_tried && drv->ata_read) {
-+			/*
-+			 * A drive that has given its own status before could
-+			 * not now; what the SAT layer's log page leaves out
-+			 * says nothing of it.  A SAT layer that never passes
-+			 * the command through is read by its log page.
-+			 */
-+			drv->unread = "SMART status cannot be read";
-+			drv->unread_always = true;
-+			goto kept;
-+		}
++		ret = path == RPL_PATH_ATA ? ata_ask(fd) : scsi_ie_failing(fd);
++		if (ret == RPL_NO_ANSWER)
++			path_slow(drv, path, now, interval);
 +		failing = ret;
++		if (ret < -1)
++			break;
++		drv->backoff[path] = 0;
++		drv->path_next[path] = 0;
++		if (path == RPL_PATH_ATA && ret >= 0) {
++			ata = true;
++			drv->ata_read = true;
++		}
++		if (path == RPL_PATH_ATA && ret == -1)
++			ata_no_status = true;
++	}
++	if (failing < -1)
++		goto unanswered;
++	drv->standby_since = 0;
++	if (failing == 0 && !ata && ata_first && ata_no_status &&
++	    drv->ata_read) {
++		/*
++		 * A drive that has given its own status before could not now;
++		 * what the SAT layer's log page leaves out says nothing of it.
++		 * A SAT layer that never passes the command through is read
++		 * by its log page.
++		 */
++		drv->unread = "SMART status cannot be read";
++		drv->unread_always = true;
++		goto kept;
 +	}
 +	if (failing == 1) {
 +		found = rpl_why_predicts;
@@ -1616,19 +1761,20 @@ index 00000000..eaea9ab8
 +	if (failing < 0) {
 +		/* it answered, but has neither a SMART status nor a log page */
 +		drv->unread = "no SMART status or Informational Exceptions page";
-+		/* unless the ATA commands were only left out for silence */
-+		drv->unread_always = ata_tried || !ata_first;
++		/* unless one way was only left out for silence */
++		drv->unread_always = !skipped;
 +		goto kept;
 +	}
++	/* the status said no; a counter found before stands until read */
++	found = drv->why == rpl_why_predicts ? NULL : drv->why;
 +	/*
 +	 * Without a lasting identity a different disk under the same name
 +	 * cannot be told apart, and its counters would be compared with
-+	 * the old disk's; such a drive gets no baseline.
++	 * the old disk's; such a drive gets no baseline.  A single
++	 * --oneshot pass has no baseline to compare with.
 +	 */
-+	if (!ata || !drv->ident[0] || !limits)
++	if (!ata || !drv->ident[0] || !limits || rpl_oneshot)
 +		goto read;
-+	/* the status said no; a counter found before stands until read */
-+	found = drv->why == rpl_why_predicts ? NULL : drv->why;
 +	ret = ata_smart_read_data(fd, data);
 +	if (ret == RPL_NOT_ASKED) {
 +		/* not the drive's doing: read it first in the next pass */
@@ -1638,10 +1784,8 @@ index 00000000..eaea9ab8
 +	}
 +	if (ret < -1) {
 +		/* a drive this slow is asked less often */
-+		drv->why = found;
-+		drv->answered = true;
-+		drv->checked = now;
-+		goto slow;
++		path_slow(drv, RPL_PATH_ATA, now, interval);
++		goto read;
 +	}
 +	if (ret == 0)
 +		found = NULL;
@@ -1650,32 +1794,36 @@ index 00000000..eaea9ab8
 +
 +		if (raw == ULLONG_MAX)
 +			continue;
-+		if (!drv->have_base[i]) {
++		/* the lowest count seen: a counter may be reset or rebased */
++		if (!drv->have_base[i] || raw < drv->base[i]) {
 +			drv->base[i] = raw;
 +			drv->have_base[i] = true;
 +			continue;
 +		}
-+		if (rc->limit[i] && raw > drv->base[i] &&
-+		    raw - drv->base[i] >= rc->limit[i])
++		if (rc->limit[i] && raw - drv->base[i] >= rc->limit[i])
 +			found = why[i];
 +	}
 +read:
 +	drv->why = found;
 +	drv->answered = true;
-+	drv->unread_reported = false;
++	/* a log page read in place of the drive's own status does not count */
++	if (ata || !ata_first)
++		drv->unread_reported = false;
 +kept:
-+	drv->standby_since = 0;
 +	/* asked again after the interval, verdict or not */
 +	drv->checked = now;
 +	if (!drv->answered)
 +		drv->next_try = now + interval;
-+	drv->backoff = 0;
 +	goto out;
 +unanswered:
 +	if (failing == RPL_STANDBY) {
-+		/* reported once it has slept RPL_STANDBY_INTERVALS intervals */
++		/*
++		 * Left asleep, and asked again only after an interval;
++		 * reported once it has slept RPL_STANDBY_INTERVALS of them.
++		 */
 +		if (!drv->standby_since)
 +			drv->standby_since = now;
++		drv->next_try = now + pause;
 +		if (now - drv->standby_since >=
 +		    RPL_STANDBY_INTERVALS * pause) {
 +			drv->unread = "in standby";
@@ -1683,24 +1831,15 @@ index 00000000..eaea9ab8
 +		}
 +		goto out;
 +	}
-+	drv->standby_since = 0;
 +	if (failing == RPL_NOT_ASKED) {
++		/* no time left says nothing of the drive, nor of its sleep */
 +		drv->unread = "no time left in this pass";
 +		drv->first = true;
 +		goto out;
 +	}
++	drv->standby_since = 0;
 +	drv->unread = "does not answer";
 +	drv->unread_always = true;
-+slow:
-+	/*
-+	 * Each try at a drive that does not answer can take the whole
-+	 * timeout and an error-handler reset; wait the interval, then
-+	 * twice as long each time, before trying it again.
-+	 */
-+	drv->backoff = drv->backoff ? drv->backoff * 2 : pause;
-+	if (drv->backoff > max((time_t)24 * 60 * 60, interval))
-+		drv->backoff = max((time_t)24 * 60 * 60, interval);
-+	drv->next_try = now + drv->backoff;
 +out:
 +	close(fd);
 +	return drv->why;
@@ -1741,7 +1880,7 @@ index 00000000..eaea9ab8
 + * The array's UUID and the device's number in it, read from the
 + * device's superblock.  Return 1 when read, 0 when the device has no
 + * superblock of this kind, and -1 when it or the array cannot be
-+ * opened: that says nothing about which disk it is.
++ * opened or read: that says nothing about which disk it is.
 + */
 +static int member_super(char *devnm, dev_t devid, int uuid[4], int *number)
 +{
@@ -1760,14 +1899,20 @@ index 00000000..eaea9ab8
 +	snprintf(nm, sizeof(nm), "%u:%u", major(devid), minor(devid));
 +	fd = dev_open(nm, O_RDONLY);
 +	if (fd >= 0) {
-+		ret = 0;
-+		if (st->ss->load_super(st, fd, NULL) == 0) {
++		/*
++		 * load_super1() and load_super0() return 2 when there is no
++		 * superblock where it belongs, 1 when it could not be read.
++		 */
++		ret = st->ss->load_super(st, fd, NULL);
++		if (ret == 0) {
 +			st->ss->getinfo_super(st, &info, NULL);
 +			memcpy(uuid, info.uuid, sizeof(info.uuid));
 +			if (number)
 +				*number = info.disk.number;
 +			st->ss->free_super(st);
 +			ret = 1;
++		} else {
++			ret = ret == 2 ? 0 : -1;
 +		}
 +		close(fd);
 +	}
@@ -1803,8 +1948,8 @@ index 00000000..eaea9ab8
 +
 +/*
 + * UUIDs read from a superblock, by array name and the array device's
-+ * diskseq, until the array goes.  Without a diskseq another array made
-+ * under the same name cannot be told apart, so nothing is kept.
++ * diskseq, until the array goes.  A kernel without diskseq keeps it by
++ * name alone, until replace_forget() sees the array go.
 + */
 +struct rpl_uuid {
 +	char devnm[MD_NAME_MAX];
@@ -1831,7 +1976,7 @@ index 00000000..eaea9ab8
 +	/* another array made under the same name has another diskseq */
 +	if (read_disk_file(devnm, "diskseq", seq, sizeof(seq)) < 0)
 +		return false;
-+	for (u = rpl_uuids; seq[0] && u; u = u->next)
++	for (u = rpl_uuids; u; u = u->next)
 +		if (strcmp(u->devnm, devnm) == 0 && strcmp(u->seq, seq) == 0) {
 +			memcpy(uuid, u->uuid, sizeof(u->uuid));
 +			return true;
@@ -1841,7 +1986,7 @@ index 00000000..eaea9ab8
 +		if (!(dev->disk.state & (1 << MD_DISK_FAULTY)))
 +			found = member_super(devnm, member_devid(dev),
 +					     uuid, NULL) > 0;
-+	if (found && seq[0]) {
++	if (found) {
 +		u = xcalloc(1, sizeof(*u));
 +		snprintf(u->devnm, sizeof(u->devnm), "%s", devnm);
 +		snprintf(u->seq, sizeof(u->seq), "%s", seq);
@@ -2060,7 +2205,7 @@ index 00000000..eaea9ab8
 +		if (dev->disk.state & (1 << MD_DISK_FAULTY))
 +			continue;
 +		if (!whole_disk_name(member_devid(dev), disk, sizeof(disk)) ||
-+		    is_usb(disk))
++		    not_a_drive(disk) || is_usb(disk))
 +			continue;
 +		for (i = 0; i < rpl_queued; i++)
 +			if (strcmp(rpl_queue[i], disk) == 0)
@@ -2237,7 +2382,7 @@ index 00000000..eaea9ab8
 +}
 diff --git a/tests/07monitor-replace b/tests/07monitor-replace
 new file mode 100644
-index 00000000..57307559
+index 00000000..75b561ed
 --- /dev/null
 +++ b/tests/07monitor-replace
 @@ -0,0 +1,167 @@
@@ -2347,9 +2492,9 @@ index 00000000..57307559
 +[ "$(role $dl)" = $slot ] || die "spare did not take slot $slot (slot $(role $dl))"
 +grep -q faulty /sys/block/md0/md/dev-$f/state || die "$f was not retired"
 +stop_monitor
-+# The loop device answers neither SMART command: reported, once.
-+[ "$(grep -c "^SmartUnreadable [^ ]* $lo\$" $events)" = 1 ] ||
-+	{ cat $events; die "SmartUnreadable not reported once for $lo"; }
++# A loop device has no drive to read, and is not reported as unreadable.
++grep -q "^SmartUnreadable [^ ]* $lo\$" $events &&
++	{ cat $events; die "SmartUnreadable reported for $lo"; }
 +sdparm -q --set=TEST=0,MRIE=0 $s1
 +mdadm -S $md0
 +mdadm --zero-superblock $s0 $s1 $s2 $lo
