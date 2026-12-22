@@ -1,4 +1,4 @@
-From 6129d373cfa9d9eb167f8a57e77412bc7553dd99 Mon Sep 17 00:00:00 2001
+From 4c771f563096789c4bd6350756f552a71e70cd98 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH 2/2] mdadm: add CACHE line for member write caches and
@@ -1733,7 +1733,7 @@ index eaf956ee..3172d9e4 100644
 +}
 diff --git a/tests/06cache b/tests/06cache
 new file mode 100644
-index 00000000..87593959
+index 00000000..9d40080b
 --- /dev/null
 +++ b/tests/06cache
 @@ -0,0 +1,225 @@
@@ -1872,13 +1872,13 @@ index 00000000..87593959
 +mdadm --monitor --oneshot --scan --no-sharing --config=$conf
 +expect_all "write through"
 +
-+# A disk that joins the running array through mdadm -I gets the setting
++# A disk that joins the running array through mdadm -I --run gets the setting
 +# there and then.
 +echo "CACHE uuid=$uuid write-cache=off" > $conf
 +mdadm /dev/$mdnm --fail $s3
 +mdadm /dev/$mdnm --remove $s3
 +echo "write back" > /sys/block/$4/device/scsi_disk/*/cache_type
-+mdadm -I --config=$conf $s3
++mdadm -I --run --config=$conf $s3
 +t=$(cache_type $4)
 +[ "$t" = "write through" ] || die "$4 joined the array with '$t'"
 +check wait
