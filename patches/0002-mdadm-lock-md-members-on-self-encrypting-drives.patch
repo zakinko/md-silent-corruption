@@ -1,4 +1,4 @@
-From 20860d1721dd4830066b80debb2d1f183ddd1661 Mon Sep 17 00:00:00 2001
+From 4c03e7ea2852e9833e311c5c203e65de353937bf Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -2381,7 +2381,7 @@ index 00000000..cd518379
 +}
 diff --git a/tests/06sed b/tests/06sed
 new file mode 100644
-index 00000000..90aa5745
+index 00000000..a659a443
 --- /dev/null
 +++ b/tests/06sed
 @@ -0,0 +1,469 @@
@@ -2572,7 +2572,7 @@ index 00000000..90aa5745
 +   LD_PRELOAD=$shim mdadm --manage /dev/md/sedt --config=$conf --add $dev2; then
 +	die "add with a failing unlock succeeded"
 +fi
-+said "TCG status 1 (Not Authorized)"
++said "refused the PIN (Not Authorized)"
 +expect "^$dev2 lr-setup lr=1 start=100 len=200 rle=1 wle=1 key=ok"
 +rm -f $log
 +SED_SHIM_FLAGS=7 SED_SHIM_LR="0 0" LD_PRELOAD=$shim mdadm --manage /dev/md/sedt --config=$conf --add $dev2
@@ -2711,7 +2711,7 @@ index 00000000..90aa5745
 +if SED_SHIM_FAIL=lr-setup@$dev4 LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4; then
 +	die "create with a failing range set-up succeeded"
 +fi
-+said "TCG status 1 (Not Authorized)"
++said "refused the PIN (Not Authorized)"
 +expect "^$dev3 revert-tper key=ok"
 +expect "^$dev4 revert-tper key=ok"
 +not_running $dev3
