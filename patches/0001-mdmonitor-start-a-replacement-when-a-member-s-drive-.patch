@@ -1,4 +1,4 @@
-From 33d9db12302fe1e3a18b130124bade5b31dfdc31 Mon Sep 17 00:00:00 2001
+From 892fef7823138a94d761004e4bbab9fcad25263a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -40,12 +40,12 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Makefile                |    2 +-
  config.c                |   76 +-
  man/mdadm.8.in          |   50 +-
- man/mdadm.conf.5.in     |  151 ++++
+ man/mdadm.conf.5.in     |  156 ++++
  mdadm.h                 |   29 +
  mdmonitor.c             |   64 +-
- replace.c               | 1839 +++++++++++++++++++++++++++++++++++++++
+ replace.c               | 1889 +++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace |  167 ++++
- 8 files changed, 2373 insertions(+), 5 deletions(-)
+ 8 files changed, 2428 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -253,10 +253,10 @@ index 7b9b87c7..6044b47b 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..f36137c3 100644
+index a5b3f323..190988ea 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,155 @@ metadata.
+@@ -621,6 +621,160 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -305,7 +305,11 @@ index a5b3f323..f36137c3 100644
 +spares often have, is asked with CHECK POWER MODE first and left
 +asleep, and a SCSI drive that answers NOT READY with a qualifier
 +saying it waits to be started (04h/02h, 04h/11h or 04h/1Ch) is taken
-+to have spun down too; either is asked again an interval later.  A SCSI drive is
++to have spun down too; either is asked again an interval later.  A
++SCSI drive that answers NOT READY for another cause, such as becoming
++ready, keeps its last result and is asked again an interval later; it
++is reported for that only with
++.BR \-\-oneshot .  A SCSI drive is
 +read through its Informational Exceptions log page first, and one
 +that has no such page is asked through ATA PASS-THROUGH even when the
 +kernel does not list it as ATA.  The counters are only read when one
@@ -330,8 +334,8 @@ index a5b3f323..f36137c3 100644
 +read in the pass, and are cleared only when they are read again.  A drive whose counters were not read because the pass had
 +no time left is read first in the next pass.  A drive that
 +answers but whose result cannot be read keeps its last result, and so
-+does an ATA drive whose own status, read before, cannot be read while
-+its SCSI log page reports nothing.  A command that ends with UNIT ATTENTION or BUSY
++does an ATA drive whose own status, read before, cannot be read, or
++is waiting out a back-off, while its SCSI log page reports nothing.  A command that ends with UNIT ATTENTION or BUSY
 +is sent once more, and an ATA command the drive aborts is not taken
 +as an answer.
 +
@@ -353,7 +357,8 @@ index a5b3f323..f36137c3 100644
 +.RI ( diskseq ),
 +which changes when a new device appears.  On a kernel without
 +.IR diskseq ,
-+a drive with neither is taken to be a new drive on every pass.  When it cannot be opened
++a drive with neither gets no counter baseline, as a new drive could
++not be told from it; its status is still read once per interval.  When it cannot be opened
 +for a moment, the drive is taken to be the one it was, and so is a
 +drive whose wwid has turned into a serial number, or back, while the
 +other still matches.  When more than one disk reports the same wwid or
@@ -412,7 +417,7 @@ index a5b3f323..f36137c3 100644
  .TP
  .B PROBING
  The
-@@ -766,6 +915,8 @@ sync_speed_max=1000000
+@@ -766,6 +920,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -622,10 +627,10 @@ index 4a709862..68ac6e2e 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..f5e00ff3
+index 00000000..12a23e62
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,1839 @@
+@@ -0,0 +1,1889 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -668,6 +673,8 @@ index 00000000..f5e00ff3
 +#define RPL_NOT_ASKED		(-3)
 +/* the drive is in standby (ATA) or not ready (SCSI): left asleep */
 +#define RPL_STANDBY		(-4)
++/* NOT READY for another cause, such as becoming ready: asked again later */
++#define RPL_NOT_READY		(-5)
 +/* sense keys, and LOGICAL UNIT NOT READY (ASC 04h) */
 +#define SENSE_KEY_NOT_READY		(0x02)
 +#define SENSE_KEY_UNIT_ATTENTION	(0x06)
@@ -1188,6 +1195,8 @@ index 00000000..f5e00ff3
 +	/* a SAS drive that has spun down answers NOT READY */
 +	if (rc == 1 && sense_spun_down(sense))
 +		return RPL_STANDBY;
++	if (rc == 1 && sense_key(sense) == SENSE_KEY_NOT_READY)
++		return RPL_NOT_READY;
 +	/* the bytes that came must reach IE ASC and IE ASCQ */
 +	if (rc != 0 || resid < 0 || resid > LOG_BUF_LEN - (LOG_IE_ASC + 2))
 +		return -1;
@@ -1620,14 +1629,14 @@ index 00000000..f5e00ff3
 +		}
 +		/*
 +		 * Neither an identity nor a diskseq (a kernel before 5.15):
-+		 * nothing tells a disk swapped in under the name, so what was
-+		 * read is not carried into a new pass.
++		 * nothing tells a disk swapped in under the name, so no
++		 * baseline is carried into a new pass.  The status is still
++		 * read once per interval: reading it every pass would cost
++		 * every such drive a command each pass.
 +		 */
 +		if (ret == 0 && !d->ident[0] && !d->seq[0] &&
 +		    d->fresh_pass != rpl_pass) {
 +			d->fresh_pass = rpl_pass;
-+			d->why = NULL;
-+			d->answered = false;
 +			memset(d->have_base, 0, sizeof(d->have_base));
 +		}
 +		return d;
@@ -1723,6 +1732,7 @@ index 00000000..f5e00ff3
 +	bool limits = rc->limit[0] || rc->limit[1] || rc->limit[2];
 +	bool ata_first = is_ata(drv->name), ata = false;
 +	bool ata_no_status = false, skipped = false;
++	bool ata_skipped = false;
 +	int order[2] = { RPL_PATH_ATA, RPL_PATH_IE };
 +	unsigned char data[RPL_SECTOR];
 +	time_t now = rpl_now();
@@ -1780,6 +1790,8 @@ index 00000000..f5e00ff3
 +
 +		if (now < drv->path_next[path]) {
 +			skipped = true;
++			if (path == RPL_PATH_ATA)
++				ata_skipped = true;
 +			continue;
 +		}
 +		ret = path == RPL_PATH_ATA ? ata_ask(fd) : scsi_ie_failing(fd);
@@ -1797,6 +1809,12 @@ index 00000000..f5e00ff3
 +		if (path == RPL_PATH_ATA && ret == -1)
 +			ata_no_status = true;
 +	}
++	if (failing == RPL_NOT_READY) {
++		/* a passing state, not standby: not reported on its own */
++		drv->unread = "not ready (becoming ready, or another passing state)";
++		drv->unread_always = false;
++		goto kept;
++	}
 +	if (failing < -1)
 +		goto unanswered;
 +	drv->standby_since = 0;
@@ -1812,6 +1830,12 @@ index 00000000..f5e00ff3
 +		drv->unread_always = true;
 +		goto kept;
 +	}
++	/*
++	 * The log page says nothing while the drive's own status, read
++	 * before, waits out a back-off: a prediction it gave stands.
++	 */
++	if (failing == 0 && !ata && ata_skipped && drv->ata_read)
++		goto kept;
 +	if (failing == 1) {
 +		found = rpl_why_predicts;
 +		goto read;
@@ -2173,6 +2197,31 @@ index 00000000..f5e00ff3
 +}
 +
 +/*
++ * 1 when the device has failed, 0 when not, -1 when it cannot be told:
++ * state_show() also says "faulty" for a device whose bad blocks are
++ * not yet acknowledged, and then says "blocked" with it.
++ */
++static int dev_faulty(struct mdinfo *sra, struct mdinfo *dev)
++{
++	char buf[RPL_STATE_LEN];
++	char *w, *save = NULL;
++	bool faulty = false, blocked = false;
++
++	/* one read, so both words are of the same moment */
++	if (sysfs_get_str(sra, dev, "state", buf, sizeof(buf)) <= 0)
++		return -1;
++	for (w = strtok_r(buf, ",\n", &save); w; w = strtok_r(NULL, ",\n", &save)) {
++		if (strcmp(w, "faulty") == 0)
++			faulty = true;
++		else if (strcmp(w, "blocked") == 0)
++			blocked = true;
++	}
++	if (!faulty)
++		return 0;
++	return blocked ? -1 : 1;
++}
++
++/*
 + * Drop the devices in @list that are faulty, are on another disk now,
 + * or have not been in the array for a pass: sysfs can miss a device
 + * for a moment.
@@ -2182,9 +2231,15 @@ index 00000000..f5e00ff3
 +	int i = 0;
 +
 +	while (i < *nr) {
-+		const struct mdinfo *dev = find_member(sra, list[i].devid);
++		struct mdinfo *dev = find_member(sra, list[i].devid);
++		/* as the copyback reads it: blocked or unread is not yet faulty */
++		int faulty = dev ? dev_faulty(sra, dev) : 0;
 +
-+		if (dev && !(dev->disk.state & (1 << MD_DISK_FAULTY)) &&
++		if (dev && faulty < 0) {
++			i++;
++			continue;
++		}
++		if (dev && !faulty &&
 +		    list[i].gen == devid_gen(list[i].devid)) {
 +			list[i++].seen = rpl_pass;
 +			continue;
