@@ -19,6 +19,9 @@ drives="$drives -drive file=$work/nv.img,if=none,id=nv0,format=raw,cache=unsafe 
 # outlives its command timeout
 truncate -s 64M "$work/sata.img"
 drives="$drives -drive file=$work/sata.img,if=none,id=sata0,format=raw,cache=unsafe -device ide-hd,drive=sata0,bus=ide.0,id=sata0dev"
+# and an ATAPI drive, throttled the same way
+truncate -s 4M "$work/cd.img"
+drives="$drives -drive file=$work/cd.img,if=none,id=cd0,format=raw,media=cdrom,readonly=on -device ide-cd,drive=cd0,bus=ide.1,id=cd0dev"
 accel=tcg
 [ -w /dev/kvm ] && accel=kvm
 # shellcheck disable=SC2086

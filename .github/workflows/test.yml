@@ -34,9 +34,10 @@ jobs:
           - name: all-patches
             patches: '*'
             expect_fail: ''
-          # the patch left out: the test has to notice
+          # the patches left out, but for the knob that holds EH back: the
+          # test has to notice
           - name: without-timeout-mark
-            patches: ''
+            patches: '0008-*'
             expect_fail: |
               timeout-mark: raid1-timeout: state says timeout
               timeout-mark: raid10-timeout: state says timeout
@@ -46,6 +47,9 @@ jobs:
               btrfs-timeout: device stats count the timed-out write
               nilfs-timeout: fsync reports the timed-out flush
               libata-timeout: block layer reports a timeout
+              passthru-timeout-ata: SG_IO host_status says timeout
+              passthru-timeout-atapi: SG_IO host_status says timeout
+              libata-race: a write the drive completed succeeds
           # SCSI and NVMe each left out: their mark has to go missing
           - name: without-scsi-timeout
             patches: '000[1345678]-*'
@@ -71,6 +75,8 @@ jobs:
             patches: '000[1234578]-*'
             expect_fail: |
               libata-timeout: block layer reports a timeout
+              passthru-timeout-ata: SG_IO host_status says timeout
+              passthru-timeout-atapi: SG_IO host_status says timeout
           # libata EH fix left out: a write completed during EH fails
           - name: without-libata-race
             patches: '000[1234568]-*'
@@ -85,7 +91,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
             build-essential bc bison flex libelf-dev libssl-dev cpio \
-            busybox-static mdadm dmsetup btrfs-progs nilfs-tools qemu-system-x86 ccache
+            busybox-static mdadm dmsetup btrfs-progs nilfs-tools sg3-utils qemu-system-x86 ccache
           sudo chmod 666 /dev/kvm || true
 
       - name: Fetch upstream at the pinned base

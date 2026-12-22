@@ -5,6 +5,8 @@ Subject: [PATCH 8/8] TEST ONLY: libata: a knob to hold EH back
 
 Lets the runtime test complete a timed-out command before EH looks at
 it.  Not for upstream.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  drivers/ata/libata-eh.c | 8 ++++++++
  1 file changed, 8 insertions(+)

@@ -348,11 +348,12 @@ sata_race_case() {
 	echo 1 > /sys/block/$sd/device/timeout
 	tmo=$(cat /sys/block/$sd/device/iotmo_cnt)
 	dmesg -c >/dev/null
-	# the second 64 KiB is charged two seconds at 32 KiB a second: it
-	# times out after one, and the drive completes it while EH sleeps
-	echo "QMP-THROTTLE sata0dev 32768"
+	# the second 64 KiB is charged four seconds at 16 KiB a second: it
+	# times out after one, which the block layer rounds up to about two,
+	# and the drive completes it while EH sleeps
+	echo "QMP-THROTTLE sata0dev 16384"
 	sleep 5
-	echo 5000 > $knob
+	echo 8000 > $knob
 	dd if=/dev/zero of=/dev/$sd bs=64k count=2 oflag=direct 2>&1
 	rc=$?
 	echo 0 > $knob
@@ -363,6 +364,44 @@ sata_race_case() {
 	expect "libata-race-control: EH found nothing to recover" \
 		$(dmesg | grep -qE "ata[0-9.]+: .*(frozen|exception)"; [ $? -ne 0 ]; echo $?)
 	expect "libata-race: a write the drive completed succeeds" $rc
+}
+
+# A command sent through SG_IO that times out: the host_status user space
+# gets back has to say so.  A read at full speed first leaves the drive
+# charged for a minute or two, against a 2 s timeout.
+sg_timeout_case() {	# name device throttle-id prefill-size length cdb...
+	echo "=== passthru-timeout-$1"
+	name=$1 dev=$2 id=$3 fill=$4 len=$5
+	shift 5
+	echo "QMP-THROTTLE $id 0 512"
+	sleep 5
+	dd if=$dev of=/dev/null bs=$fill count=1 iflag=direct 2>&1
+	dmesg -c >/dev/null
+	out=$(sg_raw -v -t 2 -r $len $dev "$@" 2>&1)
+	echo "sg_raw rc=$?"
+	echo "$out" | head -30
+	dmesg | grep -E "ata[0-9]" | tail -20
+	expect "passthru-timeout-$name-control: libata EH saw the command time out" \
+		$(dmesg | grep -qE "Emask 0x[0-9a-f]+ \(timeout\)"; echo $?)
+	expect "passthru-timeout-$name: SG_IO host_status says timeout" \
+		$(echo "$out" | grep -q "DID_TIME_OUT"; echo $?)
+	echo "QMP-THROTTLE $id 0 0"
+	sleep 5
+}
+
+passthru_timeout_case() {
+	sd=
+	for d in /sys/block/sd*; do
+		grep -q "QEMU HARDDISK" $d/device/model 2>/dev/null && sd=${d##*/}
+	done
+	[ -n "$sd" ] || { expect "passthru-timeout: AHCI disk present" 1; return; }
+	# ATA_16, READ DMA of one sector
+	sg_timeout_case ata /dev/$sd sata0dev 64k 512 \
+		85 0c 0e 00 00 00 01 00 00 00 00 00 00 40 c8 00
+	[ -b /dev/sr0 ] || { expect "passthru-timeout: ATAPI drive present" 1; return; }
+	# READ(10) of one block
+	sg_timeout_case atapi /dev/sr0 cd0dev 32k 2048 \
+		28 00 00 00 00 00 00 00 01 00
 }
 
 sata_timeout_case() {
@@ -410,6 +449,7 @@ if [ -d $CFS ]; then
 	scsi_timeout_case
 	# after everything: EH may leave the AHCI link reset or the disk disabled
 	sata_race_case
+	passthru_timeout_case
 	sata_timeout_case
 else
 	expect "null_blk configfs present" 1
