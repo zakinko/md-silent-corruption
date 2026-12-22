@@ -1,4 +1,4 @@
-From 3fcafbc27c7335fa3fe6e14b755da44f6ef790f9 Mon Sep 17 00:00:00 2001
+From 7bfcb2790a5937756ef0144e320382afff329ea2 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 22:43:24 +0900
 Subject: [PATCH 4/5] mdadm: set up self-encrypting members in create and add
@@ -26,12 +26,12 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Create.c            |  14 +
  Grow.c              |  57 ++++
  Manage.c            |  49 ++-
- man/mdadm.conf.5.in | 106 ++++++
+ man/mdadm.conf.5.in | 114 +++++++
  mdadm.h             |   8 +
- sed.c               | 767 +++++++++++++++++++++++++++++++++++++++++++-
- tests/06sed-create  | 429 +++++++++++++++++++++++++
+ sed.c               | 773 +++++++++++++++++++++++++++++++++++++++++++-
+ tests/06sed-create  | 435 +++++++++++++++++++++++++
  tests/06sed-monitor | 173 ++++++++++
- 8 files changed, 1588 insertions(+), 15 deletions(-)
+ 8 files changed, 1608 insertions(+), 15 deletions(-)
  create mode 100644 tests/06sed-create
  create mode 100644 tests/06sed-monitor
 
@@ -284,10 +284,10 @@ index 22f69c38..40ce67d8 100644
  	close_fd(&fd1);
  	close_fd(&fd2);
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index 43e528cf..166ddce4 100644
+index c56fcea2..4a00edfe 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -739,6 +739,112 @@ drive's identity as well as carry its superblock would be sent that
+@@ -739,6 +739,120 @@ drive's identity as well as carry its superblock would be sent that
  drive's PIN.  Whoever can read the key file or run the key command can
  work out the PIN of every drive whose identity they know.
  .IP
@@ -317,7 +317,8 @@ index 43e528cf..166ddce4 100644
 +that was killed before it could put the drive back; the message is the
 +same for all.  Revert such a drive with that tool or with the PIN
 +.B mdadm \-\-sed\-pin
-+prints.  The PSID on its label reverts it too, and erases the whole drive.
++prints.  The PSID on its label reverts it too, and erases the whole drive,
++every partition of it.
 +.IP
 +The range is set up before the member is zeroed or written, and is
 +refused with
@@ -339,7 +340,8 @@ index 43e528cf..166ddce4 100644
 +stopped by a signal puts nothing back: the drives stay set up, and can be
 +reverted with the PIN
 +.B \-\-sed\-pin
-+prints.
++prints.  Reverting a drive while its Locking is on erases the whole drive,
++every partition of it.
 +.IP
 +Creating an array again over its old members, to recover it, keeps the data
 +only with
@@ -350,7 +352,8 @@ index 43e528cf..166ddce4 100644
 +.IP
 +.B \-\-remove
 +leaves the drive's range and PINs as they are; to give the drive up,
-+revert it with its PIN or with the PSID on its label.
++revert it with its PIN or with the PSID on its label.  Either erases the
++whole drive, so do not do it for one partition while another is in use.
 +.IP
 +When the drive's alignment leaves the last sectors of a member outside the
 +range,
@@ -380,7 +383,12 @@ index 43e528cf..166ddce4 100644
 +only warns, as the partition may lie outside every range, unless its
 +superblock says that it was in an array with a
 +.B SED
-+line, which gave it one.
++line, which gave it one.  Such a partition can be added once a
++.B SED
++line names the array, or once its range has been removed and then its
++superblock cleared with
++.BR \-\-zero\-superblock .
++Do not revert the drive for this, as that erases its other partitions too.
 +.B \-\-create
 +does not refuse such a drive, nor warn of it.
 +.IP
@@ -420,7 +428,7 @@ index 17178f7f..74c213f5 100644
  #if __GNUC__ < 3
  struct stat64;
 diff --git a/sed.c b/sed.c
-index 751f0c3a..ea0effa9 100644
+index 751f0c3a..77f1724b 100644
 --- a/sed.c
 +++ b/sed.c
 @@ -70,6 +70,24 @@ struct sed_rule {
@@ -627,10 +635,10 @@ index 751f0c3a..ea0effa9 100644
 +	return;
 +stuck:
 +	if (u->owned && state == UNKNOWN)
-+		pr_err("SED: %s was not reverted, as that erases it if its Locking SP is active: its SID PIN, and its Admin1 PIN if so, is the one mdadm derived for it, which mdadm --sed-pin %s --uuid=<array uuid> prints; see whether Locking is on before reverting it with that PIN\n",
++		pr_err("SED: %s was not reverted, as that erases the whole drive, every partition of it, if its Locking SP is active: its SID PIN, and its Admin1 PIN if so, is the one mdadm derived for it, which mdadm --sed-pin %s --uuid=<array uuid> prints; see whether Locking is on before reverting it with that PIN\n",
 +		       u->devname, u->devname);
 +	else if (u->owned && state == LSP_ACTIVE)
-+		pr_err("SED: %s stays set up: its Locking SP is active, and its SID and Admin1 PIN are the one mdadm derived for it, which mdadm --sed-pin %s --uuid=<array uuid> prints; revert it with that PIN, or with the PSID on its label, which erases it\n",
++		pr_err("SED: %s stays set up: its Locking SP is active, and its SID and Admin1 PIN are the one mdadm derived for it, which mdadm --sed-pin %s --uuid=<array uuid> prints; reverting it, with that PIN or with the PSID on its label, erases the whole drive, every partition of it\n",
 +		       u->devname, u->devname);
 +	else if (u->owned)
 +		pr_err("SED: %s has Locking off but keeps the SID PIN mdadm derived for it, which mdadm --sed-pin %s --uuid=<array uuid> prints; revert it with that PIN before it is set up again\n",
@@ -816,7 +824,7 @@ index 751f0c3a..ea0effa9 100644
 +		 * message is given for any.
 +		 */
 +		if (sed_msid_refused(&w, devname)) {
-+			pr_err("SED: %s did not take its factory SID PIN before, so it is not tried again; once SID is unblocked or the drive reverted, reboot or remove %s\n",
++			pr_err("SED: %s did not take its factory SID PIN before, so it is not tried again; once SID is unblocked or the drive reverted (which with the PSID on its label erases the whole drive, every partition of it), reboot or remove %s\n",
 +			       devname, SED_REFUSED_FILE);
 +			goto out;
 +		}
@@ -830,7 +838,7 @@ index 751f0c3a..ea0effa9 100644
 +				sed_record_refusal(&mark);
 +		}
 +		if (ret > 0)
-+			pr_err("SED: if the BIOS blocks SID (often called Block SID), %s cannot be set up until that is turned off; look there first, as a revert with the PSID on the label erases the whole drive\n",
++			pr_err("SED: if the BIOS blocks SID (often called Block SID), %s cannot be set up until that is turned off; look there first, as a revert with the PSID on the label erases the whole drive, every partition of it\n",
 +			       devname);
 +		if (ret == SED_NOT_AUTHORIZED) {
 +			pr_err("SED: otherwise its SID PIN is not the factory one: another tool set it, or an mdadm that was stopped part way through setting it up. Revert it with that tool or with the PIN mdadm --sed-pin prints. That try used up one of its SID tries, so it is not tried again until the next boot or until %s is removed\n",
@@ -951,7 +959,7 @@ index 751f0c3a..ea0effa9 100644
  /*
   * Load the superblock of the member open on @fd.  @type is the metadata
   * type the caller settled on, or NULL to guess it.
-@@ -1624,6 +2072,300 @@ out:
+@@ -1624,6 +2072,306 @@ out:
  	return rv;
  }
  
@@ -1048,19 +1056,25 @@ index 751f0c3a..ea0effa9 100644
 + */
 +static int sed_add_unnamed(int fd, const char *devname, bool ranged)
 +{
-+	bool supported, enabled;
++	bool supported, enabled, partition;
 +	struct sed_where w;
 +
 +	sed_locking(fd, &supported, &enabled);
 +	if (!enabled)
 +		return 0;
-+	if (!ranged && sed_locate(fd, devname, &w) == 0 && w.partition) {
++	partition = sed_locate(fd, devname, &w) == 0 && w.partition;
++	if (partition && !ranged) {
 +		pr_err("SED: %s is on a drive with Opal locking on, and no SED line names the array it joins; if a locking range covers it, it is unreadable after the drive is next powered off\n",
 +		       devname);
 +		return 0;
 +	}
-+	pr_err("SED: %s has Opal locking on, and no SED line names the array it joins, so nothing would unlock it after the drive is next powered off; revert the drive or add a SED line first\n",
-+	       devname);
++	/* a revert would erase the other partitions too */
++	if (partition)
++		pr_err("SED: %s was in an array with a SED line, which gave it a locking range, and no SED line names the array it joins, so nothing would unlock it after the drive is next powered off; add a SED line first, or remove its range and then clear its superblock with --zero-superblock\n",
++		       devname);
++	else
++		pr_err("SED: %s has Opal locking on, and no SED line names the array it joins, so nothing would unlock it after the drive is next powered off; add a SED line first, or revert the drive, which erases all of it\n",
++		       devname);
 +	return -1;
 +}
 +
@@ -1252,7 +1266,7 @@ index 751f0c3a..ea0effa9 100644
  /**
   * sed_readd_member() - unlock a member returning to its array.
   * @devname: the member device.
-@@ -1736,7 +2478,7 @@ static int sed_named_array(struct mddev_ident *ident, const struct supertype *st
+@@ -1736,7 +2484,7 @@ static int sed_named_array(struct mddev_ident *ident, const struct supertype *st
   * sed_print_pin() - print the PIN mdadm derives for a member's drive.
   * @devname: the member device.
   * @ident: the array, when given on the command line: for a drive whose
@@ -1261,7 +1275,7 @@ index 751f0c3a..ea0effa9 100644
   *
   * For recovery tools that take a drive's SID or Admin1 PIN.  Printed on
   * stdout only, and only when asked for.
-@@ -1827,9 +2569,10 @@ int sed_forbid(const struct supertype *st, struct mdinfo *info, const char *devn
+@@ -1827,9 +2575,10 @@ int sed_forbid(const struct supertype *st, struct mdinfo *info, const char *devn
  /**
   * sed_end() - forget what one operation kept.
   *
@@ -1277,10 +1291,10 @@ index 751f0c3a..ea0effa9 100644
  {
 diff --git a/tests/06sed-create b/tests/06sed-create
 new file mode 100644
-index 00000000..b2ca8c15
+index 00000000..a53c31b8
 --- /dev/null
 +++ b/tests/06sed-create
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,435 @@
 +# SED line: members are given a locking range when an array is created and
 +# when they are added to it, and drives are put back when that fails.
 +
@@ -1424,7 +1438,7 @@ index 00000000..b2ca8c15
 +	! SED_SHIM_FAIL=+activate-lsp@$dev1=-5,undo-status@$dev1=$s create1 ||
 +		die "create with a failing activation succeeded"
 +	did $dev1 "take-ownership activate-lsp "
-+	said "$dev1 was not reverted, as that erases it if its Locking SP is active"
++	said "$dev1 was not reverted, as that erases the whole drive, every partition of it, if its Locking SP is active"
 +	did $dev0 "$setup$undone"
 +done
 +# the Locking SP is not reverted: no Revert after it.  6.4 and 6.5 have no
@@ -1434,6 +1448,7 @@ index 00000000..b2ca8c15
 +		die "create with a failing range set-up succeeded"
 +	did $dev1 "take-ownership activate-lsp lr-setup revert-lsp "
 +	said "$dev1 stays set up: its Locking SP is active"
++	said "label, erases the whole drive, every partition of it"
 +	did $dev0 "$setup$undone"
 +	unrecorded "of an undo"
 +done
@@ -1456,6 +1471,7 @@ index 00000000..b2ca8c15
 +# firmware blocks: no PIN is tried on it, and the MSID not again
 +! SED_SHIM_OWNED=1 create1 || die "took over a drive another tool owns"
 +said "if the BIOS blocks SID (often called Block SID), $dev0 cannot be set up"
++said "with the PSID on the label erases the whole drive, every partition of it"
 +said "its SID PIN is not the factory one"
 +did $dev0 "take-ownership "
 +[ "$(wc -l < $refused)" = 1 ] || die "the refused MSID was not recorded"
@@ -1464,6 +1480,7 @@ index 00000000..b2ca8c15
 +! LD_PRELOAD=$shim mdadm -CR /dev/md/sedt -e1.2 --config=$conf -l1 -n2 $dev0 $dev1 ||
 +	die "created with a drive that refused its MSID"
 +said "$dev0 did not take its factory SID PIN before, so it is not tried again"
++said "with the PSID on its label erases the whole drive, every partition of it"
 +did $dev0 ""
 +# ... of this drive only, and until the record is removed
 +: > $log
@@ -1668,7 +1685,9 @@ index 00000000..b2ca8c15
 +echo "SED name=/dev/md/seda keyfile=$key" > $conf
 +mdadm -CR /dev/md/sedt -e1.2 -l1 -n2 --config=$none $dev3 missing
 +! SED_SHIM_FLAGS=7 add $p1 || die "added a partition with a range to an array without a SED line"
-+said "nothing would unlock it after the drive is next powered off"
++said "$p1 was in an array with a SED line, which gave it a locking range"
++said "add a SED line first, or remove its range and then clear its superblock"
++unsaid "revert"
 +not_running $p1
 +reject "key="
 +$mdadm --zero-superblock $p1
@@ -1701,6 +1720,7 @@ index 00000000..b2ca8c15
 +# nothing would unlock it after the next power cycle; no PIN is sent
 +! SED_SHIM_FLAGS=7 add $dev1 || die "added a drive with Locking on to an array without a SED line"
 +said "has Opal locking on, and no SED line names the array it joins"
++said "or revert the drive, which erases all of it"
 +reject "key="
 +not_running $dev1
 +add $dev1

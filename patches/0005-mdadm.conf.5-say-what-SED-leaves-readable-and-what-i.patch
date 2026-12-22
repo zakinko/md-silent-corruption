@@ -1,4 +1,4 @@
-From fbdcc2af417be803fb166ec5293518a77e647de5 Mon Sep 17 00:00:00 2001
+From 80fec07b05378895b249286ac5def1e25f3d57b7 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 22:43:24 +0900
 Subject: [PATCH 5/5] mdadm.conf.5: say what SED leaves readable and what it
@@ -11,14 +11,14 @@ releases.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- man/mdadm.conf.5.in | 29 +++++++++++++++++++++++++++++
- 1 file changed, 29 insertions(+)
+ man/mdadm.conf.5.in | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
 
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index 166ddce4..1ec9e280 100644
+index 4a00edfe..a99f2002 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -917,6 +917,35 @@ partitions of a drive send it once), and a warm reboot does not give
+@@ -928,6 +928,37 @@ partitions of a drive send it once), and a warm reboot does not give
  tries back.  The file holds a one\-way hash of each refused PIN, not the
  PIN.  A drive that answers Authority Locked Out has run out of tries,
  which says nothing of the PIN; it is not recorded, and needs a power cycle.
@@ -48,7 +48,9 @@ index 166ddce4..1ec9e280 100644
 +sets up drives only when it was built with the headers of 6.6 or later.
 +Before 6.1 the kernel cannot report whether Locking is on, so a member is
 +unlocked all the same; if the drive turns that down but its data area
-+reads, the member is used as it is.  SATA drives need the libata
++reads, the member is used as it is, and is locked after a suspend that
++powers the drive off, as the kernel has no PIN for it.
++SATA drives need the libata
 +.B allow_tpm=1
 +module parameter.  Containers (IMSM, DDF) are not affected.
  

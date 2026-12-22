@@ -1,4 +1,4 @@
-From 2666561312ad70ccb8651a759fe2400f300c1773 Mon Sep 17 00:00:00 2001
+From 9779cdea776b915a450bac2acbbdb3b293bc9561 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 22:43:24 +0900
 Subject: [PATCH 3/5] mdadm: unlock self-encrypting members at assembly
@@ -28,11 +28,11 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Grow.c               |   5 +-
  Incremental.c        |  12 +
  Manage.c             |  59 ++++
- man/mdadm.conf.5.in  |  73 +++++
+ man/mdadm.conf.5.in  |  76 +++++
  mdadm.h              |   8 +
  sed.c                | 700 ++++++++++++++++++++++++++++++++++++++++++-
  tests/06sed-assemble | 346 +++++++++++++++++++++
- 8 files changed, 1219 insertions(+), 6 deletions(-)
+ 8 files changed, 1222 insertions(+), 6 deletions(-)
  create mode 100644 tests/06sed-assemble
 
 diff --git a/Assemble.c b/Assemble.c
@@ -220,10 +220,10 @@ index a299306f..22f69c38 100644
  }
  
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index 61048759..43e528cf 100644
+index 61048759..c56fcea2 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -738,6 +738,79 @@ can be read without the key, though, so a device made to report a stolen
+@@ -738,6 +738,82 @@ can be read without the key, though, so a device made to report a stolen
  drive's identity as well as carry its superblock would be sent that
  drive's PIN.  Whoever can read the key file or run the key command can
  work out the PIN of every drive whose identity they know.
@@ -249,6 +249,9 @@ index 61048759..43e528cf 100644
 +.B any:
 +as local.  A member of any other array is left out when it is locked, and
 +used as it is when the start of its data area reads, as after a warm reboot.
++No PIN is sent to it then, so the kernel has none to unlock it with on
++resume: a suspend that powers the drive off leaves it locked, and md fails
++it.
 +.B \-\-update=uuid
 +and
 +.B \-\-update=name
