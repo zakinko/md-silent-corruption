@@ -111,7 +111,7 @@ struct wc_shard {
 	u32 hand;	/* next slot to be considered for eviction */
 	u32 nr_used;
 	u32 nr_dirty;
-	u32 nr_bad;
+	u32 nr_bad;	/* including those being mended */
 	u32 lap_oldest;	/* oldest young block seen in this lap of the scan */
 	bool lap_young;
 	bool rest;	/* nothing to check before rest_until */
@@ -263,6 +263,11 @@ static u64 wc_entry_block(const struct wc_entry *e)
 	return e->key >> 3;
 }
 
+static bool wc_state_is_bad(enum wc_state state)
+{
+	return state == WC_BAD || state == WC_MENDING;
+}
+
 static void wc_set_state(struct wc_shard *s, struct wc_entry *e,
 			 enum wc_state state)
 {
@@ -271,11 +276,11 @@ static void wc_set_state(struct wc_shard *s, struct wc_entry *e,
 	/* the counts are also read without the lock */
 	if (old == WC_DIRTY)
 		WRITE_ONCE(s->nr_dirty, s->nr_dirty - 1);
-	else if (old == WC_BAD)
+	else if (wc_state_is_bad(old))
 		WRITE_ONCE(s->nr_bad, s->nr_bad - 1);
 	if (state == WC_DIRTY)
 		WRITE_ONCE(s->nr_dirty, s->nr_dirty + 1);
-	else if (state == WC_BAD)
+	else if (wc_state_is_bad(state))
 		WRITE_ONCE(s->nr_bad, s->nr_bad + 1);
 	e->key = (e->key & ~7ULL) | state;
 }
@@ -543,7 +548,10 @@ static bool wc_page_may_change(struct page *page)
 
 	if (folio_test_slab(folio))
 		return false;
-	return folio->mapping || folio_maybe_dma_pinned(folio);
+	if (folio_maybe_dma_pinned(folio) || folio_test_anon(folio))
+		return true;
+	/* page cache nobody can see before it is up to date */
+	return folio->mapping && folio_test_uptodate(folio);
 }
 
 static struct bio *wc_io_bio(struct wc_io *io)
@@ -924,32 +932,48 @@ static void wc_map_write(struct write_check *wc, struct wc_io *io,
 	spin_unlock_irqrestore(&s->lock, flags);
 }
 
+/*
+ * A block known to be bad stays so unless all of it was written, and without
+ * an error.  While another write to it is in flight that one decides.  Returns
+ * the number of blocks that are not bad any more.
+ */
+static unsigned int wc_end_mending(struct write_check *wc, struct wc_shard *s,
+				   const struct wc_io *io, blk_status_t error)
+{
+	unsigned int rewritten = 0;
+	u64 block;
+
+	for (block = io->start; block <= io->last; block++) {
+		struct wc_entry *e = wc_find(wc, s, block);
+
+		if (!e || wc_state(e) != WC_MENDING)
+			continue;
+		if (!error && block >= io->first &&
+		    block < io->first + io->nr) {
+			wc_set_state(s, e, WC_STALE);
+			rewritten++;
+		} else if (!wc_inflight_iter_first(&s->inflight, block,
+						   block)) {
+			/* whoever looked before the write must look again */
+			WRITE_ONCE(s->seq, s->seq + 1);
+			e->seq = s->seq;
+			wc_set_state(s, e, WC_BAD);
+		}
+	}
+	return rewritten;
+}
+
 static void wc_end_write(struct write_check *wc, struct wc_io *io,
 			 struct bio *bio, blk_status_t error)
 {
 	struct wc_shard *s = wc_shard_of(wc, io->start);
 	unsigned int rewritten = 0, i;
 	unsigned long flags;
-	u64 block;
 
 	spin_lock_irqsave(&s->lock, flags);
 	wc_inflight_remove(io, &s->inflight);
-	/*
-	 * A block known to be bad stays so unless all of it was written, and
-	 * without an error.
-	 */
-	for (block = io->start; block <= io->last; block++) {
-		struct wc_entry *e = wc_find(wc, s, block);
-
-		if (!e || (wc_state(e) != WC_MENDING && wc_state(e) != WC_BAD))
-			continue;
-		if (error || block < io->first || block >= io->first + io->nr) {
-			wc_set_state(s, e, WC_BAD);
-		} else {
-			wc_set_state(s, e, WC_STALE);
-			rewritten++;
-		}
-	}
+	if (s->nr_bad)
+		rewritten = wc_end_mending(wc, s, io, error);
 	if (error || io->unknown) {
 		s->nr_untracked += io->last - io->start + 1;
 	} else {
