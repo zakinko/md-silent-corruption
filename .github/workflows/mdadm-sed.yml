@@ -38,16 +38,22 @@ jobs:
               if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
               make -C $t clean >/dev/null 2>&1 || true
               objs="config.o Assemble.o Incremental.o Create.o Manage.o mdadm.o"; [ -f $t/sed.c ] && objs="$objs sed.o"
-              make -C $t -j4 CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|sed|Assemble|Incremental|Create|Manage|mdadm)\.c:[0-9]+:[0-9]+: (warning|error)' | sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' | sort > w-$t-$cc.txt || true
+              make -C $t -j4 CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|sed|Assemble|Incremental|Create|Manage|mdadm)\.c:[0-9]+:[0-9]+: (warning|error)' > raw-$t-$cc.txt || true
+              sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' raw-$t-$cc.txt | sort > w-$t-$cc.txt
               wc -l w-$t-$cc.txt
             done
           done
-          for cc in gcc clang; do echo "== new $cc warnings (by message)"; comm -13 w-base-$cc.txt w-fix-$cc.txt; done
+          for cc in gcc clang; do
+            echo "== new $cc warnings (by message), then every line with that message"
+            comm -13 w-base-$cc.txt w-fix-$cc.txt | sort -u > new-$cc.txt
+            cat new-$cc.txt
+            sed -E 's/^[^ ]+ //' new-$cc.txt | while IFS= read -r m; do grep -F -- "$m" raw-fix-$cc.txt; done | sort -u
+          done
       - name: sparse-cppcheck
         run: |
           cd fix
           for f in sed.c config.c Create.c Manage.c Assemble.c Incremental.c; do
-            sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | grep -E "^$f" || echo "sparse: $f clean"
+            sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DMAP_DIR='"/run/mdadm"' -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | grep -E "^$f" || echo "sparse: $f clean"
           done
           cppcheck --enable=warning,style,portability --inline-suppr -q sed.c tests/sed-shim.c 2>&1 || true
           gcc -Wall -Wextra -Wshadow -Wformat=2 -fsyntax-only tests/sed-shim.c
@@ -58,7 +64,7 @@ jobs:
           mkdir -p old/linux
           curl -sSfL -o old/linux/sed-opal.h "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/include/uapi/linux/sed-opal.h?h=v5.4"
           ! grep -q IOC_OPAL_GET_STATUS old/linux/sed-opal.h
-          cd fix && gcc -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -I../old -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS -DNO_COROSYNC -DNO_DLM sed.c && echo "old headers: ok"
+          cd fix && gcc -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only -I../old -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS -DNO_COROSYNC -DNO_DLM -DMAP_DIR='"/run/mdadm"' sed.c && echo "old headers: ok"
       - name: build
         run: |
           for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
