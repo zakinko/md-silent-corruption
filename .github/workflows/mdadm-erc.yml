@@ -102,3 +102,8 @@ jobs:
           echo "== timer checks"; sudo grep -aE '^\+\+ (expect_timers|t=|mdadm (--monitor|/dev/md0 --(fail|add)))' /mnt/t/logs/07monitor-erc.log || true
           grep -q SKIPPING /mnt/t/logs/07monitor-erc.log && { echo "test was skipped"; exit 1; }
           exit $rc
+      - name: test-erc-fake-ata
+        if: always()
+        run: |
+          gcc -Wall -Werror -shared -fPIC -o erc-fake-ata.so ci/tools/erc-fake-ata.c -ldl
+          sudo bash ci/tools/erc-fake-ata.sh $PWD/fix/mdadm $PWD/erc-fake-ata.so
