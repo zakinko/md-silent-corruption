@@ -5,8 +5,10 @@ kernel=$1 initrd=$2 log=$3
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 drives=
-for n in a b c d; do
-	truncate -s "$4" "$work/vd$n.img"
+for n in a b c d e f; do
+	size=$4
+	case $n in e|f) size=3G ;; esac
+	truncate -s $size "$work/vd$n.img"
 	drives="$drives -drive file=$work/vd$n.img,if=virtio,format=raw,cache=none,aio=native,discard=unmap"
 done
 [ -w /dev/kvm ] || { echo "no kvm"; exit 1; }

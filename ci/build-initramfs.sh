@@ -11,7 +11,7 @@ cp "$(command -v busybox)" "$root/bin/busybox"
 for a in $("$root/bin/busybox" --list); do
 	[ -e "$root/bin/$a" ] || ln -s busybox "$root/bin/$a"
 done
-for b in mdadm dmsetup fio drbdsetup drbdmeta dd cmp blkdiscard mke2fs e2fsck integritysetup dmesg; do
+for b in mdadm dmsetup fio drbdsetup drbdmeta dd cmp blkdiscard mke2fs e2fsck integritysetup dmesg fstrim; do
 	p=$(PATH=$PATH:/sbin:/usr/sbin command -v $b) || { echo "no $b"; exit 1; }
 	rm -f "$root/bin/$b"
 	cp -L "$p" "$root/bin/$b"

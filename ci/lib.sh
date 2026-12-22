@@ -1,5 +1,8 @@
 # Sourced by the guest scripts.  /t is a tmpfs of the guest.
 fails=0
+# the shell of busybox prefers its own versions of these
+for c in dd cmp blkdiscard mke2fs e2fsck dmesg fstrim; do eval "$c() { /bin/$c \"\$@\"; }"; done
+fio() { /bin/fio --eta=never "$@"; }
 expect() {	# description condition-result
 	if [ "$2" = 0 ]; then echo "PASS: $1"
 	else echo "FAIL: $1"; fails=$((fails + 1)); fi
@@ -29,7 +32,7 @@ fk_table() {	# dev mode
 	corrupt) echo "0 $n flakey $1 0 0 1 5 corrupt_bio_byte 100 w 90 0" ;;
 	drop)	 echo "0 $n flakey $1 0 0 1 1 drop_writes" ;;
 	werror)	 echo "0 $n flakey $1 0 0 1 1 error_writes" ;;
-	rrandom) echo "0 $n flakey $1 0 0 1 2 random_read_corrupt 10000000" ;;
+	rrandom) echo "0 $n flakey $1 0 0 1 2 random_read_corrupt 30000000" ;;
 	esac
 }
 fk() { swap "fk$1" "$(fk_table "/dev/vd$1" "$2")"; }
@@ -55,7 +58,7 @@ differ() {
 }
 kernel_clean() {
 	local r
-	dmesg | grep -E 'BUG:|WARNING:|INFO: (possible|task|rcu)|KASAN|UBSAN|Oops|soft lockup' && r=1 || r=0
+	dmesg | grep -v 'Speculative Return' | grep -E 'BUG:|WARNING:|INFO: (possible|task|rcu)|KASAN|UBSAN|Oops|soft lockup' && r=1 || r=0
 	expect "$1: kernel log is clean" $r
 }
 md_action() {	# mdN action

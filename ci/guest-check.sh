@@ -3,10 +3,10 @@
 . /lib.sh
 insmod /mod/good/dm-write-check.ko || { expect insmod 1; exit; }
 
-dd if=/dev/urandom of=/t/p1 bs=1M count=8 2>/dev/null
-dd if=/dev/urandom of=/t/p2 bs=1M count=8 2>/dev/null
-dd if=/dev/urandom of=/t/p3 bs=4k count=64 2>/dev/null
-for i in a b c d; do create fk$i "$(fk_table /dev/vd$i good)"; done
+# without the byte that "corrupt" writes, or a block here and there would not be
+rnd() { tr '\132' '\133' < /dev/urandom | head -c $1; }
+rnd 8388608 > /t/p1; rnd 8388608 > /t/p2; rnd 262144 > /t/p3
+for i in a b c d e f; do create fk$i "$(fk_table /dev/vd$i good)"; done
 
 # build a stack of disks, with the layer or without; sets $m
 stack() {	# with|without letters...
@@ -84,18 +84,18 @@ for max in 20 100000; do
 	wipe a b; stack with a b
 	mdc /dev/md0 -l1 -n2 --bitmap=none
 	echo $max > /sys/block/md0/md/max_read_errors
-	fk a corrupt; ddw /t/p2 /dev/md0 bs=4k; fk a good
+	fk b corrupt; ddw /t/p2 /dev/md0 bs=4k; fk b good
 	# reads that md balances over both disks
 	is "raid1 max_read_errors=$max: right data" "$(differ /dev/md0 /t/p2)" -eq 0
-	echo "RESULT raid1 max_read_errors=$max: after reading: mismatch $(stat wca mismatch), degraded $(cat /sys/block/md0/md/degraded)"
-	verify wca
-	found=$(stat wca mismatch)
+	echo "RESULT raid1 max_read_errors=$max: after reading: mismatch $(stat wcb mismatch), degraded $(cat /sys/block/md0/md/degraded)"
+	verify wcb
+	found=$(stat wcb mismatch)
 	md_action md0 check
-	verify wca
-	echo "RESULT raid1 max_read_errors=$max: mismatch $found, bad now $(stat wca bad), degraded $(cat /sys/block/md0/md/degraded)"
+	verify wcb
+	echo "RESULT raid1 max_read_errors=$max: mismatch $found, bad now $(stat wcb bad), degraded $(cat /sys/block/md0/md/degraded)"
 	is "raid1 max_read_errors=$max: right data after check" "$(differ /dev/md0 /t/p2)" -eq 0
 	if [ $max = 100000 ]; then
-		is "raid1 with the limit raised: mended" "$(stat wca bad)" -eq 0
+		is "raid1 with the limit raised: mended" "$(stat wcb bad)" -eq 0
 		is "raid1 with the limit raised: disk kept" "$(cat /sys/block/md0/md/degraded)" -eq 0
 	fi
 	mds /dev/md0; unstack a b
@@ -128,7 +128,9 @@ done
 fk a good
 echo "status: $(dms status wca)"
 is "into memory that could have changed: counted apart" "$(stat wca unsure)" -gt 0
-ddw /t/p1 $d bs=1M seek=8; fk a rrandom; verify wca; fk a good
+# apart from each other, to be read back one by one
+j=0; while [ $j -lt 400 ]; do ddw /t/p3 $d bs=4k count=1 seek=$((2048 + 2 * j)); j=$((j + 1)); done
+fk a rrandom; verify wca; fk a good
 echo "status: $(dms status wca)"
 is "read back into our own memory: transient" "$(stat wca transient)" -gt 0
 is "and the medium is not blamed" "$(stat wca mismatch)" -eq 64
@@ -178,14 +180,16 @@ fioq() {	# name args...
 # md changes a page of its bitmap while it is being written; sets $f4
 bitmap() {
 	wc_opts="6 max_blocks 65536 verify_delay_ms 0 idle_ms 0"
-	wipe a b; stack with a b
-	mdc /dev/md0 -l1 -n2 --bitmap=internal --bitmap-chunk=4K
+	m=; blkdiscard -z -l 16M /dev/vde; blkdiscard -z -l 16M /dev/vdf
+	stack with e f
+	# 48K bits: the first page of the bitmap is written whole
+	mdc /dev/md0 -l1 -n2 --bitmap=internal --bitmap-chunk=64K
 	echo 1 > /sys/block/md0/md/bitmap/time_base
 	fioq bitmap --filename=/dev/md0 --rw=randwrite --bs=4k --iodepth=8 \
-		--numjobs=8 --runtime=30
-	verify wca; verify wcb; echo "bitmap: $(dms status wca)"
-	f4=$(($(stat wca mismatch) + $(stat wcb mismatch)))
-	mds /dev/md0; unstack a b; wc_opts=$wc_save
+		--size=2g --numjobs=8 --runtime=30
+	echo "bitmap: $(dms status wce)"; verify wce; verify wcf; echo "bitmap: $(dms status wce)"
+	f4=$(($(stat wce mismatch) + $(stat wcf mismatch)))
+	mds /dev/md0; unstack e f; wc_opts=$wc_save
 }
 clean() {	# module directory
 	local r n c i l fs fpid

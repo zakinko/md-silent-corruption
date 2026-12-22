@@ -6,8 +6,8 @@ dstate() { drbdsetup dstate $1 2>/dev/null; }
 wait_sync() {
 	local s n=0
 	while :; do
-		s="$(drbdsetup cstate $A $B 2>/dev/null) $(dstate 0)"
-		[ "$s" = "Connected UpToDate/UpToDate" ] && return 0
+		s=$(grep '^ 0:' /proc/drbd)
+		case $s in *cs:Connected*ds:UpToDate/UpToDate*) return 0 ;; esac
 		n=$((n + 1)); [ $n -gt 60 ] && { echo "not in sync: $s"; cat /proc/drbd; return 1; }
 		sleep 1
 	done
@@ -19,7 +19,7 @@ conn() {
 disconn() { drbdsetup disconnect $A $B; drbdsetup disconnect $B $A 2>/dev/null; sleep 1; }
 wait_verify() {
 	local n=0; sleep 1
-	while grep -q ' cs:Verify' /proc/drbd; do
+	while grep -q 'cs:Verify' /proc/drbd; do
 		n=$((n + 1)); [ $n -gt 60 ] && { expect "drbd verify ends" 1; return; }; sleep 1
 	done
 }
@@ -33,7 +33,7 @@ drbd_up() {	# with|without on-io-error
 		drbdmeta --force $n v08 /dev/md1$n internal create-md >/dev/null 2>/t/err || { cat /t/err; return 1; }
 		drbdsetup new-resource r$n &&
 		drbdsetup new-minor r$n $n 0 &&
-		drbdsetup attach $n /dev/md1$n /dev/md1$n internal --on-io-error=$2 || return 1
+		drbdsetup attach $n /dev/md1$n /dev/md1$n internal --on-io-error=$2 --c-plan-ahead=0 --resync-rate=200M || return 1
 	done
 	conn || return 1
 	sleep 1
