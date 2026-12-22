@@ -20,9 +20,15 @@
  *     recovered      MODE SENSE answered by the disk, with RECOVERED ERROR
  *     wfail          writes to the disk's cache_type fail (EIO)
  *     wnoop          writes to the disk's cache_type are dropped
+ *     wmute          once its cache_type was written, the disk answers no
+ *                    command (DID_NO_CONNECT)
+ *     eh             the SCSI hosts say they are in error handling
+ *     rfail          reading the disk's data fails (EIO)
  *   CACHE_FAKE_LOG   file that gets "<opcode> <command>" per command sent
  *                    to the disk, and "w <H:C:T:L> <seconds>" per write
- *                    to any disk's cache_type
+ *                    to any disk's cache_type ("t" for a "temporary"
+ *                    one, which sends the disk nothing), and "r" per read() of the
+ *                    disk's data
  *   CACHE_FAKE_CLOCK file holding seconds added to CLOCK_BOOTTIME and
  *                    CLOCK_MONOTONIC
  *   CACHE_FAKE_SLEEP file holding seconds added to CLOCK_BOOTTIME only,
@@ -94,24 +100,14 @@ static int is_dev_fd(int fd)
 	return ok && st.st_rdev == makedev(ma, mi);
 }
 
-static int fake_vendor(const char *path)
+/* A file holding @text. */
+static int text_fd(const char *text)
 {
-	const char *dev = getenv("CACHE_FAKE_DEV");
-	char want[128];
-	size_t lp, lw;
-	int fd;
+	int fd = memfd_create("fake", 0);
 
-	if (!dev || !path || !ata_like())
-		return -1;
-	snprintf(want, sizeof(want), "/%s/device/vendor", dev);
-	lp = strlen(path);
-	lw = strlen(want);
-	if (lp < lw || strcmp(path + lp - lw, want) != 0)
-		return -1;
-	fd = memfd_create("vendor", 0);
 	if (fd < 0)
 		return -1;
-	if (write(fd, "ATA     \n", 9) != 9) {
+	if (write(fd, text, strlen(text)) != (ssize_t)strlen(text)) {
 		close(fd);
 		return -1;
 	}
@@ -119,12 +115,33 @@ static int fake_vendor(const char *path)
 	return fd;
 }
 
+static int fake_file(const char *path)
+{
+	const char *dev = getenv("CACHE_FAKE_DEV");
+	char want[128];
+	size_t lp, lw;
+
+	if (!dev || !path)
+		return -1;
+	if (strncmp(path, "/sys/class/scsi_host/", 21) == 0 &&
+	    strstr(path, "/state") && is("eh"))
+		return text_fd("recovery\n");
+	if (!ata_like())
+		return -1;
+	snprintf(want, sizeof(want), "/%s/device/vendor", dev);
+	lp = strlen(path);
+	lw = strlen(want);
+	if (lp < lw || strcmp(path + lp - lw, want) != 0)
+		return -1;
+	return text_fd("ATA     \n");
+}
+
 #define WRAP_OPEN(name)							\
 int name(const char *path, int flags, ...)				\
 {									\
 	static int (*real)(const char *, int, ...);			\
 	mode_t m = 0;							\
-	int fd = fake_vendor(path);					\
+	int fd = fake_file(path);					\
 									\
 	if (fd >= 0)							\
 		return fd;						\
@@ -203,6 +220,7 @@ static void ata_return(sg_io_hdr_t *h, int count, int fixed)
 }
 
 static int ua_sent;
+static int muted;
 
 /* Return 0 when answered here, -2 to pass the command to the disk. */
 static int fake(sg_io_hdr_t *h)
@@ -213,6 +231,10 @@ static int fake(sg_io_hdr_t *h)
 	h->status = h->masked_status = h->host_status = h->driver_status = 0;
 	h->sb_len_wr = 0;
 	h->resid = 0;
+	if (muted && is("wmute")) {
+		h->host_status = 0x01;	/* DID_NO_CONNECT */
+		return 0;
+	}
 	if (ata_like() && c[0] == 0x85 && c[14] == 0xe5) {
 		ata_return(h, is("standby") || is("standbyfixed") ? 0x00 :
 			   is("standby_y") ? 0x01 : 0xff, is("standbyfixed"));
@@ -317,7 +339,8 @@ ssize_t write(int fd, const void *buf, size_t len)
 	cache_type_of(fd, hctl, sizeof(hctl), &dev);
 	if (hctl[0]) {
 		clock_gettime(CLOCK_REALTIME, &ts);
-		logit("w %s %ld.%03ld\n", hctl, (long)ts.tv_sec,
+		logit("%c %s %ld.%03ld\n",
+		      len > 10 && !memcmp(buf, "temporary ", 10) ? 't' : 'w', hctl, (long)ts.tv_sec,
 		      ts.tv_nsec / 1000000);
 		if (dev && is("wfail")) {
 			errno = EIO;
@@ -325,6 +348,24 @@ ssize_t write(int fd, const void *buf, size_t len)
 		}
 		if (dev && is("wnoop"))
 			return len;
+		if (dev && is("wmute"))
+			muted = 1;
+	}
+	return real(fd, buf, len);
+}
+
+ssize_t read(int fd, void *buf, size_t len)
+{
+	static ssize_t (*real)(int, void *, size_t);
+
+	if (!real)
+		real = dlsym(RTLD_NEXT, "read");
+	if (is_dev_fd(fd)) {
+		logit("r\n");
+		if (is("rfail")) {
+			errno = EIO;
+			return -1;
+		}
 	}
 	return real(fd, buf, len);
 }

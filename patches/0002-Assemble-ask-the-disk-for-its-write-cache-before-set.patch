@@ -1,0 +1,650 @@
+From b0fd712dfc6e67b2f29ff84a994fd8c9b809b5aa Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 23 Dec 2026 04:11:53 +0900
+Subject: [PATCH 2/4] Assemble: ask the disk for its write cache before setting
+ it
+
+cache_type is sd's copy of the Caching mode page. If the page was
+changed behind sd, for example with sdparm on a SAS disk, the copy is
+stale. With write-cache=off the line then looks applied while the disk
+caches, and sd sends no flushes to it.
+
+Ask the disk as well, and write cache_type where either differs from
+the line. SCSI disks get MODE SENSE. libata answers MODE SENSE from its
+own IDENTIFY data, so a SATA disk gets IDENTIFY DEVICE through ATA
+PASS-THROUGH, after CHECK POWER MODE so that one in standby is not woken.
+A disk that reports itself write-protected is left alone, because sd
+keeps its cache off anyway.
+
+Incremental runs from udev and keeps going by cache_type alone.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Incremental.c       |   6 +-
+ cache.c             | 393 ++++++++++++++++++++++++++++++++++++++++----
+ man/mdadm.conf.5.in |  21 ++-
+ mdadm.c             |   2 +-
+ mdadm.h             |   2 +-
+ tests/06cache       |  12 ++
+ 6 files changed, 401 insertions(+), 35 deletions(-)
+
+diff --git a/Incremental.c b/Incremental.c
+index b0647209..8dba0f32 100644
+--- a/Incremental.c
++++ b/Incremental.c
+@@ -136,7 +136,7 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
+ 				printf("MD_DEVNAME=%s\n", devname);
+ 			rv = Incremental_container(st, devname, c, NULL);
+ 			map_unlock(&map);
+-			cache_rules_flush();
++			cache_rules_flush(true);
+ 			return rv;
+ 		}
+ 
+@@ -671,7 +671,7 @@ out:
+ 	}
+ 	if (array_started)
+ 		wait_for(chosen_name, mdfd);
+-	cache_rules_flush();
++	cache_rules_flush(true);
+ 	if (mdfd >= 0)
+ 		close(mdfd);
+ 	return rv;
+@@ -1480,7 +1480,7 @@ restart:
+ 		close_fd(&mdfd);
+ 	}
+ 	map_free(mapl);
+-	cache_rules_flush();
++	cache_rules_flush(true);
+ 	return rv;
+ }
+ 
+diff --git a/cache.c b/cache.c
+index 7b4b3f15..c4dfe29e 100644
+--- a/cache.c
++++ b/cache.c
+@@ -13,6 +13,9 @@
+ #include <ctype.h>
+ #include <dirent.h>
+ #include <limits.h>
++#include <scsi/scsi.h>
++#include <scsi/sg.h>
++#include <sys/ioctl.h>
+ 
+ /*
+  * CACHE lines set the caches of an array that sit outside
+@@ -640,15 +643,282 @@ static int disk_skips_page8(const char *sysdir)
+ 	return strcmp(proc, "ips") == 0 || strcmp(proc, "sbp2") == 0;
+ }
+ 
++/* The sense key of fixed or descriptor format sense data (SPC-4 4.5). */
++static int sense_key(const unsigned char *sense, int len)
++{
++	if (len < 3)
++		return -1;
++	if ((sense[0] & 0x7e) == 0x70)
++		return sense[2] & 0x0f;
++	if ((sense[0] & 0x7e) == 0x72)
++		return sense[1] & 0x0f;
++	return -1;
++}
++
++#define SENSE_RECOVERED_ERROR	0x01
++#define SENSE_ILLEGAL_REQUEST	0x05
++#define SENSE_UNIT_ATTENTION	0x06
++#define CACHE_SG_UA_TRIES	3
++
++/*
++ * Send @cdb, reading @len bytes into @buf (none if @len is 0).  A UNIT
++ * ATTENTION, as after a reset, is sent again, up to CACHE_SG_UA_TRIES
++ * times; RECOVERED ERROR is a command that completed, and its data is
++ * read.  Return the number of bytes read, or -1 with the sense key in
++ * *@key (-1 if there is none).  The sense data is left in @sense.
++ */
++static int disk_sg(int fd, unsigned char *cdb, int cdb_len,
++		   unsigned char *buf, int len, int *key,
++		   unsigned char *sense, int *slen)
++{
++	sg_io_hdr_t sg;
++	int tries = 0;
++
++	for (;;) {
++		if (len)
++			memset(buf, 0, len);
++		memset(sense, 0, 32);
++		memset(&sg, 0, sizeof(sg));
++		sg.interface_id = 'S';
++		sg.cmd_len = cdb_len;
++		sg.cmdp = cdb;
++		sg.dxfer_direction = len ? SG_DXFER_FROM_DEV : SG_DXFER_NONE;
++		sg.dxferp = len ? buf : NULL;
++		sg.dxfer_len = len;
++		sg.sbp = sense;
++		sg.mx_sb_len = 32;
++		sg.timeout = 30000;
++		*key = -1;
++		*slen = 0;
++		if (ioctl(fd, SG_IO, &sg) < 0)
++			return -1;
++		*slen = sg.sb_len_wr;
++		if (sg.host_status || (sg.driver_status & ~0x08))
++			return -1;
++		if (sg.status)
++			*key = sense_key(sense, sg.sb_len_wr);
++		if (!sg.status || *key == SENSE_RECOVERED_ERROR) {
++			if (sg.resid < 0 || sg.resid > len)
++				return -1;
++			return len - sg.resid;
++		}
++		if (*key != SENSE_UNIT_ATTENTION || ++tries >= CACHE_SG_UA_TRIES)
++			return -1;
++	}
++}
++
++/*
++ * CHECK POWER MODE (ACS-3 7.3) through ATA PASS-THROUGH(16) with CK_COND.
++ * COUNT and LBA are sent holding values the answer cannot have, so that a
++ * translation layer that hands them back unasked can be told.
++ */
++static int disk_check_power(int fd, int *key, unsigned char *sense, int *slen)
++{
++	unsigned char cdb[16] = { 0 };
++
++	cdb[0] = 0x85;		/* ATA PASS-THROUGH(16) */
++	cdb[1] = 3 << 1;	/* Non-data */
++	cdb[2] = 0x20;		/* CK_COND */
++	cdb[6] = 0x5a;
++	cdb[8] = 0xa5;
++	cdb[14] = 0xe5;		/* CHECK POWER MODE */
++	return disk_sg(fd, cdb, sizeof(cdb), NULL, 0, key, sense, slen);
++}
++
++/*
++ * Whether a SATA disk is in Standby: the COUNT field comes back 00h in
++ * Standby (Standby_z) and 01h in EPC's Standby_y (ACS-3 7.3, table 204),
++ * in the ATA Status Return descriptor of descriptor format sense data, or
++ * in fixed format with the additional sense code ATA PASS-THROUGH
++ * INFORMATION AVAILABLE (SAT).  Return 1 in Standby, 0 if not or if that
++ * cannot be told.
++ */
++static int disk_ata_standby(int fd)
++{
++	unsigned char sense[32];
++	unsigned int count, lba;
++	int key, slen;
++
++	if (disk_check_power(fd, &key, sense, &slen) < 0 || key < 0)
++		return 0;
++	if ((sense[0] & 0x7f) == 0x72 && slen >= 22 && sense[7] >= 14 &&
++	    sense[8] == 0x09 && sense[9] >= 12) {
++		count = sense[8 + 5];
++		lba = sense[8 + 7];
++	} else if ((sense[0] & 0x7f) == 0x70 && slen >= 14 && sense[7] >= 6 &&
++		   sense[12] == 0x00 && sense[13] == 0x1d) {
++		count = sense[6];
++		lba = sense[9];
++	} else {
++		return 0;
++	}
++	if (count == 0x5a && lba == 0xa5)
++		return 0;
++	return count == 0x00 || count == 0x01;
++}
++
++/*
++ * The write cache of a SATA disk, from IDENTIFY DEVICE sent through ATA
++ * PASS-THROUGH(16), built as ata_cmd_ioctl() in drivers/ata/libata-scsi.c
++ * builds it.  libata answers MODE SENSE from its own copy of the
++ * IDENTIFY data without asking the disk (ata_msense_caching()), so that
++ * would only read back what sd already has.  Word 85 bit 5 is the
++ * VOLATILE WRITE CACHE ENABLED bit, valid when word 87 bits 15:14 are
++ * 01b (ACS-3 7.12.7.41).  libata puts the look-ahead in DRA and always
++ * reports RCD as 0 (ata_msense_caching()), so RCD is 0 here too.
++ * Return 2 * WCE, -2 if the disk is in Standby and was not asked, or -1.
++ */
++static int disk_ata_cache(int fd)
++{
++	unsigned char cdb[16] = { 0 }, id[512], sense[32];
++	unsigned int w85, w87;
++	int key, slen;
++
++	if (disk_ata_standby(fd))
++		return -2;
++	cdb[0] = 0x85;		/* ATA PASS-THROUGH(16) */
++	cdb[1] = 4 << 1;	/* PIO Data-In */
++	cdb[2] = 0x0e;		/* from the device, count in blocks */
++	cdb[6] = 1;
++	cdb[14] = 0xec;		/* IDENTIFY DEVICE (ACS-3 7.12) */
++	if (disk_sg(fd, cdb, sizeof(cdb), id, sizeof(id), &key, sense,
++		    &slen) != (int)sizeof(id))
++		return -1;
++	w85 = id[2 * 85] | (unsigned int)id[2 * 85 + 1] << 8;
++	w87 = id[2 * 87] | (unsigned int)id[2 * 87 + 1] << 8;
++	if ((w87 & 0xc000) != 0x4000)
++		return -1;
++	return w85 & 0x20 ? 2 : 0;
++}
++
++/*
++ * Whether the disk at @sysdir is a SATA disk, behind libata or behind a SAS
++ * HBA.  libata puts "ATA" in the vendor of the INQUIRY data
++ * (ata_scsiop_inq_std()) and so do HBAs, as SAT asks; some vendor kernels
++ * put the drive's maker there, so a disk under an ata port device
++ * (ata_tport_add()) counts as well.
++ */
++static int disk_is_ata(const char *sysdir)
++{
++	char path[PATH_MAX + 32], dev[PATH_MAX], vendor[16];
++	const char *p;
++
++	snprintf(path, sizeof(path), "%s/device/vendor", sysdir);
++	if (read_line(path, vendor, sizeof(vendor)) == 0 &&
++	    strncmp(vendor, "ATA", 3) == 0)
++		return 1;
++	snprintf(path, sizeof(path), "%s/device", sysdir);
++	if (!realpath(path, dev))
++		return 0;
++	for (p = strstr(dev, "/ata"); p; p = strstr(p + 1, "/ata")) {
++		const char *q = p + 4;
++
++		if (!isdigit((unsigned char)*q))
++			continue;
++		while (isdigit((unsigned char)*q))
++			q++;
++		if (*q == '/')
++			return 1;
++	}
++	return 0;
++}
++
++/*
++ * Ask the disk for its Caching mode page (page 08h) with MODE SENSE, the
++ * way sd_read_cache_type() does.  Return RCD + 2 * WCE from byte 2 of the
++ * page, and in *@wp the WP bit, bit 7 of the DEVICE-SPECIFIC PARAMETER
++ * field of the mode parameter header (SBC-3 6.3.1, table 97), which is
++ * byte 2 of the MODE SENSE(6) header and byte 3 of the MODE SENSE(10)
++ * one (SPC-4, mode parameter header formats; scsi_mode_sense() in
++ * drivers/scsi/scsi_lib.c reads it from there).  Return -1 if the page
++ * cannot be read, -2 if the disk is in Standby and was not asked.
++ *
++ * A SATA disk is asked with IDENTIFY DEVICE instead, see
++ * disk_ata_cache(); it has no WP bit.  Other disks get MODE SENSE(6)
++ * first, which is what sd sends unless the low level driver set
++ * use_10_for_ms; that flag is not in sysfs.  MODE SENSE(10) is sent only
++ * when the disk rejects MODE SENSE(6) with ILLEGAL REQUEST.  Any other
++ * failure ends the try.
++ */
++static int disk_cache_page(const char *sysdir, int *wp)
++{
++	unsigned char buf[64], cdb[10], sense[32];
++	char kname[NAME_MAX + 1];
++	unsigned int hdr, bdl;
++	int fd, ten, key, slen, ret = -1;
++
++	*wp = 0;
++	snprintf(kname, sizeof(kname), "%s", strrchr(sysdir, '/') + 1);
++	fd = open_dev(kname);
++	if (fd < 0)
++		return -1;
++	if (disk_is_ata(sysdir)) {
++		ret = disk_ata_cache(fd);
++		close(fd);
++		return ret;
++	}
++	for (ten = 0; ten < 2; ten++) {
++		int n;
++
++		memset(cdb, 0, sizeof(cdb));
++		cdb[2] = 0x08;
++		if (ten) {
++			cdb[0] = MODE_SENSE_10;
++			cdb[8] = sizeof(buf);
++		} else {
++			cdb[0] = MODE_SENSE;
++			cdb[4] = sizeof(buf);
++		}
++		n = disk_sg(fd, cdb, ten ? 10 : 6, buf, sizeof(buf), &key,
++			    sense, &slen);
++		if (n < 0) {
++			if (key == SENSE_ILLEGAL_REQUEST)
++				continue;
++			break;
++		}
++		if (ten) {
++			hdr = 8;
++			bdl = (unsigned int)buf[6] << 8 | buf[7];
++		} else {
++			hdr = 4;
++			bdl = buf[3];
++		}
++		if (hdr + bdl + 3 > (unsigned int)n ||
++		    (buf[hdr + bdl] & 0x3f) != 0x08)
++			break;
++		*wp = buf[ten ? 3 : 2] & 0x80 ? 1 : 0;
++		ret = (buf[hdr + bdl + 2] & 0x01) |
++		      (buf[hdr + bdl + 2] & 0x04 ? 2 : 0);
++		break;
++	}
++	close(fd);
++	return ret;
++}
++
++/*
++ * Whether the disk is read-only.  sd shows its write_prot through
++ * set_disk_ro(), but so does a disk merely set read-only, so this is only
++ * a hint where the WP bit cannot be read.
++ */
++static int disk_read_only(const char *sysdir)
++{
++	char path[PATH_MAX + 8], ro[8];
++
++	snprintf(path, sizeof(path), "%s/ro", sysdir);
++	return read_line(path, ro, sizeof(ro)) == 0 && strcmp(ro, "1") == 0;
++}
++
+ /* Why a try failed, for the message. */
+ enum cache_fail {
+ 	CACHE_FAIL_READ,	/* cache_type could not be read */
++	CACHE_FAIL_RO,		/* read-only, and nothing may be asked */
+ 	CACHE_FAIL_WRITE,	/* writing cache_type failed */
+ 	CACHE_FAIL_KEPT,	/* written, but read back different */
+ };
+ 
+ static const char * const cache_fail_msg[] = {
+ 	[CACHE_FAIL_READ] = "cannot read cache_type of",
++	[CACHE_FAIL_RO] = "cannot turn on the write cache of read-only",
+ 	[CACHE_FAIL_WRITE] = "failed to set the write cache of",
+ 	[CACHE_FAIL_KEPT] = "the write cache setting did not stay on",
+ };
+@@ -663,58 +933,117 @@ static void cache_failed(const char *member, enum cache_fail why, int err)
+ }
+ 
+ /*
+- * Set the write cache of a disk, seen as @member, to @want through the
+- * cache_type at @path.  Return whether it is on afterwards, as far as is
+- * known.
++ * How a member is handled.
+  *
+- * Writing a type makes sd read the Caching mode page, change WCE, send it
+- * back with MODE SELECT and read the disk again (cache_type_store()), which
+- * on SATA is SET FEATURES and a revalidation through libata error handling,
+- * so it is only written where cache_type differs.
++ * CACHE_UDEV, for mdadm -I in a udev event: write cache_type where it
++ *	differs from the line, and send no command of its own.
++ * CACHE_ASSEMBLE: ask the disk for its Caching mode page, and write where
++ *	it or cache_type differs from the line.
++ *
++ * cache_type is sd's copy of the page.  Writing a type makes sd read the
++ * page, change WCE, send it back with MODE SELECT and read the disk again
++ * (cache_type_store()), which on SATA is SET FEATURES and a revalidation
++ * through libata error handling, so it is only written where something
++ * differs.  The copy can be stale, as when a SAS disk was changed with
++ * sdparm, and for write-cache=off that is the case that loses data: sd then
++ * sends no flushes to a disk that caches.  A write also clears a
++ * "temporary" setting in cache_type, which leaves the disk and sd agreeing
++ * on what the line asks for.
++ */
++enum cache_how { CACHE_UDEV, CACHE_ASSEMBLE };
++
++/*
++ * Set the write cache of the disk at @sysdir, seen as @member, to @want
++ * through the cache_type at @path.  Return whether it is on afterwards, as
++ * far as is known.
+  */
+ static bool cache_disk_set(const char *member, const char *sysdir,
+-			   bool is_part, const char *path, int want)
++			   bool is_part, const char *path, int want,
++			   enum cache_how how)
+ {
+-	int ct, newct, err;
++	const char *kname = strrchr(sysdir, '/') + 1;
++	int ct, newct, err, page = -1, wp = 0;
+ 	char val[80];
++	bool on;
+ 
+ 	ct = cache_type_read(path);
+ 	if (ct < 0) {
+ 		cache_failed(member, CACHE_FAIL_READ, 0);
+ 		return false;
+ 	}
+-	if ((ct >> 1) == want)
+-		return want;
++	on = ct >> 1;
++
++	if (how != CACHE_UDEV)
++		page = disk_cache_page(sysdir, &wp);
++	/* In Standby: not woken. */
++	if (page == -2)
++		return on;
++	/*
++	 * sd keeps the cache of a write-protected disk off whatever it is
++	 * told (sd_read_cache_type()), so its copy is not stale and a write
++	 * cannot take.  Without the page only the ro attribute is there,
++	 * which cannot tell this from a disk merely set read-only.
++	 */
++	if (wp) {
++		if ((ct >> 1) != want)
++			cache_say(1, member,
++				  "%s: the disk is write-protected, and sd keeps its write cache off - left alone",
++				  member + 4);
++		return on;
++	}
++
++	if (page >= 0 && (page >> 1) != (ct >> 1)) {
++		cache_say(0, member,
++			  "%s has its write cache %s, while sd takes it for %s%s",
++			  kname, page >> 1 ? "on" : "off",
++			  ct >> 1 ? "on" : "off",
++			  ct >> 1 ? "" : " and sends no flushes");
++		on |= page >> 1;
++	}
++	if ((ct >> 1) == want && (page < 0 || (page >> 1) == want)) {
++		if (how != CACHE_UDEV && page < 0)
++			cache_say(0, member,
++				  "%s does not return its Caching mode page; whether its write cache is %s cannot be confirmed",
++				  kname, want ? "on" : "off");
++		return on;
++	}
++
++	if (want && page < 0 && disk_read_only(sysdir)) {
++		cache_failed(member, CACHE_FAIL_RO, 0);
++		return on;
++	}
+ 
+ 	if (is_part)
+ 		cache_say(0, member,
+ 			  "%s is a partition; the write cache of %s is shared with all else on that disk",
+-			  member + 4, strrchr(sysdir, '/') + 1);
++			  member + 4, kname);
+ 
+ 	/*
+ 	 * Up to v4.12 cache_type_store() matched a name only when a newline
+ 	 * followed it; the sysfs_match_string() it uses since v4.13 takes it
+ 	 * either way.  It answers EINVAL also when MODE SENSE or MODE SELECT
+ 	 * of the page fails, so that is a failed try like any other.  The
+-	 * read cache bit is kept as it is.
++	 * read cache bit is kept as the disk has it.
+ 	 */
+-	newct = (ct & 1) | want << 1;
++	newct = ((page >= 0 ? page : ct) & 1) | want << 1;
+ 	snprintf(val, sizeof(val), "%s\n", sd_cache_types[newct]);
+ 	err = write_line(path, val) < 0 ? errno : 0;
+ 	if (err) {
+ 		cache_failed(member, CACHE_FAIL_WRITE, err);
+-		return ct >> 1;
++		return on;
+ 	}
+ 	ct = cache_type_read(path);
+-	if (ct != newct)
++	if (ct != newct) {
+ 		cache_failed(member, ct < 0 ? CACHE_FAIL_READ : CACHE_FAIL_KEPT,
+ 			     0);
+-	return ct < 0 ? want : ct >> 1;
++		return on;
++	}
++	return want;
+ }
+ 
+ /* Handle member @d of an array, and return whether its cache is on. */
+ static bool cache_member(struct mdinfo *sra, struct mdinfo *d, int want,
+-			 int verbose)
++			 enum cache_how how, int verbose)
+ {
+ 	char sysdir[PATH_MAX], path[PATH_MAX];
+ 	int is_part;
+@@ -733,7 +1062,7 @@ static bool cache_member(struct mdinfo *sra, struct mdinfo *d, int want,
+ 		return false;
+ 	}
+ 	return cache_disk_set(d->sys_name, sysdir, is_part, path,
+-			      disk_want(sysdir, want));
++			      disk_want(sysdir, want), how);
+ }
+ 
+ /* Say that a parity array without a journal or PPL caches. */
+@@ -758,7 +1087,7 @@ static void cache_hole(const struct cache_array *ca, const struct mdinfo *sra)
+ 
+ /* Apply the lines to array @devnm, or to its member @only if not 0. */
+ static void cache_apply(const char *devname, const char *devnm, dev_t only,
+-			int verbose)
++			enum cache_how how, int verbose)
+ {
+ 	struct mdinfo *sra, *d;
+ 	struct cache_array *ca;
+@@ -782,7 +1111,8 @@ static void cache_apply(const char *devname, const char *devnm, dev_t only,
+ 		cache_read_ahead(ca, read_ahead);
+ 	for (d = sra->devs; write_cache >= 0 && d; d = d->next)
+ 		if (!only || makedev(d->disk.major, d->disk.minor) == only)
+-			any_on |= cache_member(sra, d, write_cache, verbose);
++			any_on |= cache_member(sra, d, write_cache, how,
++					       verbose);
+ 	if (any_on)
+ 		cache_hole(ca, sra);
+ 	sysfs_free(sra);
+@@ -790,11 +1120,12 @@ static void cache_apply(const char *devname, const char *devnm, dev_t only,
+ 
+ /*
+  * Assemble and Incremental hold the map file lock while they start an
+- * array, and a write to cache_type can take as long as the disk takes to
+- * answer.  So the arrays are queued, and handled by cache_rules_flush()
+- * once, after whoever took the lock has dropped it: mdadm --assemble when
+- * it is done with all the arrays, and Incremental on its way out.  The
+- * lines are matched there, when the map file has the array.
++ * array, and the commands sent to disks here can take as long as the
++ * disks take to answer.  So the arrays are queued, and handled by
++ * cache_rules_flush() once, after whoever took the lock has dropped it:
++ * mdadm --assemble when it is done with all the arrays, and Incremental
++ * on its way out.  The lines are matched there, when the map file has the
++ * array.
+  */
+ struct cache_pending {
+ 	struct cache_pending *next;
+@@ -823,8 +1154,11 @@ void cache_rules_apply(const char *devname, const char *devnm, dev_t only,
+ 	*end = cp;
+ }
+ 
+-/* Handle what cache_rules_apply() queued.  Call without the map lock. */
+-void cache_rules_flush(void)
++/*
++ * Handle what cache_rules_apply() queued.  Call without the map lock.
++ * @udev is for mdadm -I, which runs in a udev event: see CACHE_UDEV.
++ */
++void cache_rules_flush(bool udev)
+ {
+ 	struct cache_pending *cp;
+ 
+@@ -833,7 +1167,8 @@ void cache_rules_flush(void)
+ 	map_read_existing(&cache_map);
+ 	while ((cp = cache_pending) != NULL) {
+ 		cache_pending = cp->next;
+-		cache_apply(cp->devname, cp->devnm, cp->only, cp->verbose);
++		cache_apply(cp->devname, cp->devnm, cp->only,
++			    udev ? CACHE_UDEV : CACHE_ASSEMBLE, cp->verbose);
+ 		free(cp->devname);
+ 		free(cp);
+ 	}
+diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
+index dea2e9fd..c1e3a7ea 100644
+--- a/man/mdadm.conf.5.in
++++ b/man/mdadm.conf.5.in
+@@ -640,9 +640,28 @@ setting also applies to everything else on that disk.  When a disk holds
+ members of several arrays and their lines disagree, the cache is turned
+ off.
+ 
+-The value is written only where
++The value is written only where the disk or
+ .I cache_type
+ differs from it.
++.I cache_type
++is the disk driver's copy of the setting and can be stale, as when a SAS
++disk was changed with
++.IR sdparm ;
++with
++.B write\-cache=off
++the driver then sends no flushes to a disk that caches.  So
++.I mdadm \-\-assemble
++asks the disk itself: a SATA disk with IDENTIFY DEVICE after CHECK POWER
++MODE, so that one in standby is not woken, and any other with MODE SENSE.  A disk that cannot answer is only written where
++.I cache_type
++differs.
++.I mdadm \-\-incremental
++runs from udev and goes by
++.I cache_type
++alone.
++
++The driver keeps the write cache off on a disk that reports itself
++write\-protected; such a disk is left alone.
+ 
+ With the cache on, a RAID4, RAID5 or
+ RAID6 array that has neither a journal nor PPL gets a warning, as only
+diff --git a/mdadm.c b/mdadm.c
+index 13461823..6117b39e 100644
+--- a/mdadm.c
++++ b/mdadm.c
+@@ -1526,7 +1526,7 @@ int main(int argc, char *argv[])
+ 		 * Starting a member array of a container leaves it held
+ 		 * until mdadm exits.
+ 		 */
+-		cache_rules_flush();
++		cache_rules_flush(false);
+ 		break;
+ 	case BUILD:
+ 		if (c.delay == 0)
+diff --git a/mdadm.h b/mdadm.h
+index db28508d..ef279c3f 100644
+--- a/mdadm.h
++++ b/mdadm.h
+@@ -1430,7 +1430,7 @@ extern void sysfsline(char *line);
+ extern void cacheline(char *line);
+ extern void cache_rules_apply(const char *devname, const char *devnm,
+ 			      dev_t only, int verbose);
+-extern void cache_rules_flush(void);
++extern void cache_rules_flush(bool udev);
+ 
+ #if __GNUC__ < 3
+ struct stat64;
+diff --git a/tests/06cache b/tests/06cache
+index 09da5b0f..62e085e8 100644
+--- a/tests/06cache
++++ b/tests/06cache
+@@ -103,6 +103,18 @@ t=$(cache_type $1)
+ [ "$t" = "write back" ] || die "$1 kept its temporary setting: '$t'"
+ mdadm -S $md0
+ 
++# sd's copy can be stale: here it has the caches off while the disks have
++# them on.  Assembly asks the disks and says so.  scsi_debug keeps one
++# Caching page for all its disks, so setting the first one sets them all.
++echo "write back" > /sys/block/$1/device/scsi_disk/*/cache_type
++set_all "temporary write through"
++echo "CACHE uuid=$uuid write-cache=off" > $conf
++mdadm -A $md0 --config=$conf $s0 $s1 $s2 $s3 2> $targetdir/stderr
++grep -q "has its write cache on, while sd takes it for off" $targetdir/stderr ||
++	die "no word on the stale cache_type"
++expect_all "write through"
++mdadm -S $md0
++
+ # A line for another array changes nothing.
+ set_all "write through"
+ echo "CACHE uuid=00000000:11111111:22222222:33333333 write-cache=on" > $conf
+-- 
+2.54.0 (Apple Git-157)
+

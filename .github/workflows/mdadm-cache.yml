@@ -1,7 +1,5 @@
 name: mdadm-cache
 on:
-  push:
-    branches: [mdadm-cache-ci]
   workflow_dispatch:
 concurrency:
   group: mcache-${{ github.ref }}
@@ -9,7 +7,7 @@ concurrency:
 jobs:
   all:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@v4
         with: { path: ci }
@@ -23,21 +21,21 @@ jobs:
           git clone -q https://github.com/md-raid-utilities/mdadm.git base
           git -C base checkout -q 5848962
           cp -a base fix
-          cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -3
+          cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -5
       - name: checkpatch
         run: |
           u=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts
           for f in checkpatch.pl spelling.txt const_structs.checkpatch; do curl -sSfL -o $f "$u/$f?h=v6.12"; done
           for p in ci/patches/*.patch; do echo "== $p"; perl checkpatch.pl --no-tree --strict --show-types $p || true; done
       - name: strict-warnings
-        run: sh ci/ci/mdadm-strict-warnings.sh base fix config.c mdmonitor.c sysfs.c Assemble.c Incremental.c
+        run: sh ci/ci/mdadm-strict-warnings.sh base fix cache.c config.c mdmonitor.c mapfile.c mdadm.c Assemble.c Incremental.c
       - name: sparse-cppcheck
         run: |
           # Every .c the patch touches, in the base and after it.  Full
           # output is logged, headers included; a finding is keyed by file
           # and message without line numbers, and one that is not in the
           # base fails the step.
-          files="sysfs.c config.c mdmonitor.c mdadm.c Assemble.c Incremental.c"
+          files="cache.c config.c mdmonitor.c mapfile.c mdadm.c Assemble.c Incremental.c"
           for t in base fix; do
             cd $GITHUB_WORKSPACE/$t
             for f in $files; do
@@ -80,19 +78,25 @@ jobs:
           path: out/
       - name: test-06cache
         run: |
+          # each patch on its own: builds, and passes the test as it is there
           sudo modprobe raid456; modinfo scsi_debug | head -3
-          systemctl is-active multipathd udisks2 || true
           sudo systemctl stop multipathd.socket multipathd udisks2 2>/dev/null || true
-          d=$PWD/inst
-          sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
-          sudo mkdir -p /mnt/t
-          cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
-          set +e
-          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=06cache,00confnames,03assem-incr --save-logs --logdir=/mnt/t/logs; rc=$?
-          sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -80 "$1"' _ {} \; 2>/dev/null
-          echo "--- 06cache read cache step"; grep -E "no read|read_ahead|rmmod" /mnt/t/logs/06cache.log | tail -20
-          grep -q SKIPPING /mnt/t/logs/06cache.log && { echo "test was skipped"; exit 1; }
-          exit $rc
+          sudo mkdir -p /mnt/t; bad=
+          n=$(ls ci/patches/*.patch | wc -l)
+          for i in $(seq $n); do
+            t=step$i; d=$PWD/inst$i
+            git clone -q fix $t && git -C $t checkout -q HEAD~$((n - i))
+            echo "== $(git -C $t log -1 --format=%s)"
+            make -C $t -j4 BINDIR=/usr/sbin all >/dev/null || { bad="$bad $t-build"; continue; }
+            sudo make -C $t BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
+            sudo rm -rf /mnt/t/logs
+            sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' $t/test
+            (cd $t && sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=06cache,00confnames,03assem-incr --save-logs --logdir=/mnt/t/logs) ||
+              { bad="$bad $t"; sudo tail -80 /mnt/t/logs/06cache.log; }
+            sudo grep SKIPPING /mnt/t/logs/06cache.log && bad="$bad $t-skipped"
+          done
+          echo "failed:$bad"
+          [ -z "$bad" ]
       - name: test-cache-fake-ata
         if: always()
         run: |
@@ -108,26 +112,5 @@ jobs:
       - name: mutations
         if: always()
         run: |
-          # each fix taken out again must fail the section that tests it
-          bad=
-          m() {
-            name=$1 sec=$2; shift 2
-            rm -rf mut && cp -a fix mut
-            cp mut/sysfs.c mut/sysfs.c.orig
-            for e in "$@"; do sed -i "$e" mut/sysfs.c; done
-            if cmp -s mut/sysfs.c mut/sysfs.c.orig; then echo "$name: sed changed nothing"; bad="$bad $name"; return; fi
-            diff -u mut/sysfs.c.orig mut/sysfs.c | head -30
-            make -C mut -j4 mdadm >/dev/null 2>&1 || { echo "$name: build failed"; bad="$bad $name"; return; }
-            if sudo env ONLY=$sec timeout 300 bash ci/tools/cache-fake-ata.sh $PWD/mut/mdadm $PWD/cache-fake-ata.so > mut-$name.log 2>&1; then
-              echo "$name: $sec still passes"; bad="$bad $name"
-            else
-              echo "$name: $sec fails as it should: $(grep FAIL mut-$name.log)"
-            fi
-            sudo rmmod scsi_debug 2>/dev/null || true
-          }
-          m faulty badblock 's/return strstr(state, "faulty") && !strstr(state, "in_sync");/return strstr(state, "faulty") != NULL;/' 's/ \&\& known \&\& !insync;/ \&\& known \&\& (!insync || 1);/'
-          m turn turn 's/turn ? CACHE_HOLD_TURN ://'
-          m held raid5lost 's/cache_note_daily("held", d->sys_name, \&own))/0)/'
-          m probe probe 's/if (cn->tries >= CACHE_TRIES \&\& now < cn->next_try) {/if (0) {/'
-          echo "failed:$bad"
-          [ -z "$bad" ]
+          cp ci/tools/cache-fake-ata.sh .
+          bash ci/ci/cache-mutations.sh fix cache-fake-ata.sh cache-fake-ata.so

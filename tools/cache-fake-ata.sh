@@ -6,12 +6,13 @@
 # on arrays with and without redundancy.
 # Run as root: $1 = mdadm, $2 = shim.  ONLY="name ..." runs those
 # sections alone (to show a section fails when its fix is taken out).
-SECTIONS="ata standby standby_y standbyfixed w87 short ua3 nopage ua recovered join slots raid1lost raid4lost raid5lost raid6one raid6lost raid10lost held resync recover reshape frozen others container wp wake resume kept refuse back probe readahead faulty journal badblock turn ctime"
+SECTIONS="ata standby standby_y standbyfixed w87 short ua3 nopage ua recovered join slots raid1lost raid4lost raid5lost raid6one raid6lost raid10lost held resync recover reshape frozen others container wp wake resume kept refuse back probe readahead faulty journal badblock turn failturn twoarrays joinwait joinstandby joinearly event mute gone eh once lastwins noread rfail"
 [ "$1" = --list ] && { echo $SECTIONS; exit 0; }
 mdadm=$1 shim=$2 w=$(mktemp -d)
 mpid=
 speed=$(cat /proc/sys/dev/raid/speed_limit_max)
 cleanup() {
+	udevadm control --start-exec-queue
 	[ -n "$mpid" ] && kill $mpid 2>/dev/null && wait $mpid 2>/dev/null
 	mpid=
 	echo $speed > /proc/sys/dev/raid/speed_limit_max
@@ -21,10 +22,17 @@ cleanup() {
 	done
 	udevadm settle
 }
+# udev may still hold a disk just let go of
+unload() {
+	for i in $(seq 10); do rmmod scsi_debug 2>/dev/null && return; sleep 1; done
+	echo "scsi_debug is still in use"; return 1
+}
 fail() {
 	echo "FAIL [$cur]: $*"
 	tail -n 30 $w/err $w/log $w/events 2>/dev/null
-	cleanup; rmmod scsi_debug 2>/dev/null; exit 1
+	cleanup
+	$mdadm -S /dev/md9; $mdadm -S /dev/md10; $mdadm -Ss 2>/dev/null
+	udevadm settle; unload; exit 1
 }
 [ -d /sys/module/scsi_debug ] && { echo "scsi_debug is already loaded"; exit 1; }
 modprobe raid456
@@ -89,7 +97,16 @@ mon() {
 	mpid=$!
 	sleep 3
 }
-advance() { echo $(( $(cat $w/clock) + $1 )) > $w/clock; sleep 3; }
+bump() { echo $(( $(cat $w/clock) + $1 )) > $w/clock; sleep 2; }
+# advance <seconds>: and then past two waits for the disk written last
+advance() { bump $1; bump 6; bump 6; }
+# (the monitor waits 5 s by a clock of whole seconds)
+# wt: when each write was made, in order; gap <min>: no two closer
+wt() { grep '^w ' $w/log | awk '{print $3}'; }
+gap() {
+	wt | awk -v m=$1 'NR > 1 && $1 - p < m { bad = 1 } { p = $1 } END { exit bad }' ||
+		{ grep '^w ' $w/log; fail "two writes closer than $1 s"; }
+}
 # nw <disk>: writes to its cache_type so far
 nw() { grep -c "^w $(hctl $1) " $w/log 2>/dev/null || true; }
 n1a() { grep -c '^1a' $w/log 2>/dev/null || true; }
@@ -273,7 +290,14 @@ for what in resync recover reshape frozen; do
 		reshape)
 			mk 5 3 --assume-clean /dev/$a /dev/$b /dev/$c
 			$mdadm /dev/md9 --add /dev/$d
-			$mdadm --grow /dev/md9 -n4 ||
+			# busy while md looks at the spare just added
+			for i in 1 2 3 4 5; do
+				$mdadm --grow /dev/md9 -n4
+				[ "$(cat /sys/block/md9/md/sync_action)" = reshape ] &&
+					break
+				sleep 1
+			done
+			[ "$(cat /sys/block/md9/md/sync_action)" = reshape ] ||
 				fail "grow" ;;
 		esac
 		sleep 1
@@ -341,7 +365,10 @@ if sec container; then
 	$mdadm -CR /dev/md/vol -l1 -n2 --assume-clean /dev/$a /dev/$b ||
 		[ -e /dev/md/vol ] || fail "imsm volume"
 	udevadm settle
-	uuid=$($mdadm -D --export /dev/md/vol | sed -n 's/^MD_UUID=//p')
+	# the superblock's: --create leaves another in the map file
+	uuid=$($mdadm -Es /dev/$a | sed -n 's/^ARRAY.*container=.*UUID=//p')
+	[ -n "$uuid" ] || fail "no uuid for the volume"
+	echo "volume $uuid, map: $(grep ^md126 /run/mdadm/map)"
 	echo "CACHE uuid=$uuid write-cache=off" > $w/c
 	mon ""
 	setct $a "write back"
@@ -502,6 +529,7 @@ if sec badblock; then
 	$mdadm /dev/md9 --fail /dev/$c --remove /dev/$c
 	setct $a "write back"
 	sleep 2
+	n=$(n1a)
 	echo "4096 8" > /sys/block/md9/md/dev-$a/unacknowledged_bad_blocks ||
 		fail "no unacknowledged bad blocks"
 	st=$(cat /sys/block/md9/md/dev-$a/state)
@@ -511,34 +539,289 @@ if sec badblock; then
 	echo "state after: $(cat /sys/block/md9/md/dev-$a/state)"
 	sleep 4
 	[ "$(nw $a)" = 0 ] || fail "wrote to $a after its bad blocks were recorded"
+	[ "$(n1a)" = $n ] || fail "$a was taken for a new member"
 fi
 
 if sec turn; then
 	# one disk of an array a pass
 	mk 1 2 --assume-clean /dev/$a /dev/$b
-	# --oneshot makes its passes a second apart
+	# --oneshot comes back for the second
 	setct $a "write back"; setct $b "write back"
 	once ""
 	[ "$(ct $a)" = "write through" ] && [ "$(ct $b)" = "write through" ] ||
 		fail "not both written: $(ct $a), $(ct $b)"
-	set -- $(grep '^w ' $w/log | awk '{print $3}')
-	[ $# = 2 ] || fail "$# writes"
-	awk -v x=$1 -v y=$2 'BEGIN { exit !(y - x >= 0.9) }' ||
-		fail "both written in one pass ($1, $2)"
+	[ "$(wt | wc -l)" = 2 ] || fail "$(wt | wc -l) writes"
+	gap 3.9
 fi
 
-if sec ctime; then
-	# the md directory's ctime is not when the array was made
+if sec failturn; then
+	# a write that fails counts as one: the next disk waits all the same
+	mk 1 3 --assume-clean /dev/$a /dev/$b /dev/$c
+	mon wfail
+	for x in $a $b $c; do setct $x "write back"; done
+	: > $w/log
+	bump 600; sleep 14
+	[ "$(nw $a)" -ge 1 ] || fail "$a was not tried"
+	[ "$(ct $b)" = "write through" ] && [ "$(ct $c)" = "write through" ] ||
+		fail "the others were not set: $(ct $b), $(ct $c)"
+	gap 3.9
+fi
+
+# pair: md9 and md10 on the first and second partitions of $a and $b,
+# a line for each
+pair() {
+	for x in $a $b; do
+		$mdadm --zero-superblock /dev/$x 2>/dev/null
+		wipefs -qa /dev/$x
+		printf 'label: gpt\n,60M\n,60M\n' | sfdisk -q /dev/$x ||
+			fail "sfdisk $x"
+	done
+	udevadm settle
+	$mdadm -CR /dev/md9 -l1 -n2 --assume-clean --metadata=1.2 \
+		/dev/${a}1 /dev/${b}1 || fail md9
+	$mdadm -CR /dev/md10 -l1 -n2 --assume-clean --metadata=1.2 \
+		/dev/${b}2 /dev/${a}2 || fail md10
+	: > $w/c
+	for x in md9 md10; do
+		uuid=$($mdadm -D --export /dev/$x | sed -n 's/^MD_UUID=//p')
+		echo "CACHE uuid=$uuid write-cache=off" >> $w/c
+	done
+	for x in $a $b $c $d; do setct $x "write through"; done
+}
+unpair() {
+	$mdadm -S /dev/md10; $mdadm -S /dev/md9
+	for x in $a $b; do wipefs -qa /dev/${x}1 /dev/${x}2; wipefs -qa /dev/$x; done
+	udevadm settle
+}
+
+if sec twoarrays; then
+	# two arrays on the same disks take one turn between them
+	pair
+	mon ""
+	setct $a "write back"; setct $b "write back"
+	: > $w/log
+	bump 600; sleep 9
+	[ "$(ct $a)" = "write through" ] && [ "$(ct $b)" = "write through" ] ||
+		fail "not both set: $(ct $a), $(ct $b)"
+	gap 3.9
+	[ "$(nw $a)" = 1 ] && [ "$(nw $b)" = 1 ] ||
+		fail "$(nw $a) and $(nw $b) writes"
+	cleanup; unpair
+fi
+
+if sec joinwait; then
+	# of two members that join at once the second waits for its turn,
+	# and gets it while they are being rebuilt
+	mk 1 3 --assume-clean /dev/$a /dev/$b /dev/$c
+	mon ""
+	$mdadm /dev/md9 --fail /dev/$b --fail /dev/$c
+	$mdadm /dev/md9 --remove /dev/$b --remove /dev/$c || fail remove
+	$mdadm --zero-superblock /dev/$b /dev/$c
+	slow; sleep 3
+	setct $b "write back"; setct $c "write back"
+	: > $w/log
+	kill -STOP $mpid		# so that one pass finds both
+	$mdadm /dev/md9 --add /dev/$b --add /dev/$c || fail add
+	kill -CONT $mpid
+	sleep 11
+	grep -q recover /sys/block/md9/md/sync_action || fail "not recovering"
+	[ "$(ct $b)" = "write through" ] && [ "$(ct $c)" = "write through" ] ||
+		fail "members being rebuilt are '$(ct $b)' and '$(ct $c)'"
+	gap 3.9
+fi
+
+if sec joinstandby; then
+	# a member that joins in standby is set once it is awake, still
+	# being rebuilt
 	mk 1 2 --assume-clean /dev/$a /dev/$b
-	t1=$(stat -c %Z /sys/block/md9/md)
+	export CACHE_FAKE_W85=0020
+	dev=$b mon standby
+	$mdadm /dev/md9 --fail /dev/$b --remove /dev/$b || fail remove
+	$mdadm --zero-superblock /dev/$b
+	slow; sleep 3
+	setct $b "write back"
+	$mdadm /dev/md9 --add /dev/$b || fail add
+	sleep 3
+	[ "$(ct $b)" = "write back" ] || fail "written in standby"
+	echo ata > $w/mode
+	sleep 3
+	grep -q recover /sys/block/md9/md/sync_action || fail "not recovering"
+	[ "$(ct $b)" = "write through" ] || fail "'$(ct $b)' once awake"
+	unset CACHE_FAKE_W85
+fi
+
+if sec joinearly; then
+	# a member being rebuilt when the monitor starts is set, the one the
+	# array lives on is not
+	mk 1 2 --assume-clean /dev/$a /dev/$b
+	$mdadm /dev/md9 --fail /dev/$b --remove /dev/$b
+	$mdadm --zero-superblock /dev/$b
+	slow
+	$mdadm /dev/md9 --add /dev/$b || fail add
+	setct $b "write back"
+	mon ""
+	sleep 3
+	grep -q recover /sys/block/md9/md/sync_action || fail "not recovering"
+	[ "$(ct $b)" = "write through" ] || fail "$b is '$(ct $b)'"
+	[ "$(nw $a)" = 0 ] || fail "wrote to $a"
+fi
+
+if sec event; then
+	# passes that md's events bring on do not shorten the wait
+	mk 1 3 --assume-clean /dev/$a /dev/$b /dev/$c
+	mon ""
+	for x in $a $b $c; do setct $x "write back"; done
+	: > $w/log
+	echo 600 > $w/clock
+	for i in $(seq 60); do
+		echo check > /sys/block/md9/md/sync_action
+		sleep 0.1
+		echo idle > /sys/block/md9/md/sync_action
+		sleep 0.15
+	done
 	sleep 2
-	sync; echo 2 > /proc/sys/vm/drop_caches
-	t2=$(stat -c %Z /sys/block/md9/md)
-	echo "md9/md ctime before $t1, after drop_caches $t2"
-	[ "$t1" != "$t2" ] || echo "ctime unchanged by drop_caches here"
+	for x in $a $b $c; do
+		[ "$(ct $x)" = "write through" ] || fail "$x is '$(ct $x)'"
+	done
+	gap 3.9
+fi
+
+if sec mute; then
+	# a disk that does not answer after its write keeps the others from
+	# being written; they are once it does
+	mk 1 3 --assume-clean /dev/$a /dev/$b /dev/$c
+	mon ""
+	for x in $a $b $c; do setct $x "write back"; done
+	: > $w/log
+	echo wmute > $w/mode
+	bump 600; bump 6; bump 6; bump 6
+	[ "$(nw $a)" = 1 ] || fail "$(nw $a) writes to $a"
+	n=$(wt | wc -l)
+	[ "$(grep '^w ' $w/log | tail -1 | awk '{print $2}')" = "$(hctl $a)" ] ||
+		fail "another disk was written after $a went mute"
+	grep -q "$a does not answer after" $w/err || fail "no word on $a"
+	echo > $w/mode
+	for x in $b $c; do setct $x "write back"; done
+	bump 600; bump 6; bump 600; bump 6; bump 6
+	[ "$(ct $b)" = "write through" ] && [ "$(ct $c)" = "write through" ] ||
+		fail "not set once $a answers: $(ct $b), $(ct $c)"
+fi
+
+if sec gone; then
+	# md keeps a member whose disk is gone until its next I/O; the
+	# other one is not written meanwhile
+	mk 1 2 --assume-clean /dev/$a /dev/$b
+	mon ""
+	udevadm control --stop-exec-queue	# its rules run mdadm -If
+	echo 1 > /sys/block/$b/device/delete
+	sleep 1
+	[ "$(cat /sys/block/md9/md/degraded)" = 0 ] ||
+		fail "md knows of it, nothing to test"
+	setct $a "write back"
+	: > $w/log
+	advance 600
+	[ "$(nw $a)" = 0 ] || fail "wrote to $a with $b gone"
+	grep -q "no redundancy left" $w/err || fail "no word on it"
+	udevadm control --start-exec-queue
+	cleanup; unload || exit 1
+	modprobe scsi_debug add_host=4 per_host_store=1 dev_size_mb=128
+	udevadm settle
+	set -- $(for h in /sys/bus/pseudo/drivers/scsi_debug/adapter*/host*/target*/*/block/*; do basename $h; done)
+	a=$1 b=$2 c=$3 d=$4
+fi
+
+if sec eh; then
+	# while the host is in error handling the disk is not asked and no
+	# other is written
+	mk 1 3 --assume-clean /dev/$a /dev/$b /dev/$c
+	mon ""
+	for x in $a $b $c; do setct $x "write back"; done
+	: > $w/log
+	echo eh > $w/mode
+	bump 600; bump 10; bump 10
+	[ "$(wt | wc -l)" = 1 ] || fail "$(wt | wc -l) writes in error handling"
+	echo > $w/mode
+	bump 6; bump 6; bump 6
+	for x in $a $b $c; do
+		[ "$(ct $x)" = "write through" ] || fail "$x is '$(ct $x)'"
+	done
+fi
+
+if sec once; then
+	# --oneshot ends, and writes each disk once, whatever they do
+	pair
+	# with md9 in the file the monitor finds md10 one pass later
+	echo "ARRAY /dev/md9 UUID=$(sed -n '1s/.*uuid=\([^ ]*\).*/\1/p' $w/c)" > $w/array
+	cp $w/c $w/lines
+	for m in wfail wnoop wmute; do
+		cp $w/lines $w/c
+		[ $m = wfail ] && cat $w/array >> $w/c
+		setct $a "write back"; setct $b "write back"
+		once $m & p=$!
+		for i in $(seq 40); do kill -0 $p 2>/dev/null || break; sleep 1; done
+		kill -0 $p 2>/dev/null && { pkill -P $p; fail "--oneshot still runs with $m"; }
+		[ "$(nw $a)" -le 1 ] && [ "$(nw $b)" -le 1 ] ||
+			fail "$m: $(nw $a) and $(nw $b) writes"
+	done
+	cleanup; unpair
+fi
+
+if sec lastwins; then
+	# assembly and the monitor go by the same line, also when a name is
+	# only a link that udev makes
+	mk 1 2 --assume-clean /dev/$a /dev/$b
+	mkdir -p /run/udev/rules.d
+	echo 'KERNEL=="md9", SYMLINK+="md/alias"' > /run/udev/rules.d/99-cachetest.rules
+	udevadm control --reload
+	for n in alias nine; do
+		$mdadm -S /dev/md9; udevadm settle
+		printf 'CACHE uuid=%s write-cache=off\nCACHE name=/dev/md/%s write-cache=on\n' \
+			$uuid $n > $w/c
+		for x in $a $b; do setct $x "write back"; done
+		dv=/dev/md9; [ $n = nine ] && dv=/dev/md/nine
+		udevadm control --stop-exec-queue	# the link comes late
+		$mdadm -A $dv --config=$w/c /dev/$a /dev/$b || fail assemble
+		udevadm control --start-exec-queue
+		udevadm settle
+		t=$(ct $a)
+		once ""
+		[ "$(ct $a)" = "$t" ] || fail "$n: '$t' by assembly, '$(ct $a)' by the monitor"
+		[ $n = alias ] || [ "$t" = "write back" ] ||
+			fail "the last line did not win: '$t'"
+		$mdadm -S /dev/md/nine 2>/dev/null
+	done
+	rm -f /run/udev/rules.d/99-cachetest.rules; udevadm control --reload
+fi
+
+# reads: how often the disk's data was read
+reads() { grep -c '^r' $w/log 2>/dev/null || true; }
+if sec noread; then
+	# lines that go by name do not have superblocks read, also for an
+	# array the map file does not know
+	mk 1 2 --assume-clean /dev/$a /dev/$b
+	echo "CACHE name=/dev/md/other write-cache=off" > $w/c
+	sed -i '/^md9 /d' /run/mdadm/map
+	: > $w/log
+	mon ""
+	sleep 3
+	[ "$(reads)" = 0 ] || fail "$(reads) reads for lines by name"
+fi
+
+if sec rfail; then
+	# a superblock that cannot be read is not read again every pass
+	mk 1 2 --assume-clean /dev/$a /dev/$b
+	$mdadm /dev/md9 --fail /dev/$b --remove /dev/$b
+	sed -i '/^md9 /d' /run/mdadm/map
+	mon rfail
+	n=$(reads)
+	[ "$n" -gt 0 ] || fail "the superblock was not read at all"
+	sleep 5
+	[ "$(reads)" = "$n" ] || fail "read again: $n, then $(reads)"
+	bump 600
+	[ "$(reads)" -gt "$n" ] || fail "not read again after ten minutes"
 fi
 
 cleanup
-rmmod scsi_debug
+unload || exit 1
 echo "PASS:$ran"
 exit 0

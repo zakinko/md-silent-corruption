@@ -1,0 +1,339 @@
+From e1a16d0fcb349be6289aa508df3cd8e1c4a402e7 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 23 Dec 2026 04:11:53 +0900
+Subject: [PATCH 4/4] Monitor: check the write caches of all members every ten
+ minutes
+
+The write cache of a member can be changed after it was set, for example
+with sdparm. Look at all members every ten minutes and set those that
+differ from the line, with the same limits as for a new member.
+
+A disk that refuses the setting or cannot be asked is tried at three
+checks and then once a day. Each try sends commands that may run into a
+timeout and start error handling.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ cache.c             | 121 ++++++++++++++++++++++++++++++++++++--------
+ man/mdadm.conf.5.in |  10 ++--
+ 2 files changed, 106 insertions(+), 25 deletions(-)
+
+diff --git a/cache.c b/cache.c
+index 1f3ee7c8..2c97da82 100644
+--- a/cache.c
++++ b/cache.c
+@@ -308,14 +308,18 @@ enum cache_said {
+ 
+ /* Said of a disk at most once a day. */
+ enum cache_daily {
++	CACHE_DAILY_FAILED,
+ 	CACHE_DAILY_STALE,	/* the disk and sd's copy differ */
+ 	CACHE_DAILY_HELD,	/* not set for want of redundancy */
+ 	CACHE_DAILY_TEMP,	/* sd could not be told that it caches */
++	CACHE_DAILY_BACK,	/* changed back */
+ 	CACHE_DAILY
+ };
+ 
+-/* How often Monitor asks again what gave no answer. */
++/* How often Monitor asks the disks, and tries again what failed. */
+ #define CACHE_CHECK_SECS	600
++/* Tries at the checks after which a disk is tried once a day. */
++#define CACHE_TRIES		3
+ #define CACHE_DAY_SECS		(24 * 60 * 60)
+ /* Nothing is sent for this long after the host resumes from a suspend. */
+ #define CACHE_RESUME_SECS	30
+@@ -370,7 +374,14 @@ struct cache_disk {
+ 	struct cache_member *members;
+ 	unsigned int pass;	/* last pass it was there */
+ 	unsigned int handled;	/* pass it was handled in, 0 if not yet */
++	time_t check_at;	/* next check, 0 when a member is new */
+ 	bool on;		/* the cache is on, as far as is known */
++	int set;		/* what was written and stayed, or -1 */
++	int tries;		/* writes that failed in a row */
++	time_t try_at;		/* next try once tries is CACHE_TRIES */
++	int mute;		/* failures in a row to read the page */
++	time_t ask_at;		/* next try once mute is CACHE_TRIES */
++	bool wp;		/* write protection was seen */
+ 	unsigned int said;	/* CACHE_SAID_* */
+ 	time_t said_at[CACHE_DAILY];	/* said at most once a day */
+ };
+@@ -404,7 +415,7 @@ static struct map_ent *cache_map;
+ 
+ /*
+  * How CACHE reports.  Assemble and Incremental write to stderr and run
+- * once; Monitor turns the reports into events.
++ * once; Monitor turns the reports into events and tries again.
+  */
+ static cache_report_fn cache_reporter;
+ static bool cache_oneshot = true;
+@@ -1353,6 +1364,7 @@ static struct cache_disk *cache_disk_seen(const struct cache_array *ca,
+ 	if (!cd->kname[0]) {
+ 		snprintf(cd->kname, sizeof(cd->kname), "%s", kname);
+ 		snprintf(cd->wwid, sizeof(cd->wwid), "%s", wwid);
++		cd->set = -1;
+ 	}
+ 	cd->pass = cache_pass;
+ 
+@@ -1373,8 +1385,13 @@ static struct cache_disk *cache_disk_seen(const struct cache_array *ca,
+ 	 */
+ 	if ((cm->pass + 1 < cache_pass ||
+ 	     memcmp(cm->mapped, ca->mapped, sizeof(cm->mapped)) != 0) &&
+-	    cd->handled != cache_pass && !(cache_oneshot && cd->handled))
++	    cd->handled != cache_pass && !(cache_oneshot && cd->handled)) {
+ 		cd->handled = 0;
++		cd->check_at = 0;
++		cd->tries = 0;
++		cd->mute = 0;
++		cd->set = -1;
++	}
+ 	memcpy(cm->mapped, ca->mapped, sizeof(cm->mapped));
+ 	cm->pass = cache_pass;
+ 	return cd;
+@@ -1395,13 +1412,51 @@ static const char * const cache_fail_msg[] = {
+ 	[CACHE_FAIL_KEPT] = "the write cache setting did not stay on",
+ };
+ 
+-static void cache_failed(const char *member, enum cache_fail why, int err)
++/*
++ * A try that failed: count it, and say so the first time, at most once a
++ * day, and when giving up.
++ */
++static void cache_failed(struct cache_disk *cd, const char *member,
++			 enum cache_fail why, int err)
+ {
+ 	char how[64] = "";
+ 
+ 	if (err)
+ 		snprintf(how, sizeof(how), " (%s)", strerror(err));
+-	cache_say(1, member, "%s %s%s", cache_fail_msg[why], member + 4, how);
++	/* A write that failed is not the disk changing it back. */
++	cd->set = -1;
++	cd->tries++;
++	if (cd->tries >= CACHE_TRIES)
++		cd->try_at = cache_pass_now + CACHE_DAY_SECS;
++	if (cd->tries == CACHE_TRIES)
++		cache_say(1, member,
++			  "%s %s%s; %d tries failed, trying once a day",
++			  cache_fail_msg[why], member + 4, how, cd->tries);
++	else if (cd->tries == 1 && cache_daily(cd, CACHE_DAILY_FAILED))
++		cache_say(1, member, "%s %s%s%s", cache_fail_msg[why],
++			  member + 4, how,
++			  cache_oneshot ? "" : "; will try again");
++}
++
++/*
++ * The Caching mode page of @cd, as disk_cache_page() has it.  A disk that
++ * does not answer may hold the monitor for the command timeout and set off
++ * error handling each time, so after CACHE_TRIES failures in a row it is
++ * asked once a day.
++ */
++static int cache_disk_ask(struct cache_disk *cd, const char *sysdir, int *wp)
++{
++	int page;
++
++	*wp = 0;
++	if (cd->mute >= CACHE_TRIES && cache_pass_now < cd->ask_at)
++		return -1;
++	page = disk_cache_page(sysdir, wp);
++	if (page >= 0)
++		cd->mute = 0;
++	else if (page == -1 && ++cd->mute >= CACHE_TRIES)
++		cd->ask_at = cache_pass_now + CACHE_DAY_SECS;
++	return page;
+ }
+ 
+ /*
+@@ -1428,29 +1483,32 @@ enum cache_how { CACHE_UDEV, CACHE_ASSEMBLE, CACHE_MONITOR };
+ 
+ /*
+  * Set the write cache of @cd, seen as @member, to @want through the
+- * cache_type at @path.  Return true when the disk is done with, whether it
+- * was set or not, and false when the next pass is to come back to it.
++ * cache_type at @path.  Return true when that is done with until the next
++ * check, whether it was set or not, and false when the next pass is to come
++ * back to it.
+  */
+ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+ 			   const char *sysdir, bool is_part, const char *path,
+ 			   int want, enum cache_how how)
+ {
++	bool alone = cd->tries >= CACHE_TRIES && cache_pass_now < cd->try_at;
+ 	int ct, newct, err, page = -1, wp = 0;
+-	bool hold = false;
++	bool hold = alone, done = true;
+ 	char val[80];
+ 
+ 	ct = cache_type_read(path);
+ 	if (ct < 0) {
+-		cache_failed(member, CACHE_FAIL_READ, 0);
++		if (!alone)
++			cache_failed(cd, member, CACHE_FAIL_READ, 0);
+ 		return true;
+ 	}
+ 	cd->on = ct >> 1;
+ 
+ 	if (how != CACHE_UDEV)
+-		page = disk_cache_page(sysdir, &wp);
+-	/* In Standby: not woken, but asked again next pass. */
++		page = cache_disk_ask(cd, sysdir, &wp);
++	/* In Standby: not woken.  A new member is asked again next pass. */
+ 	if (page == -2)
+-		return false;
++		return cd->handled != 0;
+ 	/*
+ 	 * sd keeps the cache of a write-protected disk off whatever it is
+ 	 * told (sd_read_cache_type()), so its copy is not stale and a write
+@@ -1458,12 +1516,19 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+ 	 * which cannot tell this from a disk merely set read-only.
+ 	 */
+ 	if (wp) {
+-		if ((ct >> 1) != want)
++		if ((ct >> 1) != want && !cd->wp)
+ 			cache_say(1, member,
+ 				  "%s: the disk is write-protected, and sd keeps its write cache off - left alone",
+ 				  member + 4);
++		cd->wp = true;
+ 		return true;
+ 	}
++	if (cd->wp) {
++		cd->wp = false;
++		cd->tries = 0;
++		alone = false;
++		hold = false;
++	}
+ 
+ 	if (page >= 0 && (page >> 1) != (ct >> 1)) {
+ 		if (cache_daily(cd, CACHE_DAILY_STALE))
+@@ -1480,11 +1545,13 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+ 			cache_say(0, member,
+ 				  "%s does not return its Caching mode page; whether its write cache is %s cannot be confirmed",
+ 				  cd->kname, want ? "on" : "off");
++		if (!alone)
++			cd->tries = 0;
+ 		return true;
+ 	}
+ 
+ 	/* Measured here, right before the write, and no earlier. */
+-	if (how == CACHE_MONITOR) {
++	if (how == CACHE_MONITOR && !hold) {
+ 		if (disk_holders(sysdir, holder_needs)) {
+ 			hold = true;
+ 			if (cache_daily(cd, CACHE_DAILY_HELD))
+@@ -1494,6 +1561,7 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+ 		} else if (cache_last) {
+ 			/* A disk that is mute is not waited for. */
+ 			hold = true;
++			done = cache_last_mute;
+ 			cache_waiting |= !cache_last_mute;
+ 		}
+ 	}
+@@ -1515,13 +1583,18 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+ 					  "failed to tell sd that %s caches (%s)",
+ 					  cd->kname, strerror(err));
+ 		}
+-		return false;
++		return done;
+ 	}
+ 	if (want && page < 0 && disk_read_only(sysdir)) {
+-		cache_failed(member, CACHE_FAIL_RO, 0);
++		cache_failed(cd, member, CACHE_FAIL_RO, 0);
+ 		return true;
+ 	}
+ 
++	/* Changed back after it was set, as a resume can do. */
++	if (cd->set == want && cache_daily(cd, CACHE_DAILY_BACK))
++		cache_say(0, member,
++			  "the write cache of %s was changed back to %s; setting it %s again",
++			  cd->kname, want ? "off" : "on", want ? "on" : "off");
+ 	if (is_part && cache_once(&cd->said, CACHE_SAID_PART))
+ 		cache_say(0, member,
+ 			  "%s is a partition; the write cache of %s is shared with all else on that disk",
+@@ -1546,16 +1619,18 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+ 		cache_settle_at = cache_wrote_at + CACHE_SETTLE_SECS;
+ 	}
+ 	if (err) {
+-		cache_failed(member, CACHE_FAIL_WRITE, err);
++		cache_failed(cd, member, CACHE_FAIL_WRITE, err);
+ 		return true;
+ 	}
+ 	ct = cache_type_read(path);
+ 	if (ct != newct) {
+-		cache_failed(member, ct < 0 ? CACHE_FAIL_READ : CACHE_FAIL_KEPT,
+-			     0);
++		cache_failed(cd, member,
++			     ct < 0 ? CACHE_FAIL_READ : CACHE_FAIL_KEPT, 0);
+ 		return true;
+ 	}
+ 	cd->on = want;
++	cd->set = want;
++	cd->tries = 0;
+ 	return true;
+ }
+ 
+@@ -1574,7 +1649,8 @@ static bool cache_member(const struct cache_array *ca, struct mdinfo *sra,
+ 	if (is_part < 0)
+ 		return false;
+ 	cd = cache_disk_seen(ca, d->sys_name, sysdir);
+-	if (how == CACHE_MONITOR && cd->handled)
++	if (how == CACHE_MONITOR &&
++	    (cache_oneshot ? cd->handled : cache_pass_now < cd->check_at))
+ 		return cd->on;
+ 
+ 	if (disk_skips_page8(sysdir) ||
+@@ -1590,6 +1666,7 @@ static bool cache_member(const struct cache_array *ca, struct mdinfo *sra,
+ 		return cd->on;
+ 	}
+ 	cd->handled = cache_pass;
++	cd->check_at = cache_pass_now + CACHE_CHECK_SECS;
+ 	return cd->on;
+ }
+ 
+@@ -1736,7 +1813,7 @@ static void cache_forget(void)
+  * in error handling would wait for that to end, so its state is looked at
+  * first, for as long as error handling can be expected to take.  A disk
+  * that runtime PM has suspended took the commands for that.  One that does
+- * not answer is asked again every CACHE_CHECK_SECS.
++ * not answer is asked again at the pace of the checks.
+  */
+ static void cache_settle(void)
+ {
+@@ -1794,7 +1871,7 @@ int cache_rules_waiting(void)
+ 
+ /*
+  * For Monitor, on every pass, after the events of all arrays: handle the
+- * disks with a new member.
++ * disks with a new member, and every CACHE_CHECK_SECS each disk.
+  */
+ void cache_rules_monitor(const char *devname, const char *devnm)
+ {
+diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
+index 05e13342..96e1f3b9 100644
+--- a/man/mdadm.conf.5.in
++++ b/man/mdadm.conf.5.in
+@@ -680,8 +680,10 @@ page size.  The monitor puts it back when it was changed.
+ 
+ .RS 4
+ .I mdadm \-\-monitor
+-handles a member when it is new to it.  It does not watch RAID0 and linear
+-arrays.
++handles a member when it is new to it, and looks at every disk again every
++ten minutes, or on every pass when
++.B \-\-delay
++is longer.  It does not watch RAID0 and linear arrays.
+ 
+ A write to
+ .I cache_type
+@@ -696,7 +698,9 @@ one missing or with one copy, RAID0 and linear, and any array that
+ resyncs, recovers or reshapes or still has that to do.  A spare or a
+ member being rebuilt is not needed in that sense and is set at once.
+ 
+-Where a disk is not to be written, and its
++A disk that refuses the setting, does not keep it, or cannot be asked is
++tried at three checks and after that once a day.  A disk found changed
++back is set again every time.  Where a disk is not to be written, and its
+ cache is on while the driver takes it for off, the monitor writes
+ .I temporary write back
+ to
+-- 
+2.54.0 (Apple Git-157)
+
