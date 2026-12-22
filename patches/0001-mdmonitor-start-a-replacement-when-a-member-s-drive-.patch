@@ -1,4 +1,4 @@
-From 892fef7823138a94d761004e4bbab9fcad25263a Mon Sep 17 00:00:00 2001
+From dceaee07dd3a3676de7d0c5e005d2f99f4c66000 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -40,12 +40,12 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Makefile                |    2 +-
  config.c                |   76 +-
  man/mdadm.8.in          |   50 +-
- man/mdadm.conf.5.in     |  156 ++++
+ man/mdadm.conf.5.in     |  159 ++++
  mdadm.h                 |   29 +
  mdmonitor.c             |   64 +-
- replace.c               | 1889 +++++++++++++++++++++++++++++++++++++++
+ replace.c               | 1885 +++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace |  167 ++++
- 8 files changed, 2428 insertions(+), 5 deletions(-)
+ 8 files changed, 2427 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -253,10 +253,10 @@ index 7b9b87c7..6044b47b 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..190988ea 100644
+index a5b3f323..2e1e48a7 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,160 @@ metadata.
+@@ -621,6 +621,163 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -308,7 +308,9 @@ index a5b3f323..190988ea 100644
 +to have spun down too; either is asked again an interval later.  A
 +SCSI drive that answers NOT READY for another cause, such as becoming
 +ready, keeps its last result and is asked again an interval later; it
-+is reported for that only with
++is reported with
++.B SmartUnreadable
++once it has lasted four intervals, as standby is, and at once with
 +.BR \-\-oneshot .  A SCSI drive is
 +read through its Informational Exceptions log page first, and one
 +that has no such page is asked through ATA PASS-THROUGH even when the
@@ -357,8 +359,9 @@ index a5b3f323..190988ea 100644
 +.RI ( diskseq ),
 +which changes when a new device appears.  On a kernel without
 +.IR diskseq ,
-+a drive with neither gets no counter baseline, as a new drive could
-+not be told from it; its status is still read once per interval.  When it cannot be opened
++a drive with neither gets no counter baseline, and a disk swapped in
++under its name is not noticed: what was read of the old one stands
++until its status is read again, once per interval.  When it cannot be opened
 +for a moment, the drive is taken to be the one it was, and so is a
 +drive whose wwid has turned into a serial number, or back, while the
 +other still matches.  When more than one disk reports the same wwid or
@@ -417,7 +420,7 @@ index a5b3f323..190988ea 100644
  .TP
  .B PROBING
  The
-@@ -766,6 +920,8 @@ sync_speed_max=1000000
+@@ -766,6 +923,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -627,10 +630,10 @@ index 4a709862..68ac6e2e 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..12a23e62
+index 00000000..21585016
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,1889 @@
+@@ -0,0 +1,1885 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -844,6 +847,8 @@ index 00000000..12a23e62
 +	time_t path_next[RPL_NR_PATHS];
 +	/* in standby since; a drive asleep this long is reported */
 +	time_t standby_since;
++	/* since when it has answered NOT READY for another cause */
++	time_t notready_since;
 +	/* the last pass ran out of time before its counters: read it first */
 +	bool first;
 +	const char *why;
@@ -855,8 +860,6 @@ index 00000000..12a23e62
 +	bool ata_read;
 +	/* changes whenever another disk is found under the name */
 +	unsigned int gen;
-+	/* the pass a drive with no identity at all was last taken afresh */
-+	unsigned int fresh_pass;
 +	struct rpl_drive *next;
 +};
 +
@@ -1627,18 +1630,6 @@ index 00000000..12a23e62
 +			keep_known(d->ident, sizeof(d->ident), strong);
 +			keep_known(d->seq, sizeof(d->seq), seq);
 +		}
-+		/*
-+		 * Neither an identity nor a diskseq (a kernel before 5.15):
-+		 * nothing tells a disk swapped in under the name, so no
-+		 * baseline is carried into a new pass.  The status is still
-+		 * read once per interval: reading it every pass would cost
-+		 * every such drive a command each pass.
-+		 */
-+		if (ret == 0 && !d->ident[0] && !d->seq[0] &&
-+		    d->fresh_pass != rpl_pass) {
-+			d->fresh_pass = rpl_pass;
-+			memset(d->have_base, 0, sizeof(d->have_base));
-+		}
 +		return d;
 +	}
 +	if (!d) {
@@ -1810,14 +1801,21 @@ index 00000000..12a23e62
 +			ata_no_status = true;
 +	}
 +	if (failing == RPL_NOT_READY) {
-+		/* a passing state, not standby: not reported on its own */
++		/*
++		 * A passing state, not standby: reported, as standby is,
++		 * once it has lasted RPL_STANDBY_INTERVALS intervals.
++		 */
++		if (!drv->notready_since)
++			drv->notready_since = now;
 +		drv->unread = "not ready (becoming ready, or another passing state)";
-+		drv->unread_always = false;
++		drv->unread_always = now - drv->notready_since >=
++				     RPL_STANDBY_INTERVALS * pause;
 +		goto kept;
 +	}
 +	if (failing < -1)
 +		goto unanswered;
 +	drv->standby_since = 0;
++	drv->notready_since = 0;
 +	if (failing == 0 && !ata && ata_first && ata_no_status &&
 +	    drv->ata_read) {
 +		/*
@@ -1922,6 +1920,7 @@ index 00000000..12a23e62
 +		goto out;
 +	}
 +	drv->standby_since = 0;
++	drv->notready_since = 0;
 +	drv->unread = "does not answer";
 +	drv->unread_always = true;
 +out:
@@ -2232,7 +2231,7 @@ index 00000000..12a23e62
 +
 +	while (i < *nr) {
 +		struct mdinfo *dev = find_member(sra, list[i].devid);
-+		/* as the copyback reads it: blocked or unread is not yet faulty */
++		/* blocked or unread is not yet faulty: the mark is kept */
 +		int faulty = dev ? dev_faulty(sra, dev) : 0;
 +
 +		if (dev && faulty < 0) {

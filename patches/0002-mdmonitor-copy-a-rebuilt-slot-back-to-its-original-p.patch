@@ -1,4 +1,4 @@
-From cc277d35927973f6f0aa3a9fec807391dc4947a6 Mon Sep 17 00:00:00 2001
+From a2457ef6620f1008039dd35ecaaa97827edf0a41 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 18:35:38 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -22,19 +22,20 @@ to rebuild another slot, want_replacement is taken off again so md does
 not copy the member to some other spare.
 
 When the copy completes md marks the old device faulty, exactly as it
-would had the device failed during the copy, and in the same step as
-it sets the target in sync, so the state alone cannot tell the two
-apart.  What md records of a failure is read instead: the device is
-removed and added back as a spare only when its corrected read error
-count did not grow during the copy, it has no bad blocks and no write
-errors, its drive does not predict failure, the monitor did not see it
-fail before the target was in sync, and it is still the same disk, by
-its superblock and device number when that can be read, else by its
-wwid or serial number.  It is checked again just before the add and
-held open until the add is done.  Otherwise it is left faulty and
-CopybackFinished says why.  A failure that leaves no such mark (a
-failed superblock write, --fail by hand, a failfast read) cannot be
-seen, and such a device is put back like a good one.
+would had the device failed during the copy, and in the same step as it
+sets the target in sync, so the state alone cannot tell the two apart.
+What md records of a failure is read instead: the device is removed and
+added back as a spare only when its corrected read error count did not
+grow during the copy, it has no bad blocks and no write errors, its
+drive does not predict failure, the monitor did not see it fail before
+the target was in sync, and it is still the same disk: a wwid or serial
+number that differs from the one of the same kind makes it another disk,
+and otherwise its superblock and device number decide when they can be
+read, else its wwid or serial number.  It is checked again just before
+the add and held open until the add is done.  Otherwise it is left
+faulty and CopybackFinished says why.  A failure that leaves no such
+mark (a failed superblock write, --fail by hand, a failfast read) cannot
+be seen, and such a device is put back like a good one.
 
 A copyback md never starts is given up after 30 minutes, and one given
 up is not started again to the same disk for the same slot, unless
@@ -45,14 +46,14 @@ lost only when another disk is seen in it on two passes in a row.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  config.c                |    8 +
- man/mdadm.8.in          |   54 ++-
- man/mdadm.conf.5.in     |  112 ++++-
+ man/mdadm.8.in          |   56 ++-
+ man/mdadm.conf.5.in     |  115 ++++-
  mdadm.h                 |   10 +-
  mdmonitor.c             |   22 +-
- policy.c                |   27 ++
- replace.c               | 1011 +++++++++++++++++++++++++++++++++++++--
+ policy.c                |   27 +
+ replace.c               | 1031 +++++++++++++++++++++++++++++++++++++--
  tests/07monitor-replace |  183 ++++++-
- 8 files changed, 1373 insertions(+), 54 deletions(-)
+ 8 files changed, 1398 insertions(+), 54 deletions(-)
 
 diff --git a/config.c b/config.c
 index 2687cc46..8f2ac08f 100644
@@ -81,10 +82,10 @@ index 2687cc46..8f2ac08f 100644
  			pr_err("unrecognised word on REPLACE line: %s\n", w);
  	}
 diff --git a/man/mdadm.8.in b/man/mdadm.8.in
-index 6044b47b..c5442ad6 100644
+index 6044b47b..84faffb5 100644
 --- a/man/mdadm.8.in
 +++ b/man/mdadm.8.in
-@@ -2638,6 +2638,55 @@ second device is the drive.  It is reported once for each drive, and
+@@ -2638,6 +2638,57 @@ second device is the drive.  It is reported once for each drive, and
  again only after its status has been read in between.
  (syslog priority: Warning)
  
@@ -132,15 +133,17 @@ index 6044b47b..c5442ad6 100644
 +it was copied to failed or was taken to rebuild another slot, or the
 +device the slot was moved from left the array or failed during the
 +copy, or the kernel did not start the copy.  The device is left as it
-+is, and the copyback is not started again to the same disk for the
-+same slot.  Also reported, without giving up, when another spare is
-+already attached to the slot as its replacement.
++is.  When the copy was given up, it is not started again to the same
++disk for the same slot.  Also reported, without giving up, when
++another spare is already attached to the slot as its replacement: the
++kernel copies to that spare instead, and the device moved off is then
++left faulty with no further event.
 +(syslog priority: Warning)
 +
  .TP
  .B TestMessage
  An array was found at startup, and the
-@@ -2653,7 +2702,10 @@ Only
+@@ -2653,7 +2704,10 @@ Only
  .B SparesMissing,
  .B FailurePredicted,
  .B ReplacementStarted,
@@ -153,7 +156,7 @@ index 6044b47b..c5442ad6 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index 190988ea..817ca7ac 100644
+index 2e1e48a7..3d223742 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
 @@ -634,7 +634,9 @@ the member to fail.  The member is marked
@@ -167,7 +170,7 @@ index 190988ea..817ca7ac 100644
  .RS 4
  .TP
  .B smart=yes
-@@ -735,7 +737,8 @@ shared.
+@@ -738,7 +740,8 @@ shared.
  
  With
  .BR \-\-oneshot ,
@@ -177,7 +180,7 @@ index 190988ea..817ca7ac 100644
  .BR FailurePredicted ,
  and a drive the single pass did not read, or found in standby, with
  .BR SmartUnreadable .
-@@ -744,6 +747,8 @@ With a
+@@ -747,6 +750,8 @@ With a
  .B REPLACE
  line that has
  .B smart=yes
@@ -186,7 +189,7 @@ index 190988ea..817ca7ac 100644
  and no mail address or program,
  .B "mdadm \-\-monitor \-\-scan"
  still runs.
-@@ -770,9 +775,106 @@ name, the baselines are taken again.  A drive with neither a wwid of
+@@ -773,9 +778,109 @@ name, the baselines are taken again.  A drive with neither a wwid of
  its own nor a serial number cannot be told from another drive later
  found under the same name, so its counters are not compared at all;
  a verdict from its counters stays until they are read again.
@@ -231,7 +234,9 @@ index 190988ea..817ca7ac 100644
 +write error state can be read), its drive does not predict failure
 +(with
 +.BR smart=yes ),
-+and it is still the same disk.  That is decided by its superblock when
++and it is still the same disk.  A wwid or serial number that differs
++from the one of the same kind makes it another disk without the
++superblock being read; otherwise it is decided by its superblock when
 +it can be read, which must be of this array with the same device
 +number; only when it cannot be read does its wwid or serial number,
 +matching the one of the same kind, decide.  Otherwise it is left
@@ -273,7 +278,8 @@ index 190988ea..817ca7ac 100644
 +A disk behind a USB bridge is not copied back to.  A disk with neither
 +a wwid nor a serial number is copied back to, and that is reported
 +once, since it can only be told from another disk by the kernel's
-+sequence number.  A slot is taken to be lost to another disk only
++sequence number; on a kernel without that either, a disk swapped in
++under its name is not noticed.  A slot is taken to be lost to another disk only
 +when it is seen there on two passes in a row.
 +
 +With
@@ -295,7 +301,7 @@ index 190988ea..817ca7ac 100644
  .RE
  
  .TP
-@@ -921,7 +1023,7 @@ MONITORDELAY 60
+@@ -924,7 +1029,7 @@ MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
  .br
@@ -458,7 +464,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index 12a23e62..54f1ad73 100644
+index 21585016..429e4c2c 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -470,7 +476,7 @@ index 12a23e62..54f1ad73 100644
   *
   * Predictive replacement: the drive's own failure prediction (ATA SMART
   * RETURN STATUS, the SCSI Informational Exceptions log page) and, for
-@@ -10,6 +11,17 @@
+@@ -10,6 +11,18 @@
   * while it can still be read; without a spare the prediction is only
   * reported.
   *
@@ -482,13 +488,14 @@ index 12a23e62..54f1ad73 100644
 + * data back.  md then marks the member it moved off faulty, as it does
 + * one that fails during the copy, so the device is put back as a spare
 + * only when nothing shows it failed (its error count did not grow, it
-+ * has no bad blocks and no write errors) and it is known to be the same
-+ * disk; otherwise it is left faulty and reported.
++ * has no bad blocks and no write errors, and its drive predicts no
++ * failure) and it is known to be the same disk; otherwise it is left
++ * faulty and reported.
 + *
   * Everything here lives in the monitor's memory and starts again when
   * the monitor does.
   */
-@@ -63,6 +75,12 @@
+@@ -63,6 +76,12 @@
  /* every flag state_show() can print, with commas and newline: 113 bytes */
  #define RPL_STATE_LEN		(128)
  
@@ -501,7 +508,7 @@ index 12a23e62..54f1ad73 100644
  /*
   * The command layouts below follow smartmontools (atacmds.cpp,
   * scsiata.cpp, scsicmds.cpp) and SAT-3 for ATA PASS-THROUGH (16); the
-@@ -237,6 +255,30 @@ struct rpl_mark {
+@@ -237,6 +256,30 @@ struct rpl_mark {
  	unsigned int seen;
  };
  
@@ -532,7 +539,7 @@ index 12a23e62..54f1ad73 100644
  /* an array, by UUID, and the members this monitor marked */
  struct rpl_array {
  	int uuid[4];
-@@ -249,6 +291,49 @@ struct rpl_array {
+@@ -249,6 +292,49 @@ struct rpl_array {
  	/* members and spares whose prediction has been reported */
  	struct rpl_mark reported[MAX_DISKS];
  	int nr_reported;
@@ -582,7 +589,7 @@ index 12a23e62..54f1ad73 100644
  	struct rpl_array *next;
  };
  
-@@ -950,6 +1035,39 @@ static bool both_differ(const char *a, const char *b)
+@@ -950,6 +1036,39 @@ static bool both_differ(const char *a, const char *b)
  	return a[0] && b[0] && strcmp(a, b) != 0;
  }
  
@@ -622,7 +629,23 @@ index 12a23e62..54f1ad73 100644
  /*
   * Two identities of a disk tell different disks.  A wwid against a
   * serial number says nothing: a wwid found shared, or readable again,
-@@ -1296,19 +1414,51 @@ out:
+@@ -963,6 +1082,15 @@ static bool ident_differs(const char *a, const char *b)
+ 	       strncmp(a, b, (size_t)(ca - a)) == 0 && strcmp(a, b) != 0;
+ }
+ 
++/* both are there and of one kind, wwid or serial number */
++static bool ident_same_kind(const char *a, const char *b)
++{
++	const char *ca = strchr(a, ':'), *cb = strchr(b, ':');
++
++	return ca && cb && ca - a == cb - b &&
++	       strncmp(a, b, (size_t)(ca - a)) == 0;
++}
++
+ /* keep what was known when this read did not have it */
+ static void keep_known(char *dst, size_t len, const char *src)
+ {
+@@ -1292,19 +1420,51 @@ out:
  	return drv->why;
  }
  
@@ -679,7 +702,7 @@ index 12a23e62..54f1ad73 100644
  }
  
  static dev_t member_devid(struct mdinfo *dev)
-@@ -1457,6 +1607,11 @@ static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
+@@ -1453,6 +1613,11 @@ static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
  
  static void rpl_array_free(struct rpl_array *a)
  {
@@ -691,7 +714,7 @@ index 12a23e62..54f1ad73 100644
  	free(a);
  }
  
-@@ -1563,31 +1718,6 @@ static void add_list(struct rpl_mark *list, int *nr, dev_t devid)
+@@ -1559,31 +1724,6 @@ static void add_list(struct rpl_mark *list, int *nr, dev_t devid)
  	(*nr)++;
  }
  
@@ -723,7 +746,7 @@ index 12a23e62..54f1ad73 100644
  /*
   * Drop the devices in @list that are faulty, are on another disk now,
   * or have not been in the array for a pass: sysfs can miss a device
-@@ -1619,6 +1749,84 @@ static void prune_list(struct mdinfo *sra, struct rpl_mark *list, int *nr)
+@@ -1615,6 +1755,84 @@ static void prune_list(struct mdinfo *sra, struct rpl_mark *list, int *nr)
  	}
  }
  
@@ -808,7 +831,7 @@ index 12a23e62..54f1ad73 100644
  /* a device with no slot that md could rebuild or replace a member onto */
  static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  {
-@@ -1629,6 +1837,558 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
+@@ -1625,6 +1843,565 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  		dev->component_size >= sra->component_size);
  }
  
@@ -986,11 +1009,13 @@ index 12a23e62..54f1ad73 100644
 + * The device removed after the copy is still the one that was moved
 + * off.  Another disk may have been given its major:minor since, and
 + * adding that one would write over someone else's disk, so it is only
-+ * taken for the same disk when that is known: its superblock, when it
-+ * can be read, is of this array with the same device number; only when
-+ * it cannot be read does a wwid or serial number matching the one of
-+ * the same kind decide.  Return 1 when it is, 0 when it is not, -1 when
-+ * neither could be read this time.
++ * taken for the same disk when that is known.  A wwid or serial number
++ * that differs from the one of the same kind makes it another disk,
++ * without the superblock being read.  Otherwise its superblock, when it
++ * can be read, must be of this array with the same device number; only
++ * when it cannot be read does a matching wwid or serial number decide.
++ * Return 1 when it is, 0 when it is not, -1 when neither could be read
++ * this time.
 + *
 + * With @held the device is opened first and left open in *@held (or -1),
 + * so that the number cannot pass to another disk before the caller is
@@ -1012,6 +1037,7 @@ index 12a23e62..54f1ad73 100644
 +			return -1;
 +	}
 +	id = member_ident(arr->copyback, ident, sizeof(ident));
++	/* an identity of the same kind that differs: another disk */
 +	if (id == 0 && ident_differs(ident, arr->cb_ident))
 +		return 0;
 +	id_match = id == 0 && ident[0] && strcmp(ident, arr->cb_ident) == 0;
@@ -1102,8 +1128,8 @@ index 12a23e62..54f1ad73 100644
 + * removed and added again, only when nothing shows it failed: the slot
 + * reached its home disk, the device's corrected read errors did not
 + * grow during the copy, it has no bad blocks recorded and no write
-+ * errors, and it is still the same disk.  Otherwise it is left faulty,
-+ * and the reason is reported.
++ * errors, its drive predicts no failure, and it is still the same disk.
++ * Otherwise it is left faulty, and the reason is reported.
 + */
 +static void copyback_follow(struct rpl_array *arr, struct mdinfo *sra,
 +			    char *devnm, char *devname, rpl_event_fn event)
@@ -1127,6 +1153,10 @@ index 12a23e62..54f1ad73 100644
 +	/* sysfs can miss a device for a moment: wait a pass to be sure */
 +	if (!dev || !target) {
 +		if (arr->cb_missing++ < 1)
++			return;
++		/* the target's state cannot be told: one more pass */
++		if (!dev && target && dev_faulty(sra, target) < 0 &&
++		    arr->cb_missing < 3)
 +			return;
 +		/*
 +		 * The copy had finished, nothing was seen to fail, and the
@@ -1196,9 +1226,9 @@ index 12a23e62..54f1ad73 100644
 +		 */
 +		if (target->disk.raid_disk < 0) {
 +			now = rpl_now();
-+			if (!arr->cb_unattached)
++			if (!arr->cb_unattached) {
 +				arr->cb_unattached = now;
-+			else if (now - arr->cb_unattached > RPL_ATTACH_WAIT) {
++			} else if (now - arr->cb_unattached > RPL_ATTACH_WAIT) {
 +				copyback_drop(arr, sra, dev,
 +					      "copy did not start", event);
 +				return;
@@ -1279,7 +1309,7 @@ index 12a23e62..54f1ad73 100644
 +	else if (wr != 0)
 +		kept = wr > 0 ? "write errors" : "write_error could not be read";
 +	else if (why)
-+		kept = "drive predicts failure";
++		kept = why;
 +	if (kept) {
 +		event(REPLACE_COPYBACK_FINISHED, kept, arr->cb_disc);
 +		copyback_done(arr);
@@ -1367,7 +1397,7 @@ index 12a23e62..54f1ad73 100644
  /* the drive under @dev predicts failure */
  static const char *dev_failing(struct mdinfo *dev, const struct replace_conf *rc)
  {
-@@ -1751,14 +2511,162 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
+@@ -1747,14 +2524,165 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
  	event(REPLACE_PREDICTED, why, disc);
  }
  
@@ -1454,9 +1484,12 @@ index 12a23e62..54f1ad73 100644
 +				 ident);
 +			arr->gave_unread = false;
 +		}
-+		/* by its wwid or serial number, else by number and generation */
-+		if (arr->gave_ident[0] ? strcmp(ident, arr->gave_ident) == 0 :
-+					 same_dev)
++		/*
++		 * By its wwid or serial number when both are of one kind,
++		 * else by number and generation.
++		 */
++		if (ident_same_kind(ident, arr->gave_ident) ?
++		    strcmp(ident, arr->gave_ident) == 0 : same_dev)
 +			goto out;
 +		arr->gave_target = 0;
 +	}
@@ -1531,7 +1564,7 @@ index 12a23e62..54f1ad73 100644
  	const struct replace_conf *rc = conf_get_replace();
  	struct mdinfo *sra, *dev;
  	struct rpl_array *arr;
-@@ -1768,8 +2676,9 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1764,8 +2692,9 @@ void replace_check(char *devnm, rpl_event_fn event)
  	int uuid[4];
  	int free_spares = 0;
  	int members = 0;
@@ -1542,7 +1575,7 @@ index 12a23e62..54f1ad73 100644
  		return;
  
  	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
-@@ -1799,7 +2708,22 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1795,7 +2724,22 @@ void replace_check(char *devnm, rpl_event_fn event)
  		sysfs_free(sra);
  		return;
  	}
@@ -1565,7 +1598,7 @@ index 12a23e62..54f1ad73 100644
  	arr->seen = rpl_pass;
  	if (arr->dup_seen && arr->dup_seen + 1 >= rpl_pass) {
  		sysfs_free(sra);
-@@ -1807,19 +2731,24 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1803,19 +2747,24 @@ void replace_check(char *devnm, rpl_event_fn event)
  	}
  	prune_list(sra, arr->marked, &arr->nr_marked);
  	prune_list(sra, arr->reported, &arr->nr_reported);
@@ -1593,7 +1626,7 @@ index 12a23e62..54f1ad73 100644
  		why = dev_failing(dev, rc);
  		if (why) {
  			spare_bad = true;
-@@ -1860,7 +2789,7 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1856,7 +2805,7 @@ void replace_check(char *devnm, rpl_event_fn event)
  	if (spare_bad)
  		free_spares = 0;
  
@@ -1602,7 +1635,7 @@ index 12a23e62..54f1ad73 100644
  		const char *why;
  
  		if (dev->disk.raid_disk < 0 ||
-@@ -1878,12 +2807,20 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1874,12 +2823,20 @@ void replace_check(char *devnm, rpl_event_fn event)
  			add_list(arr->marked, &arr->nr_marked,
  				 member_devid(dev));
  			free_spares--;
