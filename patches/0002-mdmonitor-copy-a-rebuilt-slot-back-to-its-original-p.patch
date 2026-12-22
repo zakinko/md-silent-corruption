@@ -1,4 +1,4 @@
-From a2457ef6620f1008039dd35ecaaa97827edf0a41 Mon Sep 17 00:00:00 2001
+From 839f1ddb8d007279ba4f0c08201297ccf2f73023 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 18:35:38 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -46,14 +46,14 @@ lost only when another disk is seen in it on two passes in a row.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  config.c                |    8 +
- man/mdadm.8.in          |   56 ++-
- man/mdadm.conf.5.in     |  115 ++++-
+ man/mdadm.8.in          |   62 ++-
+ man/mdadm.conf.5.in     |  123 ++++-
  mdadm.h                 |   10 +-
  mdmonitor.c             |   22 +-
  policy.c                |   27 +
  replace.c               | 1031 +++++++++++++++++++++++++++++++++++++--
  tests/07monitor-replace |  183 ++++++-
- 8 files changed, 1398 insertions(+), 54 deletions(-)
+ 8 files changed, 1412 insertions(+), 54 deletions(-)
 
 diff --git a/config.c b/config.c
 index 2687cc46..8f2ac08f 100644
@@ -82,10 +82,10 @@ index 2687cc46..8f2ac08f 100644
  			pr_err("unrecognised word on REPLACE line: %s\n", w);
  	}
 diff --git a/man/mdadm.8.in b/man/mdadm.8.in
-index 6044b47b..84faffb5 100644
+index 5ddbb2d8..92a84c45 100644
 --- a/man/mdadm.8.in
 +++ b/man/mdadm.8.in
-@@ -2638,6 +2638,57 @@ second device is the drive.  It is reported once for each drive, and
+@@ -2640,6 +2640,63 @@ second device is the drive.  It is reported once for each drive, and
  again only after its status has been read in between.
  (syslog priority: Warning)
  
@@ -136,14 +136,20 @@ index 6044b47b..84faffb5 100644
 +is.  When the copy was given up, it is not started again to the same
 +disk for the same slot.  Also reported, without giving up, when
 +another spare is already attached to the slot as its replacement: the
-+kernel copies to that spare instead, and the device moved off is then
-+left faulty with no further event.
++kernel copies to that spare instead.  When that copy ends, the device
++moved off is reported with the kernel's own
++.B Fail
++event and left faulty; neither
++.B CopybackFinished
++nor
++.B CopybackSpareAdded
++is reported for it.
 +(syslog priority: Warning)
 +
  .TP
  .B TestMessage
  An array was found at startup, and the
-@@ -2653,7 +2704,10 @@ Only
+@@ -2655,7 +2712,10 @@ Only
  .B SparesMissing,
  .B FailurePredicted,
  .B ReplacementStarted,
@@ -156,7 +162,7 @@ index 6044b47b..84faffb5 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index 2e1e48a7..3d223742 100644
+index 2ef11c91..c35c905e 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
 @@ -634,7 +634,9 @@ the member to fail.  The member is marked
@@ -170,7 +176,7 @@ index 2e1e48a7..3d223742 100644
  .RS 4
  .TP
  .B smart=yes
-@@ -738,7 +740,8 @@ shared.
+@@ -743,7 +745,8 @@ shared.
  
  With
  .BR \-\-oneshot ,
@@ -180,7 +186,7 @@ index 2e1e48a7..3d223742 100644
  .BR FailurePredicted ,
  and a drive the single pass did not read, or found in standby, with
  .BR SmartUnreadable .
-@@ -747,6 +750,8 @@ With a
+@@ -752,6 +755,8 @@ With a
  .B REPLACE
  line that has
  .B smart=yes
@@ -189,7 +195,7 @@ index 2e1e48a7..3d223742 100644
  and no mail address or program,
  .B "mdadm \-\-monitor \-\-scan"
  still runs.
-@@ -773,9 +778,109 @@ name, the baselines are taken again.  A drive with neither a wwid of
+@@ -778,9 +783,117 @@ name, the baselines are taken again.  A drive with neither a wwid of
  its own nor a serial number cannot be told from another drive later
  found under the same name, so its counters are not compared at all;
  a verdict from its counters stays until they are read again.
@@ -254,8 +260,8 @@ index 2e1e48a7..3d223742 100644
 +
 +After the remove the disk is checked again just before the add, as
 +another disk could take its device number, and is held open from that
-+check until the add is done; when it cannot be read the check is tried again a minute
-+apart, three times, and the add itself at most three times.
++check until the add is done; when it cannot be read the check is
++tried again a minute apart, three times, and the add itself at most three times.
 +
 +If the disk the slot is copied to fails, before or after the copy, or
 +the kernel takes it to rebuild another slot, or the device leaves the
@@ -266,7 +272,15 @@ index 2e1e48a7..3d223742 100644
 +and is not started again for that slot to that disk until one of them
 +changes.  When another spare is already attached to the slot as its
 +replacement, the copyback is only no longer followed, and not given
-+up.  A device that is gone from the array after the copy has finished,
++up: when the kernel's copy to that spare ends, the device moved off is
++left faulty with the kernel's own
++.B Fail
++event, and neither
++.B CopybackFinished
++nor
++.B CopybackSpareAdded
++is reported for it.
++A device that is gone from the array after the copy has finished,
 +with nothing seen to fail and the target holding the slot, ends it
 +with
 +.BR CopybackFinished .
@@ -301,7 +315,7 @@ index 2e1e48a7..3d223742 100644
  .RE
  
  .TP
-@@ -924,7 +1029,7 @@ MONITORDELAY 60
+@@ -929,7 +1042,7 @@ MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
  .br

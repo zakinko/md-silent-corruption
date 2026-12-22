@@ -1,4 +1,4 @@
-From dceaee07dd3a3676de7d0c5e005d2f99f4c66000 Mon Sep 17 00:00:00 2001
+From f63fe06c39bd30e94fa1dd3336c41a0581ee4fef Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -39,13 +39,13 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile                |    2 +-
  config.c                |   76 +-
- man/mdadm.8.in          |   50 +-
- man/mdadm.conf.5.in     |  159 ++++
+ man/mdadm.8.in          |   52 +-
+ man/mdadm.conf.5.in     |  164 ++++
  mdadm.h                 |   29 +
  mdmonitor.c             |   64 +-
  replace.c               | 1885 +++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace |  167 ++++
- 8 files changed, 2427 insertions(+), 5 deletions(-)
+ 8 files changed, 2434 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -185,10 +185,10 @@ index 2556ce5a..2687cc46 100644
  {
  	load_conffile();
 diff --git a/man/mdadm.8.in b/man/mdadm.8.in
-index 7b9b87c7..6044b47b 100644
+index 7b9b87c7..5ddbb2d8 100644
 --- a/man/mdadm.8.in
 +++ b/man/mdadm.8.in
-@@ -2593,6 +2593,51 @@ array, it will report a
+@@ -2593,6 +2593,53 @@ array, it will report a
  message.
  (syslog priority: Warning)
  
@@ -230,7 +230,9 @@ index 7b9b87c7..6044b47b 100644
 +The failure prediction of a drive in an array cannot be read: it
 +cannot be opened, does not answer, answers neither the ATA SMART
 +RETURN STATUS nor the SCSI Informational Exceptions log page, its own
-+status cannot be read, or it has stayed in standby for four intervals.  With
++status cannot be read, or it has stayed in standby, or answered NOT
++READY for a cause other than waiting to be started, for four
++intervals.  With
 +.BR \-\-oneshot ,
 +also a drive that the single pass did not read, with the reason.  The
 +second device is the drive.  It is reported once for each drive, and
@@ -240,7 +242,7 @@ index 7b9b87c7..6044b47b 100644
  .TP
  .B TestMessage
  An array was found at startup, and the
-@@ -2605,7 +2650,10 @@ Only
+@@ -2605,7 +2652,10 @@ Only
  .B Fail,
  .B FailSpare,
  .B DegradedArray,
@@ -253,10 +255,10 @@ index 7b9b87c7..6044b47b 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..2e1e48a7 100644
+index a5b3f323..2ef11c91 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,163 @@ metadata.
+@@ -621,6 +621,168 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -311,8 +313,9 @@ index a5b3f323..2e1e48a7 100644
 +is reported with
 +.B SmartUnreadable
 +once it has lasted four intervals, as standby is, and at once with
-+.BR \-\-oneshot .  A SCSI drive is
-+read through its Informational Exceptions log page first, and one
++.BR \-\-oneshot .
++A SCSI drive is read through its Informational Exceptions log page
++first, and one
 +that has no such page is asked through ATA PASS-THROUGH even when the
 +kernel does not list it as ATA.  The counters are only read when one
 +of the limits below is set, and not with
@@ -333,11 +336,13 @@ index a5b3f323..2e1e48a7 100644
 +the interval, whichever is longer; the other way is used meanwhile,
 +and the wait is cleared only when the drive answers that way again.
 +The counters wait the same way on their own when they are too slow to
-+read in the pass, and are cleared only when they are read again.  A drive whose counters were not read because the pass had
++read in the pass, and are cleared only when they are read again.
++A drive whose counters were not read because the pass had
 +no time left is read first in the next pass.  A drive that
 +answers but whose result cannot be read keeps its last result, and so
 +does an ATA drive whose own status, read before, cannot be read, or
-+is waiting out a back-off, while its SCSI log page reports nothing.  A command that ends with UNIT ATTENTION or BUSY
++is waiting out a back-off, while its SCSI log page reports nothing.
++A command that ends with UNIT ATTENTION or BUSY
 +is sent once more, and an ATA command the drive aborts is not taken
 +as an answer.
 +
@@ -345,7 +350,8 @@ index a5b3f323..2e1e48a7 100644
 +opened, does not answer, or answers neither command, is reported once
 +with
 +.BR SmartUnreadable ,
-+and so is a drive that has stayed in standby for four intervals (at
++and so is a drive that has stayed in standby, or answered NOT READY
++for a cause other than waiting to be started, for four intervals (at
 +least four minutes).  It is reported again only after its own status
 +has been read in between.
 +
@@ -357,11 +363,12 @@ index a5b3f323..2e1e48a7 100644
 +for NVMe), else by the serial number on its Unit Serial Number VPD
 +page, else only by the kernel's sequence number of the disk
 +.RI ( diskseq ),
-+which changes when a new device appears.  On a kernel without
++which changes when a new device appears.  A drive with neither a wwid
++nor a serial number gets no counter baseline.  On a kernel without
 +.IR diskseq ,
-+a drive with neither gets no counter baseline, and a disk swapped in
-+under its name is not noticed: what was read of the old one stands
-+until its status is read again, once per interval.  When it cannot be opened
++a disk swapped in under its name is not noticed either: what was read
++of the old one stands until its status is read again, once per
++interval.  When it cannot be opened
 +for a moment, the drive is taken to be the one it was, and so is a
 +drive whose wwid has turned into a serial number, or back, while the
 +other still matches.  When more than one disk reports the same wwid or
@@ -420,7 +427,7 @@ index a5b3f323..2e1e48a7 100644
  .TP
  .B PROBING
  The
-@@ -766,6 +923,8 @@ sync_speed_max=1000000
+@@ -766,6 +928,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
