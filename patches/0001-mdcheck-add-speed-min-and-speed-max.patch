@@ -1,4 +1,4 @@
-From df5e9e23988e32dae3aa406ab8013a5afbf59275 Mon Sep 17 00:00:00 2001
+From c722f367ee1208e93ef2e1a36bc799d3c8e05d43 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:24:32 +0900
 Subject: [PATCH] mdcheck: add --speed-min and --speed-max
@@ -31,10 +31,10 @@ also runs from the installed suite.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile                            |   1 +
- misc/mdcheck.in                     | 121 +++++++++++++++-
+ misc/mdcheck.in                     | 128 ++++++++++++++++-
  systemd/mdcheck_continue.service.in |   5 +-
- tests/19mdcheck-speed               | 209 ++++++++++++++++++++++++++++
- 4 files changed, 330 insertions(+), 6 deletions(-)
+ tests/19mdcheck-speed               | 212 ++++++++++++++++++++++++++++
+ 4 files changed, 340 insertions(+), 6 deletions(-)
  create mode 100644 tests/19mdcheck-speed
 
 diff --git a/Makefile b/Makefile
@@ -50,7 +50,7 @@ index df6ca60b..93d97060 100644
  
  uninstall: uninstall-udev
 diff --git a/misc/mdcheck.in b/misc/mdcheck.in
-index b65b89aa..de3ed390 100644
+index b65b89aa..c209f6c6 100644
 --- a/misc/mdcheck.in
 +++ b/misc/mdcheck.in
 @@ -63,6 +63,13 @@ Options:
@@ -119,7 +119,7 @@ index b65b89aa..de3ed390 100644
      esac
      shift
  done
-@@ -151,6 +180,58 @@ esac
+@@ -151,6 +180,67 @@ esac
  tmp=/var/lib/mdcheck/.md-check-$$
  cnt=0
  
@@ -175,10 +175,19 @@ index b65b89aa..de3ed390 100644
 +    [ -z "$ok" ] || rm -f "$file"
 +}
 +
++# is_mdcheck <pid>: whether <pid> is an mdcheck, run as "mdcheck ..." or
++# "<shell> .../mdcheck ...".
++is_mdcheck() {
++    local -a argv
++    [[ "$1" =~ ^[0-9]+$ ]] || return 1
++    mapfile -d '' -t -n 2 argv < "/proc/$1/cmdline" 2>/dev/null || return 1
++    [[ "${argv[0]##*/}" = mdcheck || "${argv[1]##*/}" = mdcheck ]]
++}
++
  cleanup() {
      # We've waited, and there are still checks running.
      # Time to stop them.
-@@ -166,9 +247,11 @@ cleanup() {
+@@ -166,9 +256,11 @@ cleanup() {
  	then
  	    eval MD_${i}_fl=
  	    rm -f $fl
@@ -190,7 +199,7 @@ index b65b89aa..de3ed390 100644
  	cat $sys/md/sync_min > $fl
  	log pause checking $dev at `cat $fl`
      done
-@@ -206,6 +289,8 @@ trap 'exit 129' 2 3
+@@ -206,6 +298,8 @@ trap 'exit 129' 2 3
  trap 'exit 0' 15
  trap 'cleanup' 0
  
@@ -199,7 +208,7 @@ index b65b89aa..de3ed390 100644
  # firstly, clean out really old state files
  mkdir -p /var/lib/mdcheck
  find /var/lib/mdcheck -name "MD_UUID*" -type f -mtime +180 -exec rm {} \;
-@@ -237,10 +322,6 @@ fi
+@@ -237,10 +331,6 @@ fi
  for sync_act in /sys/block/*/md/sync_action
  do
  	[ -e "$sync_act" ] || continue
@@ -210,7 +219,7 @@ index b65b89aa..de3ed390 100644
  
  	sys=${sync_act%/md/*}
  	dev=$(devname "$sys") || continue
-@@ -262,6 +343,28 @@ do
+@@ -262,6 +352,26 @@ do
  
  	fl="/var/lib/mdcheck/MD_UUID_$MD_UUID"
  	checked="${fl/MD_UUID_/Checked_}"
@@ -224,9 +233,7 @@ index b65b89aa..de3ed390 100644
 +		read -r pid boot rest < "$speedfl"
 +		if [[ "$boot" != "$boot_id" ]]; then
 +			rm -f "$speedfl"
-+		elif ! { [[ "$pid" =~ ^[0-9]+$ ]] &&
-+			 tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null |
-+			 grep -q mdcheck; }; then
++		elif ! is_mdcheck "$pid"; then
 +			log "restoring sync speed limits of $dev left by an earlier run"
 +			speed_restore "$sys" "$speedfl"
 +		fi
@@ -239,7 +246,7 @@ index b65b89aa..de3ed390 100644
  	if [[ -f "$fl" ]]; then
  		[[ ! -f "$checked" ]] || {
  		    log "WARNING: $checked exists, continuing anyway"
-@@ -273,6 +376,13 @@ do
+@@ -273,6 +383,13 @@ do
  		continue
  	fi
  
@@ -253,7 +260,7 @@ index b65b89aa..de3ed390 100644
  	: "$((cnt+=1))"
  	eval MD_${cnt}_fl=\$fl
  	eval MD_${cnt}_sys=\$sys
-@@ -309,6 +419,7 @@ do
+@@ -309,6 +426,7 @@ do
  			log finished checking $dev
  			eval MD_${i}_fl=
  			rm -f "$fl"
@@ -278,10 +285,10 @@ index 310afdf7..9729ebb7 100644
 +ExecStart=@MISCDIR@/mdcheck --start --duration ${MDADM_CHECK_DURATION} $MDADM_CHECK_OPTIONS
 diff --git a/tests/19mdcheck-speed b/tests/19mdcheck-speed
 new file mode 100644
-index 00000000..b642ee69
+index 00000000..d0a690bf
 --- /dev/null
 +++ b/tests/19mdcheck-speed
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,212 @@
 +# mdcheck --speed-min/--speed-max set the array's own sync speed limits
 +# while its check runs, and put back what the array had before, on each
 +# of the ways a check ends: the window runs out, the check finishes, or
@@ -460,8 +467,10 @@ index 00000000..b642ee69
 +files "Speed_*" 2
 +# A record whose pid now belongs to some other process is still stale.
 +f=$(ls $state/Speed_*| head -1)
++sleep 60 &
++other=$!
 +read -r p rest < "$f"
-+echo "$$ $rest" > "$f"
++echo "$other $rest" > "$f"
 +echo idle > /sys/block/md0/md/sync_action
 +echo idle > /sys/block/md1/md/sync_action
 +bg_mdcheck --continue --duration "6 seconds"
@@ -470,6 +479,7 @@ index 00000000..b642ee69
 +	die "md0 limits not restored: $(cat $log)"
 +grep -q "restoring sync speed limits of $md1" "$log" ||
 +	die "md1 limits not restored: $(cat $log)"
++kill $other
 +files "Speed_*" 0
 +expect_own
 +wait $pid || die "mdcheck failed: $(cat $log)"
