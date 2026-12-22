@@ -66,8 +66,11 @@ jobs:
           for how in "W=1" "W=123 KCFLAGS=-Wno-error" "C=2 CF=-Wsparse-all" "C=2"; do
             echo "=== gcc $how"
             make M=$M clean >/dev/null
-            make M=$M KBUILD_MODPOST_WARN=1 $how 2>&1 | grep -v 'undefined!' | grep -A6 'CHECK\|dm-write-check.c:' | head -80 || true
+            make M=$M KBUILD_MODPOST_WARN=1 $how 2>&1 | grep -E '^ +CHECK |dm-write-check\.c:[0-9]+:[0-9]+: |^make.*Error|sparse' || true
           done
+          echo "=== sparse, everything it says"
+          make M=$M clean >/dev/null
+          make M=$M KBUILD_MODPOST_WARN=1 V=1 C=2 2>&1 | grep -v 'undefined!' | cut -c1-400 | head -40
           make M=$M clean >/dev/null
           make M=$M KBUILD_MODPOST_WARN=1 W=1 2>&1 | grep -v 'undefined!' | tail -5
           test -f $M/dm-write-check.ko
