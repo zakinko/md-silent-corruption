@@ -153,6 +153,8 @@ jobs:
             sudo udevadm settle || true
             sudo t4/mdadm -Ss 2>&1 || true
             for l in $(sudo losetup -j /mnt/t/sedpart -O NAME --noheadings); do sudo losetup -d $l || true; done
+            # its superblocks would be assembled when the next test attaches it
+            sudo rm -f /mnt/t/sedpart
             sudo udevadm settle || true
           }
           m() {
