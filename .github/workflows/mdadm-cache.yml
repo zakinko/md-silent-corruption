@@ -9,7 +9,7 @@ concurrency:
 jobs:
   all:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with: { path: ci }
@@ -97,4 +97,37 @@ jobs:
         if: always()
         run: |
           gcc -Wall -Werror -shared -fPIC -o cache-fake-ata.so ci/tools/cache-fake-ata.c -ldl
-          sudo bash ci/tools/cache-fake-ata.sh $PWD/fix/mdadm $PWD/cache-fake-ata.so
+          bad=
+          for t in $(bash ci/tools/cache-fake-ata.sh --list); do
+            sudo env ONLY=$t timeout 300 bash ci/tools/cache-fake-ata.sh $PWD/fix/mdadm $PWD/cache-fake-ata.so > fake-$t.log 2>&1 || bad="$bad $t"
+            echo "::group::$t $(tail -1 fake-$t.log)"; cat fake-$t.log; echo "::endgroup::"
+            sudo rmmod scsi_debug 2>/dev/null || true
+          done
+          echo "failed:$bad"
+          [ -z "$bad" ]
+      - name: mutations
+        if: always()
+        run: |
+          # each fix taken out again must fail the section that tests it
+          bad=
+          m() {
+            name=$1 sec=$2; shift 2
+            rm -rf mut && cp -a fix mut
+            cp mut/sysfs.c mut/sysfs.c.orig
+            for e in "$@"; do sed -i "$e" mut/sysfs.c; done
+            if cmp -s mut/sysfs.c mut/sysfs.c.orig; then echo "$name: sed changed nothing"; bad="$bad $name"; return; fi
+            diff -u mut/sysfs.c.orig mut/sysfs.c | head -30
+            make -C mut -j4 mdadm >/dev/null 2>&1 || { echo "$name: build failed"; bad="$bad $name"; return; }
+            if sudo env ONLY=$sec timeout 300 bash ci/tools/cache-fake-ata.sh $PWD/mut/mdadm $PWD/cache-fake-ata.so > mut-$name.log 2>&1; then
+              echo "$name: $sec still passes"; bad="$bad $name"
+            else
+              echo "$name: $sec fails as it should: $(grep FAIL mut-$name.log)"
+            fi
+            sudo rmmod scsi_debug 2>/dev/null || true
+          }
+          m faulty badblock 's/return strstr(state, "faulty") && !strstr(state, "in_sync");/return strstr(state, "faulty") != NULL;/' 's/ \&\& known \&\& !insync;/ \&\& known;/'
+          m turn turn 's/turn ? CACHE_HOLD_TURN ://'
+          m held raid5lost 's/cache_note_daily("held", d->sys_name, \&own))/0)/'
+          m probe probe 's/if (cn->tries >= CACHE_TRIES \&\& now < cn->next_try) {/if (0) {/'
+          echo "failed:$bad"
+          [ -z "$bad" ]
