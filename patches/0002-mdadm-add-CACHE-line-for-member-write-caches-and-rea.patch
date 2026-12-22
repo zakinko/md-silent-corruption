@@ -1,4 +1,4 @@
-From 4c771f563096789c4bd6350756f552a71e70cd98 Mon Sep 17 00:00:00 2001
+From 359e6d0671e5cb7d92bad6405e108cd184871227 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH 2/2] mdadm: add CACHE line for member write caches and
@@ -62,8 +62,8 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h             |   11 +
  mdmonitor.c         |   29 +-
  sysfs.c             | 1203 +++++++++++++++++++++++++++++++++++++++++++
- tests/06cache       |  225 ++++++++
- 8 files changed, 1655 insertions(+), 4 deletions(-)
+ tests/06cache       |  226 ++++++++
+ 8 files changed, 1656 insertions(+), 4 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -1733,10 +1733,10 @@ index eaf956ee..3172d9e4 100644
 +}
 diff --git a/tests/06cache b/tests/06cache
 new file mode 100644
-index 00000000..9d40080b
+index 00000000..d6231aae
 --- /dev/null
 +++ b/tests/06cache
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,226 @@
 +# The CACHE line: member write caches and the array's read-ahead are set
 +# when the array is assembled, and the monitor sets them on a member that
 +# joins later.  scsi_debug gives SCSI disks whose Caching mode page can be
@@ -1872,13 +1872,14 @@ index 00000000..9d40080b
 +mdadm --monitor --oneshot --scan --no-sharing --config=$conf
 +expect_all "write through"
 +
-+# A disk that joins the running array through mdadm -I --run gets the setting
-+# there and then.
-+echo "CACHE uuid=$uuid write-cache=off" > $conf
++# A disk that joins the running array through mdadm -I gets the setting
++# there and then.  Without a bitmap it can only come back as a spare.
++printf 'POLICY action=force-spare\nCACHE uuid=%s write-cache=off\n' \
++	$uuid > $conf
 +mdadm /dev/$mdnm --fail $s3
 +mdadm /dev/$mdnm --remove $s3
 +echo "write back" > /sys/block/$4/device/scsi_disk/*/cache_type
-+mdadm -I --run --config=$conf $s3
++mdadm -I --config=$conf $s3
 +t=$(cache_type $4)
 +[ "$t" = "write through" ] || die "$4 joined the array with '$t'"
 +check wait
