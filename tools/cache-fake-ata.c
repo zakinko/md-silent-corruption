@@ -22,6 +22,9 @@
  *     wnoop          writes to the disk's cache_type are dropped
  *     wmute          once its cache_type was written, the disk answers no
  *                    command (DID_NO_CONNECT)
+ *     atamute        as ata, but once its cache_type was written the disk
+ *                    times out, which libata reports as ABORTED COMMAND
+ *     notready       TEST UNIT READY gets NOT READY
  *     eh             the SCSI hosts say they are in error handling
  *     rfail          reading the disk's data fails (EIO)
  *   CACHE_FAKE_LOG   file that gets "<opcode> <command>" per command sent
@@ -76,7 +79,7 @@ static int is(const char *m)
 
 static int ata_like(void)
 {
-	return is("ata") || is("standby") || is("standby_y") ||
+	return is("ata") || is("atamute") || is("standby") || is("standby_y") ||
 		is("standbyfixed") || is("short");
 }
 
@@ -235,6 +238,14 @@ static int fake(sg_io_hdr_t *h)
 		h->host_status = 0x01;	/* DID_NO_CONNECT */
 		return 0;
 	}
+	if (muted && is("atamute")) {
+		sense(h, 0x0b, 0x00);	/* ABORTED COMMAND */
+		return 0;
+	}
+	if (is("notready") && c[0] == 0x00) {
+		sense(h, 0x02, 0x04);	/* LOGICAL UNIT NOT READY */
+		return 0;
+	}
 	if (ata_like() && c[0] == 0x85 && c[14] == 0xe5) {
 		ata_return(h, is("standby") || is("standbyfixed") ? 0x00 :
 			   is("standby_y") ? 0x01 : 0xff, is("standbyfixed"));
@@ -348,7 +359,7 @@ ssize_t write(int fd, const void *buf, size_t len)
 		}
 		if (dev && is("wnoop"))
 			return len;
-		if (dev && is("wmute"))
+		if (dev && (is("wmute") || is("atamute")))
 			muted = 1;
 	}
 	return real(fd, buf, len);

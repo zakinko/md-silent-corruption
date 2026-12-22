@@ -1,6 +1,6 @@
-From 740363868370bf95063f375d1aa5f8324e0e34bf Mon Sep 17 00:00:00 2001
+From 1a1bf00b5b879b714a90d2d3cf1a3034cb12c0f5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Wed, 23 Dec 2026 04:11:53 +0900
+Date: Wed, 23 Dec 2026 05:19:02 +0900
 Subject: [PATCH 1/4] mdadm: add CACHE line for member write caches and
  read-ahead
 
@@ -11,7 +11,7 @@ them. A hardware RAID controller has both as settings of a volume.
 Add a CACHE line, matched by uuid= or name= as SYSFS is, which takes
 write-cache=on|off and read-ahead=<KiB>. Assemble and Incremental apply
 it when they start an array, and Incremental also to a disk it adds to
-a running one.
+a running one. mdadm --run starts arrays through Incremental.
 
 The cache is set through the cache_type attribute of sd, which covers
 SATA disks as well. A write to it can take as long as the disk takes to
@@ -29,15 +29,15 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Assemble.c          |   5 +
  Incremental.c       |  18 +
  Makefile            |   4 +-
- cache.c             | 840 ++++++++++++++++++++++++++++++++++++++++++++
+ cache.c             | 839 ++++++++++++++++++++++++++++++++++++++++++++
  config.c            |   7 +-
- man/mdadm.conf.5.in |  67 ++++
+ man/mdadm.conf.5.in |  69 ++++
  mapfile.c           |  18 +-
  mapfile.h           |   1 +
  mdadm.c             |   7 +-
  mdadm.h             |   4 +
- tests/06cache       | 184 ++++++++++
- 11 files changed, 1145 insertions(+), 10 deletions(-)
+ tests/06cache       | 199 +++++++++++
+ 11 files changed, 1161 insertions(+), 10 deletions(-)
  create mode 100644 cache.c
  create mode 100644 tests/06cache
 
@@ -166,10 +166,10 @@ index df6ca60b..acb3267e 100644
  	super-mbr.o super-gpt.o \
 diff --git a/cache.c b/cache.c
 new file mode 100644
-index 00000000..7b4b3f15
+index 00000000..cd4d925a
 --- /dev/null
 +++ b/cache.c
-@@ -0,0 +1,840 @@
+@@ -0,0 +1,839 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * cache - member write caches and the read-ahead of md arrays.  Part of:
@@ -776,16 +776,15 @@ index 00000000..7b4b3f15
 +
 +/*
 + * Whether sd was told not to ask the disk for the Caching mode page
-+ * (skip_ms_page_8): sd_read_cache_type() then guesses, and the bridge may
-+ * not take MODE SENSE or MODE SELECT of that page at all.  The flag is
-+ * not in sysfs.  usb-storage and its subdrivers (ums-*, ums_eneub6250)
-+ * set it for every disk (usb_stor_device_configure() in
-+ * drivers/usb/storage/scsiglue.c), and uas for the devices it knows to
-+ * need it, which cannot be told from here; their SCSI host template has
-+ * no proc_name for uas, so they are known by the driver bound to the USB
++ * (skip_ms_page_8): sd_read_cache_type() then guesses, and the bridge may not
++ * take MODE SENSE or MODE SELECT of that page at all.  The flag is not in
++ * sysfs.  usb-storage and its subdrivers (ums-*, ums_eneub6250) set it for
++ * every disk (drivers/usb/storage/scsiglue.c), and uas for the devices it
++ * knows to need it, which cannot be told from here; their SCSI host template
++ * has no proc_name for uas, so they are known by the driver bound to the USB
 + * interface above the disk.  ips sets it for every disk and sbp2 for some,
-+ * and both are known by the proc_name of the host.  What stays out of
-+ * reach is a disk on any other host that the SCSI device list marks with
++ * and both are known by the proc_name of the host.  What stays out of reach
++ * is a disk on any other host that the SCSI device list marks with
 + * BLIST_MS_SKIP_PAGE_08: that flag is not shown to user space either, and
 + * such a disk is treated like any other.
 + */
@@ -1043,10 +1042,10 @@ index 2556ce5a..1643a3e6 100644
  			monitordelayline(line);
  			break;
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..dea2e9fd 100644
+index a5b3f323..c89e19ba 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -589,6 +589,73 @@ when the array was created. It will be ignored if
+@@ -589,6 +589,75 @@ when the array was created. It will be ignored if
  is not empty.
  .RE
  
@@ -1064,6 +1063,8 @@ index a5b3f323..dea2e9fd 100644
 +set them when they have started the array or assembled a container, and
 +.I mdadm \-\-incremental
 +also on a device it adds to an array that is already running.
++.I mdadm \-\-run
++sets them too when it starts the array.
 +.I mdadm \-\-create
 +and
 +.I mdadm \-\-add
@@ -1177,7 +1178,7 @@ index 3c5fee08..63a30792 100644
  
  int map_lock(struct map_ent **mpp);
 diff --git a/mdadm.c b/mdadm.c
-index 749dd9b9..13461823 100644
+index 749dd9b9..21ce51d0 100644
 --- a/mdadm.c
 +++ b/mdadm.c
 @@ -1521,7 +1521,12 @@ int main(int argc, char *argv[])
@@ -1186,9 +1187,9 @@ index 749dd9b9..13461823 100644
  		}
 -
 +		/*
-+		 * Once for all arrays, now that the map lock is dropped.
-+		 * Starting a member array of a container leaves it held
-+		 * until mdadm exits.
++		 * Once for all arrays.  Assembling an array has dropped the
++		 * map lock by now.  Only a member array of a container keeps
++		 * it until mdadm exits, and its disks are set under it.
 +		 */
 +		cache_rules_flush();
  		break;
@@ -1211,10 +1212,10 @@ index baffb2bf..db28508d 100644
  struct stat64;
 diff --git a/tests/06cache b/tests/06cache
 new file mode 100644
-index 00000000..09da5b0f
+index 00000000..4518e73a
 --- /dev/null
 +++ b/tests/06cache
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,199 @@
 +# The CACHE line: member write caches and the array's read-ahead are set
 +# when the array is assembled.  scsi_debug gives SCSI disks whose Caching
 +# mode page can be changed through the sd driver's cache_type.  Each disk is
@@ -1368,6 +1369,21 @@ index 00000000..09da5b0f
 +mdadm -A $md0 --config=$conf $s0 $s1 $s2 $s3
 +expect_all "none"
 +mdadm -S $md0
++
++# --run starts an array that waits for its last disk, and applies the line.
++set_all "write back"
++for d in $s0 $s1 $s2; do
++	mdadm -I --config=$conf $d
++done
++mdnm=$(cd /sys/block && ls -d md* | head -1)
++[ -n "$mdnm" ] || die "incremental assembly made no array"
++[ "$(cache_type $1)" = "write back" ] || die "$1 was set before the start"
++mdadm --run --config=$conf /dev/$mdnm
++for d in $1 $2 $3; do
++	t=$(cache_type $d)
++	[ "$t" = "write through" ] || die "$d is '$t' after --run"
++done
++mdadm -S /dev/$mdnm
 +mdadm --zero-superblock $s0 $s1 $s2 $s3
 +
 +# Two arrays on partitions of the same disks that disagree: the disks get

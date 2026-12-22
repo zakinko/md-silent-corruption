@@ -6,7 +6,7 @@
 # on arrays with and without redundancy.
 # Run as root: $1 = mdadm, $2 = shim.  ONLY="name ..." runs those
 # sections alone (to show a section fails when its fix is taken out).
-SECTIONS="ata standby standby_y standbyfixed w87 short ua3 nopage ua recovered join slots raid1lost raid4lost raid5lost raid6one raid6lost raid10lost held resync recover reshape frozen others container wp wake resume kept refuse back probe readahead faulty journal badblock turn failturn twoarrays joinwait joinstandby joinearly event mute gone eh once lastwins noread rfail"
+SECTIONS="ata standby standby_y standbyfixed w87 short ua3 nopage ua recovered join slots raid1lost raid4lost raid5lost raid6one raid6lost raid10lost held resync recover reshape frozen others container wp wake resume kept refuse back probe readahead faulty journal badblock turn failturn twoarrays joinwait joinstandby joinearly event mute gone eh once lastwins noread rfail notready atamute suspended"
 [ "$1" = --list ] && { echo $SECTIONS; exit 0; }
 mdadm=$1 shim=$2 w=$(mktemp -d)
 mpid=
@@ -133,13 +133,14 @@ fi
 
 for m in standby standby_y standbyfixed; do
 	if sec $m; then
-		# not woken: no IDENTIFY, nothing said, cache_type kept
+		# not woken: no IDENTIFY, cache_type kept, and said so once
 		mk 1 2 --assume-clean /dev/$a /dev/$b
 		setct $a "write back"
 		CACHE_FAKE_W85=0020 once $m
 		grep -q "^85 e5" $w/log || fail "no CHECK POWER MODE sent"
 		grep -q "^85 ec" $w/log && fail "IDENTIFY sent in $m"
-		grep -q "/dev/$a$" $w/events && fail "events in $m"
+		[ "$(grep -c "$a is asleep" $w/err)" = 1 ] ||
+			fail "no word that $a is skipped"
 		[ "$(ct $a)" = "write back" ] || fail "$a changed in $m"
 	fi
 done
@@ -470,7 +471,15 @@ if sec back; then
 	setct $a "write back"
 	advance 600
 	[ "$(ct $a)" = "write through" ] || fail "not set again"
-	grep -q "changed back" $w/err || fail "no word that $a was changed back"
+	grep -q "the write cache of $a was changed back" $w/err ||
+		fail "no word that $a was changed back"
+	# and once more when only sd's copy was
+	bump 86400
+	setct $a "temporary write back"
+	advance 600
+	[ "$(ct $a)" = "write through" ] || fail "cache_type not set again"
+	grep -q "the cache_type of $a was changed back" $w/err ||
+		fail "not the word for a changed cache_type"
 fi
 
 if sec probe; then
@@ -819,6 +828,54 @@ if sec rfail; then
 	[ "$(reads)" = "$n" ] || fail "read again: $n, then $(reads)"
 	bump 600
 	[ "$(reads)" -gt "$n" ] || fail "not read again after ten minutes"
+fi
+
+if sec notready; then
+	# NOT READY is an answer: the others do not wait for ever
+	mk 1 3 --assume-clean /dev/$a /dev/$b /dev/$c
+	mon notready
+	for x in $a $b $c; do setct $x "write back"; done
+	bump 600; bump 6; bump 6; bump 6
+	for x in $a $b $c; do
+		[ "$(ct $x)" = "write through" ] || fail "$x is '$(ct $x)'"
+	done
+	grep -q "does not answer after" $w/err && fail "$a taken for mute"
+fi
+
+if sec atamute; then
+	# a SATA disk that times out has ABORTED COMMAND from libata, which
+	# is no answer
+	mk 1 3 --assume-clean /dev/$a /dev/$b /dev/$c
+	export CACHE_FAKE_W85=0020
+	mon ata
+	for x in $a $b $c; do setct $x "write back"; done
+	: > $w/log
+	echo atamute > $w/mode
+	bump 600; bump 6; bump 6; bump 6
+	[ "$(nw $a)" = 1 ] || fail "$(nw $a) writes to $a"
+	[ "$(grep '^w ' $w/log | tail -1 | awk '{print $2}')" = "$(hctl $a)" ] ||
+		fail "another disk was written after $a went mute"
+	grep -q "$a does not answer after" $w/err || fail "no word on $a"
+	unset CACHE_FAKE_W85
+fi
+
+if sec suspended; then
+	# a disk runtime PM has suspended is not woken, and said so once
+	mk 1 2 --assume-clean /dev/$a /dev/$b
+	setct $a "write back"
+	sleep 2
+	p=/sys/block/$a/device/power
+	echo 100 > $p/autosuspend_delay_ms; echo auto > $p/control
+	sleep 2
+	[ "$(cat $p/runtime_status)" = suspended ] ||
+		fail "$a is $(cat $p/runtime_status), nothing to test"
+	once ""
+	st=$(cat $p/runtime_status)
+	echo on > $p/control
+	[ "$st" = suspended ] || fail "$a was woken"
+	[ "$(nw $a)" = 0 ] || fail "wrote to $a"
+	[ "$(grep -c "$a is asleep" $w/err)" = 1 ] ||
+		fail "no word that $a is skipped"
 fi
 
 cleanup

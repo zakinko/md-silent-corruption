@@ -1,6 +1,6 @@
-From e1a16d0fcb349be6289aa508df3cd8e1c4a402e7 Mon Sep 17 00:00:00 2001
+From 46c5788f778e22e25b37e156370975240e34aff2 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Wed, 23 Dec 2026 04:11:53 +0900
+Date: Wed, 23 Dec 2026 05:19:02 +0900
 Subject: [PATCH 4/4] Monitor: check the write caches of all members every ten
  minutes
 
@@ -14,15 +14,15 @@ timeout and start error handling.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- cache.c             | 121 ++++++++++++++++++++++++++++++++++++--------
- man/mdadm.conf.5.in |  10 ++--
- 2 files changed, 106 insertions(+), 25 deletions(-)
+ cache.c             | 123 ++++++++++++++++++++++++++++++++++++--------
+ man/mdadm.conf.5.in |  11 ++--
+ 2 files changed, 109 insertions(+), 25 deletions(-)
 
 diff --git a/cache.c b/cache.c
-index 1f3ee7c8..2c97da82 100644
+index 6ae46b6c..be16c1cc 100644
 --- a/cache.c
 +++ b/cache.c
-@@ -308,14 +308,18 @@ enum cache_said {
+@@ -309,14 +309,18 @@ enum cache_said {
  
  /* Said of a disk at most once a day. */
  enum cache_daily {
@@ -42,7 +42,7 @@ index 1f3ee7c8..2c97da82 100644
  #define CACHE_DAY_SECS		(24 * 60 * 60)
  /* Nothing is sent for this long after the host resumes from a suspend. */
  #define CACHE_RESUME_SECS	30
-@@ -370,7 +374,14 @@ struct cache_disk {
+@@ -371,7 +375,14 @@ struct cache_disk {
  	struct cache_member *members;
  	unsigned int pass;	/* last pass it was there */
  	unsigned int handled;	/* pass it was handled in, 0 if not yet */
@@ -57,7 +57,7 @@ index 1f3ee7c8..2c97da82 100644
  	unsigned int said;	/* CACHE_SAID_* */
  	time_t said_at[CACHE_DAILY];	/* said at most once a day */
  };
-@@ -404,7 +415,7 @@ static struct map_ent *cache_map;
+@@ -405,7 +416,7 @@ static struct map_ent *cache_map;
  
  /*
   * How CACHE reports.  Assemble and Incremental write to stderr and run
@@ -66,7 +66,7 @@ index 1f3ee7c8..2c97da82 100644
   */
  static cache_report_fn cache_reporter;
  static bool cache_oneshot = true;
-@@ -1353,6 +1364,7 @@ static struct cache_disk *cache_disk_seen(const struct cache_array *ca,
+@@ -1361,6 +1372,7 @@ static struct cache_disk *cache_disk_seen(const struct cache_array *ca,
  	if (!cd->kname[0]) {
  		snprintf(cd->kname, sizeof(cd->kname), "%s", kname);
  		snprintf(cd->wwid, sizeof(cd->wwid), "%s", wwid);
@@ -74,7 +74,7 @@ index 1f3ee7c8..2c97da82 100644
  	}
  	cd->pass = cache_pass;
  
-@@ -1373,8 +1385,13 @@ static struct cache_disk *cache_disk_seen(const struct cache_array *ca,
+@@ -1381,8 +1393,13 @@ static struct cache_disk *cache_disk_seen(const struct cache_array *ca,
  	 */
  	if ((cm->pass + 1 < cache_pass ||
  	     memcmp(cm->mapped, ca->mapped, sizeof(cm->mapped)) != 0) &&
@@ -89,7 +89,7 @@ index 1f3ee7c8..2c97da82 100644
  	memcpy(cm->mapped, ca->mapped, sizeof(cm->mapped));
  	cm->pass = cache_pass;
  	return cd;
-@@ -1395,13 +1412,51 @@ static const char * const cache_fail_msg[] = {
+@@ -1403,13 +1420,51 @@ static const char * const cache_fail_msg[] = {
  	[CACHE_FAIL_KEPT] = "the write cache setting did not stay on",
  };
  
@@ -143,7 +143,7 @@ index 1f3ee7c8..2c97da82 100644
  }
  
  /*
-@@ -1428,29 +1483,32 @@ enum cache_how { CACHE_UDEV, CACHE_ASSEMBLE, CACHE_MONITOR };
+@@ -1448,31 +1503,34 @@ static void cache_asleep(struct cache_disk *cd, const char *member, int want)
  
  /*
   * Set the write cache of @cd, seen as @member, to @want through the
@@ -177,13 +177,15 @@ index 1f3ee7c8..2c97da82 100644
 -	/* In Standby: not woken, but asked again next pass. */
 +		page = cache_disk_ask(cd, sysdir, &wp);
 +	/* In Standby: not woken.  A new member is asked again next pass. */
- 	if (page == -2)
+ 	if (page == -2) {
+ 		if ((ct >> 1) != want)
+ 			cache_asleep(cd, member, want);
 -		return false;
 +		return cd->handled != 0;
+ 	}
  	/*
  	 * sd keeps the cache of a write-protected disk off whatever it is
- 	 * told (sd_read_cache_type()), so its copy is not stale and a write
-@@ -1458,12 +1516,19 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+@@ -1481,12 +1539,19 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
  	 * which cannot tell this from a disk merely set read-only.
  	 */
  	if (wp) {
@@ -204,7 +206,7 @@ index 1f3ee7c8..2c97da82 100644
  
  	if (page >= 0 && (page >> 1) != (ct >> 1)) {
  		if (cache_daily(cd, CACHE_DAILY_STALE))
-@@ -1480,11 +1545,13 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+@@ -1503,11 +1568,13 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
  			cache_say(0, member,
  				  "%s does not return its Caching mode page; whether its write cache is %s cannot be confirmed",
  				  cd->kname, want ? "on" : "off");
@@ -219,7 +221,7 @@ index 1f3ee7c8..2c97da82 100644
  		if (disk_holders(sysdir, holder_needs)) {
  			hold = true;
  			if (cache_daily(cd, CACHE_DAILY_HELD))
-@@ -1494,6 +1561,7 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+@@ -1517,6 +1584,7 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
  		} else if (cache_last) {
  			/* A disk that is mute is not waited for. */
  			hold = true;
@@ -227,7 +229,7 @@ index 1f3ee7c8..2c97da82 100644
  			cache_waiting |= !cache_last_mute;
  		}
  	}
-@@ -1515,13 +1583,18 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+@@ -1538,13 +1606,20 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
  					  "failed to tell sd that %s caches (%s)",
  					  cd->kname, strerror(err));
  		}
@@ -240,15 +242,17 @@ index 1f3ee7c8..2c97da82 100644
  		return true;
  	}
  
-+	/* Changed back after it was set, as a resume can do. */
++	/* Changed back after it was set: the disk, or only sd's copy. */
 +	if (cd->set == want && cache_daily(cd, CACHE_DAILY_BACK))
 +		cache_say(0, member,
-+			  "the write cache of %s was changed back to %s; setting it %s again",
++			  "the %s of %s was changed back to %s; setting it %s again",
++			  page >= 0 && (page >> 1) != want ?
++			  "write cache" : "cache_type",
 +			  cd->kname, want ? "off" : "on", want ? "on" : "off");
  	if (is_part && cache_once(&cd->said, CACHE_SAID_PART))
  		cache_say(0, member,
  			  "%s is a partition; the write cache of %s is shared with all else on that disk",
-@@ -1546,16 +1619,18 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
+@@ -1569,16 +1644,18 @@ static bool cache_disk_set(struct cache_disk *cd, const char *member,
  		cache_settle_at = cache_wrote_at + CACHE_SETTLE_SECS;
  	}
  	if (err) {
@@ -270,7 +274,7 @@ index 1f3ee7c8..2c97da82 100644
  	return true;
  }
  
-@@ -1574,7 +1649,8 @@ static bool cache_member(const struct cache_array *ca, struct mdinfo *sra,
+@@ -1597,7 +1674,8 @@ static bool cache_member(const struct cache_array *ca, struct mdinfo *sra,
  	if (is_part < 0)
  		return false;
  	cd = cache_disk_seen(ca, d->sys_name, sysdir);
@@ -280,15 +284,15 @@ index 1f3ee7c8..2c97da82 100644
  		return cd->on;
  
  	if (disk_skips_page8(sysdir) ||
-@@ -1590,6 +1666,7 @@ static bool cache_member(const struct cache_array *ca, struct mdinfo *sra,
- 		return cd->on;
+@@ -1619,6 +1697,7 @@ static bool cache_member(const struct cache_array *ca, struct mdinfo *sra,
+ 			return cd->on;
  	}
  	cd->handled = cache_pass;
 +	cd->check_at = cache_pass_now + CACHE_CHECK_SECS;
  	return cd->on;
  }
  
-@@ -1736,7 +1813,7 @@ static void cache_forget(void)
+@@ -1765,7 +1844,7 @@ static void cache_forget(void)
   * in error handling would wait for that to end, so its state is looked at
   * first, for as long as error handling can be expected to take.  A disk
   * that runtime PM has suspended took the commands for that.  One that does
@@ -297,7 +301,7 @@ index 1f3ee7c8..2c97da82 100644
   */
  static void cache_settle(void)
  {
-@@ -1794,7 +1871,7 @@ int cache_rules_waiting(void)
+@@ -1823,7 +1902,7 @@ int cache_rules_waiting(void)
  
  /*
   * For Monitor, on every pass, after the events of all arrays: handle the
@@ -307,10 +311,10 @@ index 1f3ee7c8..2c97da82 100644
  void cache_rules_monitor(const char *devname, const char *devnm)
  {
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index 05e13342..96e1f3b9 100644
+index 200903b4..e32b5a1b 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -680,8 +680,10 @@ page size.  The monitor puts it back when it was changed.
+@@ -684,8 +684,11 @@ page size.  The monitor puts it back when it was changed.
  
  .RS 4
  .I mdadm \-\-monitor
@@ -319,11 +323,12 @@ index 05e13342..96e1f3b9 100644
 +handles a member when it is new to it, and looks at every disk again every
 +ten minutes, or on every pass when
 +.B \-\-delay
-+is longer.  It does not watch RAID0 and linear arrays.
++is longer.  Being asked may restart the standby timer that some disks run
++by themselves.  It does not watch RAID0 and linear arrays.
  
  A write to
  .I cache_type
-@@ -696,7 +698,9 @@ one missing or with one copy, RAID0 and linear, and any array that
+@@ -703,7 +706,9 @@ one missing or with one copy, RAID0 and linear, and any array that
  resyncs, recovers or reshapes or still has that to do.  A spare or a
  member being rebuilt is not needed in that sense and is set at once.
  
