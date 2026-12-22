@@ -1,4 +1,4 @@
-From 19f2b7a4de28edb4d1e9b7bb521ef155287110d9 Mon Sep 17 00:00:00 2001
+From b96a3f166bf098b9e6cba34c45c3b19746850b3f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -1537,7 +1537,7 @@ index baffb2b..a1276a3 100644
  extern bool conf_get_probing_ddf_extended(void);
  extern bool conf_get_imsm_disable_orom(void);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a70986..f76d8ab 100644
+index 4a70986..420bcae 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -61,6 +61,7 @@ struct state {
@@ -1840,7 +1840,7 @@ index 4a70986..f76d8ab 100644
 + */
 +struct erc_note {
 +	bool failed;
-+	char md[32];
++	char md[40];
 +	char drive[40];
 +	char msg[160];
 +};
