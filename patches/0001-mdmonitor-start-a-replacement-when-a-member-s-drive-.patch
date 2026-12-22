@@ -1,4 +1,4 @@
-From f63fe06c39bd30e94fa1dd3336c41a0581ee4fef Mon Sep 17 00:00:00 2001
+From 7a09baed7d13afa9d578e32319d03e7653f44fbe Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive

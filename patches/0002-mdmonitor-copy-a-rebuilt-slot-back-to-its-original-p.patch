@@ -1,4 +1,4 @@
-From 839f1ddb8d007279ba4f0c08201297ccf2f73023 Mon Sep 17 00:00:00 2001
+From 1f0c95d9001e09dd03f43922d317ca8c410b77bb Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 18:35:38 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -478,7 +478,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index 21585016..429e4c2c 100644
+index 21585016..c113afef 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -1486,14 +1486,14 @@ index 21585016..429e4c2c 100644
 +	 */
 +	if (arr->gave_target && arr->gave_slot == s) {
 +		dev_t sid = member_devid(sp);
-+		bool same_dev = sid == arr->gave_target &&
++		bool same_number = sid == arr->gave_target &&
 +				devid_gen(sid) == arr->gave_gen;
 +
 +		/* the disk cannot be told this time: the memory stays */
 +		if (member_ident(sid, ident, sizeof(ident)) < 0)
 +			goto out;
 +		/* not read when given up: filled in from the same device */
-+		if (arr->gave_unread && same_dev) {
++		if (arr->gave_unread && same_number) {
 +			snprintf(arr->gave_ident, sizeof(arr->gave_ident), "%s",
 +				 ident);
 +			arr->gave_unread = false;
@@ -1503,7 +1503,7 @@ index 21585016..429e4c2c 100644
 +		 * else by number and generation.
 +		 */
 +		if (ident_same_kind(ident, arr->gave_ident) ?
-+		    strcmp(ident, arr->gave_ident) == 0 : same_dev)
++		    strcmp(ident, arr->gave_ident) == 0 : same_number)
 +			goto out;
 +		arr->gave_target = 0;
 +	}
