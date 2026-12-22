@@ -1,4 +1,4 @@
-From fcf8e64714d1eeaa5378cd261bdf76a43ef3c739 Mon Sep 17 00:00:00 2001
+From ba318f7bd2d0a0385c610a5d896563e6703a02c6 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:42:53 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -31,9 +31,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in     |  64 ++++
  mdadm.h                 |  25 ++
  mdmonitor.c             |  34 +-
- replace.c               | 696 ++++++++++++++++++++++++++++++++++++++++
+ replace.c               | 695 ++++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace | 126 ++++++++
- 8 files changed, 1026 insertions(+), 5 deletions(-)
+ 8 files changed, 1025 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -419,10 +419,10 @@ index 4a709862..04f230c9 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..5bef7c6e
+index 00000000..1823ee32
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,695 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -766,13 +766,13 @@ index 00000000..5bef7c6e
 +	for (d = rpl_drives; d; d = d->next)
 +		if (strcmp(d->name, disk) == 0)
 +			break;
++	if (d && strcmp(d->ident, ident) == 0)
++		return d;
 +	if (!d) {
 +		d = xcalloc(1, sizeof(*d));
 +		snprintf(d->name, sizeof(d->name), "%s", disk);
 +		d->next = rpl_drives;
 +		rpl_drives = d;
-+	} else if (strcmp(d->ident, ident) == 0) {
-+		return d;
 +	} else {
 +		/* another disk at the same node: forget the old one */
 +		struct rpl_drive *next = d->next;
@@ -1020,7 +1020,6 @@ index 00000000..5bef7c6e
 +	prune_list(sra, arr->marked, &arr->nr_marked);
 +	prune_list(sra, arr->reported, &arr->nr_reported);
 +}
-+
 +
 +/**
 + * replace_check() - act on one array's members after a Monitor pass.

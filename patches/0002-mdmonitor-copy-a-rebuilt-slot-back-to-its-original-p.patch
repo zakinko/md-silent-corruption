@@ -1,4 +1,4 @@
-From 63c6875b71ff243c69c54c32d36c99497a35e406 Mon Sep 17 00:00:00 2001
+From d5379e80e455ca703249918dab8db15514c28124 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:42:53 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -29,9 +29,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h                 |   8 +-
  mdmonitor.c             |  15 ++-
  policy.c                |  27 +++++
- replace.c               | 239 +++++++++++++++++++++++++++++++++++++++-
+ replace.c               | 240 +++++++++++++++++++++++++++++++++++++++-
  tests/07monitor-replace |  50 ++++++++-
- 8 files changed, 399 insertions(+), 11 deletions(-)
+ 8 files changed, 400 insertions(+), 11 deletions(-)
 
 diff --git a/config.c b/config.c
 index 47a85fe3..06161958 100644
@@ -306,7 +306,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index 5bef7c6e..e7057353 100644
+index 1823ee32..8ca8a213 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -362,7 +362,7 @@ index 5bef7c6e..e7057353 100644
  	free(a);
  }
  
-@@ -596,14 +620,170 @@ static void prune_marked(struct rpl_array *arr, struct mdinfo *sra)
+@@ -596,13 +620,170 @@ static void prune_marked(struct rpl_array *arr, struct mdinfo *sra)
  	prune_list(sra, arr->reported, &arr->nr_reported);
  }
  
@@ -518,9 +518,9 @@ index 5bef7c6e..e7057353 100644
 +	if (!rc->smart ||
 +	    !whole_disk_name(member_devid(spare), disk, sizeof(disk)))
 +		return false;
-+	return predict_failure(rpl_drive(disk), rc) != NULL;
++	return predict_failure(rpl_drive(disk), rc);
 +}
- 
++
  /**
   * replace_check() - act on one array's members after a Monitor pass.
   * @devnm: the array.
@@ -534,7 +534,7 @@ index 5bef7c6e..e7057353 100644
  		   void (*event)(enum replace_event ev, const char *why,
  				 const char *dev))
  {
-@@ -614,8 +794,10 @@ void replace_check(char *devnm,
+@@ -613,8 +794,10 @@ void replace_check(char *devnm,
  	int uuid[4];
  	int free_spares = 0;
  	int members = 0;
@@ -546,7 +546,7 @@ index 5bef7c6e..e7057353 100644
  		return;
  
  	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
-@@ -641,6 +823,8 @@ void replace_check(char *devnm,
+@@ -640,6 +823,8 @@ void replace_check(char *devnm,
  		    (!dev->component_size || !sra->component_size ||
  		     dev->component_size >= sra->component_size)) {
  			free_spares++;
@@ -555,7 +555,7 @@ index 5bef7c6e..e7057353 100644
  		}
  
  	/*
-@@ -673,6 +857,11 @@ void replace_check(char *devnm,
+@@ -672,6 +857,11 @@ void replace_check(char *devnm,
  		    (dev->disk.state & (1 << MD_DISK_FAULTY)))
  			continue;
  
@@ -567,7 +567,7 @@ index 5bef7c6e..e7057353 100644
  		if (!whole_disk_name(member_devid(dev), disk, sizeof(disk)))
  			continue;
  		drv = rpl_drive(disk);
-@@ -692,5 +881,49 @@ void replace_check(char *devnm,
+@@ -691,5 +881,49 @@ void replace_check(char *devnm,
  		}
  	}
  
