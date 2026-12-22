@@ -90,7 +90,6 @@ jobs:
             patches: '000[1234568]-*'
             extra: ../ci/controls/libata-eh-every-command-without-a-qc.patch
             expect_fail: |
-              libata-deferred-write: a command that was never sent fails
               libata-deferred-discard: a command that was never sent fails
               passthru-race-atapi: fails, as it always did
     name: ${{ matrix.name }}

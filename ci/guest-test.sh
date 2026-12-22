@@ -437,10 +437,11 @@ sata_deferred_case() {	# name write-bytes-per-second command
 deferred_case() {
 	find_sata libata-deferred || return
 	dd if=/dev/zero of=/zero bs=512 count=1 2>/dev/null
-	# ATA_16, WRITE DMA of one sector at 16 or 32 MiB, 2 s timeout; the
-	# drive is held for 16 s
+	# ATA_16, WRITE DMA of one sector at 16 or 32 MiB, 7 s timeout, the
+	# least SG_IO takes; the drive is held for 16 s.  With no retries
+	# left it fails without going through EH
 	sata_deferred_case write 4096 \
-		'case % in 16) h=00 m=80;; 32) h=01 m=00;; esac; sg_raw -t 2 -s 512 -i /zero /dev/'$sd' 85 0c 06 00 00 00 01 00 00 00 $m 00 $h 40 ca 00'
+		'case % in 16) h=00 m=80;; 32) h=01 m=00;; esac; sg_raw -t 7 -s 512 -i /zero /dev/'$sd' 85 0c 06 00 00 00 01 00 00 00 $m 00 $h 40 ca 00'
 	# a discard, for which sd sets 30 s; the drive is held for 51 s
 	echo "discard_max_bytes $(cat /sys/block/$sd/queue/discard_max_bytes)"
 	sata_deferred_case discard 1280 \
@@ -449,20 +450,23 @@ deferred_case() {
 
 # SG_IO commands the drive completes after the timeout, before EH runs:
 # the second read is charged four seconds, and EH held back eight.
+# SG_IO raises any timeout to at least 7 s (BLK_MIN_SG_TIMEOUT), and the
+# block layer may see it a second or two later: the drive is held for
+# 12 s, and EH for another 10 s after the timeout
 sg_race_case() {	# name device throttle-id prefill-size length cdb...
 	echo "=== passthru-race-$1"
 	name=$1 dev=$2 id=$3 fill=$4 len=$5
 	shift 5
-	echo "QMP-THROTTLE $id 0 $((${fill%k} * 256))"
+	echo "QMP-THROTTLE $id 0 $((${fill%k} * 1024 / 12))"
 	sleep 5
 	dd if=$dev of=/dev/null bs=$fill count=1 iflag=direct 2>/dev/null
 	tmo=$(iotmo ${dev#/dev/})
 	dmesg -c >/dev/null
-	echo 8000 > $knob
-	out=$(sg_raw -v -t 1 -r $len $dev "$@" 2>&1)
+	echo 10000 > $knob
+	out=$(sg_raw -v -t 7 -r $len $dev "$@" 2>&1)
 	rc=$?
 	echo 0 > $knob
-	echo "sg_raw rc=$rc"
+	echo "sg_raw rc=$rc iotmo_cnt $tmo -> $(iotmo ${dev#/dev/})"
 	echo "$out" | head -20
 	echo "QMP-THROTTLE $id 0 0"
 	expect "passthru-race-$name-control: the command timed out" \
@@ -502,7 +506,7 @@ sg_timeout_case() {	# name device throttle-id prefill-size length cdb...
 	dd if=$dev of=/dev/null bs=$fill count=1 iflag=direct 2>&1
 	dmesg -c >/dev/null
 	tmo=$(cat /sys/block/${dev#/dev/}/device/iotmo_cnt)
-	out=$(sg_raw -v -t 2 -r $len $dev "$@" 2>&1)
+	out=$(sg_raw -v -t 7 -r $len $dev "$@" 2>&1)
 	echo "sg_raw rc=$?"
 	echo "$out" | head -30
 	dmesg | grep -E "ata[0-9]" | tail -20

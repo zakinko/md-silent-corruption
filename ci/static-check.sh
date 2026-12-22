@@ -10,7 +10,7 @@
 # every patch.
 set -u
 n=${1:?number of patches}
-objs="drivers/scsi/scsi_lib.o drivers/nvme/host/core.o drivers/nvme/host/pci.o drivers/nvme/host/tcp.o drivers/nvme/host/rdma.o drivers/nvme/host/fc.o drivers/nvme/host/apple.o fs/btrfs/bio.o fs/nilfs2/file.o fs/nilfs2/super.o drivers/ata/libata-scsi.o drivers/ata/libata-eh.o drivers/ata/libata-core.o"
+objs="drivers/scsi/scsi_lib.o drivers/nvme/host/core.o drivers/nvme/host/pci.o drivers/nvme/host/tcp.o drivers/nvme/host/rdma.o drivers/nvme/host/fc.o drivers/nvme/host/apple.o fs/btrfs/bio.o fs/nilfs2/file.o fs/nilfs2/super.o drivers/ata/libata-scsi.o"
 out=$PWD/../static
 mkdir -p "$out"
 rc=0
