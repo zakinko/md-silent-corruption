@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       jobs:
-        description: 'all, or static for the static checks alone'
+        description: 'all, or static or qemu for that part alone'
         default: all
 
 concurrency:
@@ -155,7 +155,7 @@ jobs:
     # W=123 with gcc and clang, sparse, smatch and checkpatch over each
     # step of the series; only on request, as it builds the md objects
     # many times over
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.jobs != 'qemu'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:

@@ -377,12 +377,14 @@ sg_timeout_case() {	# name device throttle-id prefill-size length cdb...
 	sleep 5
 	dd if=$dev of=/dev/null bs=$fill count=1 iflag=direct 2>&1
 	dmesg -c >/dev/null
+	tmo=$(cat /sys/block/${dev#/dev/}/device/iotmo_cnt)
 	out=$(sg_raw -v -t 2 -r $len $dev "$@" 2>&1)
 	echo "sg_raw rc=$?"
 	echo "$out" | head -30
 	dmesg | grep -E "ata[0-9]" | tail -20
-	expect "passthru-timeout-$name-control: libata EH saw the command time out" \
-		$(dmesg | grep -qE "Emask 0x[0-9a-f]+ \(timeout\)"; echo $?)
+	# not from the log: libata does not report a failed ATA pass-through
+	expect "passthru-timeout-$name-control: the command timed out" \
+		$([ $(($(cat /sys/block/${dev#/dev/}/device/iotmo_cnt))) -gt $((tmo)) ]; echo $?)
 	expect "passthru-timeout-$name: SG_IO host_status says timeout" \
 		$(echo "$out" | grep -q "DID_TIME_OUT"; echo $?)
 	echo "QMP-THROTTLE $id 0 0"
