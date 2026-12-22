@@ -1,4 +1,4 @@
-From 7a02d61ec1835238121c9ba0484dd405f495a305 Mon Sep 17 00:00:00 2001
+From d54d038b5b7ead021f5a81e7606836ad60dabb4a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:45:02 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -33,14 +33,14 @@ is still the same disk, and with a bounded number of tries.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  config.c                |   8 +
- man/mdadm.8.in          |  46 ++-
- man/mdadm.conf.5.in     |  86 ++++-
+ man/mdadm.8.in          |  47 ++-
+ man/mdadm.conf.5.in     |  89 ++++-
  mdadm.h                 |  10 +-
- mdmonitor.c             |  23 +-
+ mdmonitor.c             |  22 +-
  policy.c                |  27 ++
- replace.c               | 683 +++++++++++++++++++++++++++++++++++++++-
- tests/07monitor-replace | 178 ++++++++++-
- 8 files changed, 1032 insertions(+), 29 deletions(-)
+ replace.c               | 748 +++++++++++++++++++++++++++++++++++++++-
+ tests/07monitor-replace | 178 +++++++++-
+ 8 files changed, 1100 insertions(+), 29 deletions(-)
 
 diff --git a/config.c b/config.c
 index 2687cc46..8f2ac08f 100644
@@ -69,10 +69,10 @@ index 2687cc46..8f2ac08f 100644
  			pr_err("unrecognised word on REPLACE line: %s\n", w);
  	}
 diff --git a/man/mdadm.8.in b/man/mdadm.8.in
-index bc8c80f7..3e7e7f2b 100644
+index a8989796..0526d505 100644
 --- a/man/mdadm.8.in
 +++ b/man/mdadm.8.in
-@@ -2635,6 +2635,47 @@ also a drive that the single pass did not read, with the reason.  The
+@@ -2637,6 +2637,48 @@ also a drive that the single pass did not read, with the reason.  The
  second argument is the drive.  It is reported once for each drive.
  (syslog priority: Warning)
  
@@ -89,7 +89,8 @@ index bc8c80f7..3e7e7f2b 100644
 +A copyback has completed and the slot is back on its home disk.  The
 +kernel marks the device the slot was moved from faulty, as it would if
 +that device had failed during the copy, so it is left faulty in the
-+array.  Check it, then remove it and add it back as a spare.
++array.  Check it, then remove it and add it back as a spare.  Also
++reported when that device is removed by hand after the copy finished.
 +(syslog priority: Warning)
 +
 +.TP
@@ -120,12 +121,12 @@ index bc8c80f7..3e7e7f2b 100644
  .TP
  .B TestMessage
  An array was found at startup, and the
-@@ -2650,7 +2691,10 @@ Only
+@@ -2652,7 +2694,10 @@ Only
  .B SparesMissing,
  .B FailurePredicted,
  .B ReplacementStarted,
--.B DuplicateWwid
-+.B DuplicateWwid,
+-.B DuplicateDiskId
++.B DuplicateDiskId,
 +.B CopybackFinished,
 +.B CopybackDeferred,
 +.B CopybackFailed
@@ -133,7 +134,7 @@ index bc8c80f7..3e7e7f2b 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index fe92e1b9..429cf05b 100644
+index 11bfaf6a..02889516 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
 @@ -634,7 +634,9 @@ the member to fail.  The member is marked
@@ -147,7 +148,7 @@ index fe92e1b9..429cf05b 100644
  .RS 4
  .TP
  .B smart=yes
-@@ -703,7 +705,8 @@ array.  The paths of a dm-multipath device are not counted.
+@@ -716,7 +718,8 @@ multipath device are not counted.
  
  With
  .BR \-\-oneshot ,
@@ -157,7 +158,7 @@ index fe92e1b9..429cf05b 100644
  .BR FailurePredicted ,
  and a drive the single pass did not read with
  .BR SmartUnreadable .
-@@ -712,6 +715,8 @@ With a
+@@ -725,6 +728,8 @@ With a
  .B REPLACE
  line that has
  .B smart=yes
@@ -166,7 +167,7 @@ index fe92e1b9..429cf05b 100644
  and no mail address or program,
  .B "mdadm \-\-monitor \-\-scan"
  still runs.
-@@ -737,9 +742,80 @@ gets its baseline then.  When a different drive appears under the same
+@@ -750,9 +755,83 @@ gets its baseline then.  When a different drive appears under the same
  name, the baselines are taken again.  A drive with neither a wwid of
  its own nor a serial number cannot be told from another drive later
  found under the same name, so its counters are not compared at all.
@@ -218,10 +219,13 @@ index fe92e1b9..429cf05b 100644
 +when that cannot be read three times, the device is added back all the
 +same and
 +.B CopybackFailed
-+is reported.  If the disk the
-+slot is copied to fails, before or after the copy, or the kernel takes
-+it to rebuild another slot, or the device leaves the slot or is
-+removed by hand, the copyback is called off.  When
++is reported, unless the disk has neither a wwid nor a serial number:
++then only the superblock could tell it, and it is not added back.  If
++the disk the slot is copied to fails, before or after the copy, or the
++kernel takes it to rebuild another slot, or the device leaves the slot
++or is removed by hand, the copyback is called off.  A device removed
++by hand after the copy has finished ends it with
++.BR CopybackFinished .  When
 +.B want_replacement
 +is taken off the member before the copy starts, the slot is taken to
 +be where it should be and is not copied back again.  These end with
@@ -249,7 +253,7 @@ index fe92e1b9..429cf05b 100644
  .RE
  
  .TP
-@@ -888,7 +964,7 @@ MONITORDELAY 60
+@@ -901,7 +980,7 @@ MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
  .br
@@ -259,7 +263,7 @@ index fe92e1b9..429cf05b 100644
  .SH SEE ALSO
  .BR mdadm (8),
 diff --git a/mdadm.h b/mdadm.h
-index e0464f35..ae416f64 100644
+index ecfceb43..e5fb96d0 100644
 --- a/mdadm.h
 +++ b/mdadm.h
 @@ -1423,6 +1423,7 @@ void domain_add(struct domainlist **domp, char *domain);
@@ -286,7 +290,7 @@ index e0464f35..ae416f64 100644
  enum replace_event {
 @@ -1442,6 +1445,11 @@ enum replace_event {
  	REPLACE_STARTED,
- 	REPLACE_DUPLICATE_WWID,
+ 	REPLACE_DUPLICATE_DISK_ID,
  	REPLACE_UNREADABLE,
 +	REPLACE_COPYBACK,
 +	REPLACE_COPYBACK_SPARE,
@@ -301,17 +305,17 @@ index e0464f35..ae416f64 100644
  extern void replace_add(char *devnm);
  extern void replace_read(void);
 -extern void replace_check(char *devnm,
-+extern void replace_check(char *devnm, char *devname, bool degraded,
++extern void replace_check(char *devnm, char *devname,
  			  void (*event)(enum replace_event ev, const char *why,
  					const char *dev));
  extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 1740dda8..df1c8f48 100644
+index 68ac6e2e..33d40560 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -91,6 +91,11 @@ enum event {
  	EVENT_REPLACEMENT_STARTED,
- 	EVENT_DUPLICATE_WWID,
+ 	EVENT_DUPLICATE_DISK_ID,
  	EVENT_SMART_UNREADABLE,
 +	EVENT_COPYBACK_STARTED,
 +	EVENT_COPYBACK_SPARE,
@@ -323,7 +327,7 @@ index 1740dda8..df1c8f48 100644
  	EVENT_FAIL,
 @@ -112,6 +117,11 @@ mapping_t events_map[] = {
  	{"ReplacementStarted", EVENT_REPLACEMENT_STARTED},
- 	{"DuplicateWwid", EVENT_DUPLICATE_WWID},
+ 	{"DuplicateDiskId", EVENT_DUPLICATE_DISK_ID},
  	{"SmartUnreadable", EVENT_SMART_UNREADABLE},
 +	{"CopybackStarted", EVENT_COPYBACK_STARTED},
 +	{"CopybackSpareAdded", EVENT_COPYBACK_SPARE},
@@ -342,19 +346,19 @@ index 1740dda8..df1c8f48 100644
  		pr_err("No mail address or alert command - not monitoring.\n");
  		return 1;
  	}
-@@ -630,6 +640,9 @@ static bool is_email_event(const enum event event_enum)
+@@ -631,6 +641,9 @@ static bool is_email_event(const enum event event_enum)
  	EVENT_FAILURE_PREDICTED,
  	EVENT_REPLACEMENT_STARTED,
- 	EVENT_DUPLICATE_WWID,
+ 	EVENT_DUPLICATE_DISK_ID,
 +	EVENT_COPYBACK_FAILED,
 +	EVENT_COPYBACK_FINISHED,
 +	EVENT_COPYBACK_DEFERRED,
  	EVENT_TEST_MESSAGE
  	};
  	unsigned int i;
-@@ -777,6 +790,11 @@ static void replace_event(enum replace_event ev, const char *why,
+@@ -778,6 +791,11 @@ static void replace_event(enum replace_event ev, const char *why,
  		[REPLACE_STARTED] = EVENT_REPLACEMENT_STARTED,
- 		[REPLACE_DUPLICATE_WWID] = EVENT_DUPLICATE_WWID,
+ 		[REPLACE_DUPLICATE_DISK_ID] = EVENT_DUPLICATE_DISK_ID,
  		[REPLACE_UNREADABLE] = EVENT_SMART_UNREADABLE,
 +		[REPLACE_COPYBACK] = EVENT_COPYBACK_STARTED,
 +		[REPLACE_COPYBACK_SPARE] = EVENT_COPYBACK_SPARE,
@@ -364,13 +368,12 @@ index 1740dda8..df1c8f48 100644
  	};
  
  	alert(map[ev], why, 0, replace_array, disc);
-@@ -800,7 +818,8 @@ static void replace_pass(struct state *statelist)
+@@ -801,7 +819,7 @@ static void replace_pass(struct state *statelist)
  			continue;
  		st->replace_due = false;
  		replace_array = st->devname;
 -		replace_check(st->devnm, replace_event);
-+		replace_check(st->devnm, st->devname,
-+			      st->active < st->raid, replace_event);
++		replace_check(st->devnm, st->devname, replace_event);
  	}
  }
  
@@ -413,7 +416,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index d6391a0e..de82d0b0 100644
+index eaea9ab8..75516c51 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -442,7 +445,7 @@ index d6391a0e..de82d0b0 100644
   * Everything here lives in the monitor's memory and starts again when
   * the monitor does.
   */
-@@ -46,6 +57,10 @@
+@@ -47,6 +58,10 @@
  /* every flag state_show() can print, with commas and newline: 113 bytes */
  #define RPL_STATE_LEN		(128)
  
@@ -453,7 +456,7 @@ index d6391a0e..de82d0b0 100644
  /*
   * The command layouts below follow smartmontools (atacmds.cpp,
   * scsiata.cpp, scsicmds.cpp) and SAT-3 for ATA PASS-THROUGH (16); the
-@@ -201,6 +216,28 @@ struct rpl_mark {
+@@ -209,6 +224,28 @@ struct rpl_mark {
  	unsigned int seen;
  };
  
@@ -482,7 +485,7 @@ index d6391a0e..de82d0b0 100644
  /* an array, by UUID, and the members this monitor marked */
  struct rpl_array {
  	int uuid[4];
-@@ -210,6 +247,31 @@ struct rpl_array {
+@@ -218,6 +255,33 @@ struct rpl_array {
  	/* members and spares whose prediction has been reported */
  	struct rpl_mark reported[MAX_DISKS];
  	int nr_reported;
@@ -511,35 +514,46 @@ index d6391a0e..de82d0b0 100644
 +	int cb_missing;
 +	/* a copyback waiting for spares to be taken out has been reported */
 +	bool cb_deferred;
++	/* an identity that could not be read has been said so */
++	bool cb_unread_said;
  	struct rpl_array *next;
  };
  
-@@ -738,6 +800,24 @@ static void report_dups(struct mdinfo *sra, rpl_event_fn event)
- 	}
+@@ -833,6 +897,33 @@ static bool both_differ(const char *a, const char *b)
+ 	return a[0] && b[0] && strcmp(a, b) != 0;
  }
  
 +/*
 + * The wwid or serial number of the disk a member lives on, empty when it
-+ * has neither; -1 when it could not be read this time.
++ * has neither or shares it; -1 when it could not be read this time.
 + */
 +static int member_ident(dev_t devid, char *ident, size_t len)
 +{
-+	char disk[NAME_MAX];
-+	enum rpl_ident kind;
++	char disk[NAME_MAX], seq[32];
 +
 +	ident[0] = 0;
 +	if (!whole_disk_name(devid, disk, sizeof(disk)))
 +		return 0;
-+	kind = disk_ident(disk, ident, len);
-+	if (kind != RPL_IDENT_STRONG)
-+		ident[0] = 0;
-+	return kind == RPL_IDENT_UNREAD ? -1 : 0;
++	return disk_ident(disk, ident, len, seq, sizeof(seq));
++}
++
++/*
++ * Two identities of a member's disk tell different disks.  A wwid
++ * against a serial number says nothing: a wwid found shared, or
++ * readable again, turns one into the other on the same disk.
++ */
++static bool ident_differs(const char *a, const char *b)
++{
++	const char *ca = strchr(a, ':'), *cb = strchr(b, ':');
++
++	return ca && cb && ca - a == cb - b && strncmp(a, b, (size_t)(ca - a)) == 0 &&
++	       strcmp(a, b) != 0;
 +}
 +
  static struct rpl_drive *rpl_drive(const char *disk)
  {
  	static unsigned int gen;
-@@ -956,19 +1036,40 @@ out:
+@@ -1094,19 +1185,51 @@ out:
  	return drv->why;
  }
  
@@ -577,15 +591,26 @@ index d6391a0e..de82d0b0 100644
 + */
 +static int dev_faulty(struct mdinfo *sra, struct mdinfo *dev)
 +{
-+	int faulty = member_word(sra, dev, "faulty");
++	char buf[RPL_STATE_LEN];
++	char *w, *save = NULL;
++	bool faulty = false, blocked = false;
 +
-+	if (faulty <= 0)
-+		return faulty;
-+	return member_word(sra, dev, "blocked") == 0 ? 1 : -1;
++	/* one read, so both words are of the same moment */
++	if (sysfs_get_str(sra, dev, "state", buf, sizeof(buf)) <= 0)
++		return -1;
++	for (w = strtok_r(buf, ",\n", &save); w; w = strtok_r(NULL, ",\n", &save)) {
++		if (strcmp(w, "faulty") == 0)
++			faulty = true;
++		else if (strcmp(w, "blocked") == 0)
++			blocked = true;
++	}
++	if (!faulty)
++		return 0;
++	return blocked ? -1 : 1;
  }
  
  static dev_t member_devid(struct mdinfo *dev)
-@@ -1100,6 +1201,11 @@ static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
+@@ -1242,6 +1365,11 @@ static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
  
  static void rpl_array_free(struct rpl_array *a)
  {
@@ -597,7 +622,7 @@ index d6391a0e..de82d0b0 100644
  	free(a);
  }
  
-@@ -1232,6 +1338,65 @@ static void prune_list(struct mdinfo *sra, struct rpl_mark *list, int *nr)
+@@ -1373,6 +1501,65 @@ static void prune_list(struct mdinfo *sra, struct rpl_mark *list, int *nr)
  	}
  }
  
@@ -663,7 +688,7 @@ index d6391a0e..de82d0b0 100644
  /* a device with no slot that md could rebuild or replace a member onto */
  static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  {
-@@ -1242,6 +1407,403 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
+@@ -1383,6 +1570,420 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  		dev->component_size >= sra->component_size);
  }
  
@@ -718,8 +743,7 @@ index d6391a0e..de82d0b0 100644
 +			 * and another disk may come under the same number.
 +			 */
 +			same = (id == sl->last &&
-+				!(ident[0] && sl->last_ident[0] &&
-+				  strcmp(ident, sl->last_ident) != 0)) ||
++				!ident_differs(ident, sl->last_ident)) ||
 +			       (ident[0] && strcmp(ident, sl->last_ident) == 0);
 +			/*
 +			 * Taken over by the replacement seen in the slot, or
@@ -830,16 +854,18 @@ index d6391a0e..de82d0b0 100644
 +static int copyback_same_disk(struct rpl_array *arr)
 +{
 +	char ident[RPL_IDENT_LEN];
-+	int uuid[4], number;
++	int uuid[4], number, ret;
 +
 +	if (arr->cb_number < 0)
 +		return 0;
 +	if (member_ident(arr->copyback, ident, sizeof(ident)) < 0)
 +		return -1;
-+	if (strcmp(ident, arr->cb_ident) != 0)
++	if (ident_differs(ident, arr->cb_ident))
 +		return 0;
-+	if (!member_super(arr->devnm, arr->copyback, uuid, &number))
-+		return -1;
++	/* no superblock of this array: another disk */
++	ret = member_super(arr->devnm, arr->copyback, uuid, &number);
++	if (ret <= 0)
++		return ret;
 +	return same_uuid(uuid, arr->uuid, 0) && number == arr->cb_number;
 +}
 +
@@ -893,6 +919,14 @@ index d6391a0e..de82d0b0 100644
 +	if (!dev || !target) {
 +		if (arr->cb_missing++ < 1)
 +			return;
++		if (!dev && arr->cb_synced) {
++			/* the copy had finished; only the faulty device went */
++			event(REPLACE_COPYBACK_FINISHED,
++			      "device removed after the copy finished",
++			      arr->cb_disc);
++			copyback_done(arr);
++			return;
++		}
 +		copyback_drop(arr, sra, dev,
 +			      !dev ? "device removed by someone else" :
 +				     "copy target removed", event);
@@ -1040,6 +1074,14 @@ index d6391a0e..de82d0b0 100644
 +		arr->cb_next = now + RPL_ADD_GAP;
 +		return;
 +	}
++	/* without a wwid or serial number only the superblock tells */
++	if (same < 0 && !arr->cb_ident[0]) {
++		event(REPLACE_COPYBACK_FAILED,
++		      "device could not be checked; not added back",
++		      arr->cb_disc);
++		copyback_done(arr);
++		return;
++	}
 +	/*
 +	 * Checked just before the add, which opens the same major:minor;
 +	 * 'S' adds it as a new spare rather than re-adding the old role.
@@ -1067,7 +1109,7 @@ index d6391a0e..de82d0b0 100644
  /* the drive under @dev predicts failure */
  static const char *dev_failing(struct mdinfo *dev, const struct replace_conf *rc)
  {
-@@ -1347,13 +1909,96 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
+@@ -1505,14 +2106,113 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
  	event(REPLACE_PREDICTED, why, disc);
  }
  
@@ -1104,8 +1146,14 @@ index d6391a0e..de82d0b0 100644
 +		return;
 +	}
 +	/* the disk that failed out of the slot, put back: not copied to */
-+	if (member_ident(member_devid(sp), ident, sizeof(ident)) < 0 ||
-+	    (ident[0] && strcmp(ident, arr->slots[s].lost_ident) == 0))
++	if (member_ident(member_devid(sp), ident, sizeof(ident)) < 0) {
++		if (!arr->cb_unread_said)
++			pr_err("%s: cannot read the identity of %s; copyback waits\n",
++			       arr->devnm, sp->sys_name + 4);
++		arr->cb_unread_said = true;
++		goto out;
++	}
++	if (ident[0] && strcmp(ident, arr->slots[s].lost_ident) == 0)
 +		goto out;
 +	if (spares > 1 || free_spares != 1) {
 +		if (spares > 1 && !arr->cb_deferred) {
@@ -1138,8 +1186,17 @@ index d6391a0e..de82d0b0 100644
 +	dev_node(dev->sys_name + 4, arr->cb_disc, sizeof(arr->cb_disc));
 +	/* without its superblock it could not be known again once removed */
 +	if (member_ident(arr->copyback, arr->cb_ident,
-+			 sizeof(arr->cb_ident)) < 0 ||
-+	    !member_super(arr->devnm, arr->copyback, uuid, &arr->cb_number) ||
++			 sizeof(arr->cb_ident)) < 0) {
++		if (!arr->cb_unread_said)
++			pr_err("%s: cannot read the identity of %s; copyback waits\n",
++			       arr->devnm, arr->cb_disc);
++		arr->cb_unread_said = true;
++		copyback_done(arr);
++		goto out;
++	}
++	arr->cb_unread_said = false;
++	if (member_super(arr->devnm, arr->copyback, uuid,
++			 &arr->cb_number) <= 0 ||
 +	    sysfs_get_ll(sra, dev, "errors", &arr->cb_errors) != 0 ||
 +	    sysfs_set_str(sra, dev, "state", "want_replacement") != 0) {
 +		copyback_done(arr);
@@ -1155,17 +1212,19 @@ index d6391a0e..de82d0b0 100644
   * replace_check() - act on one array's members after a Monitor pass.
   * @devnm: the array.
 + * @devname: its device node.
-+ * @degraded: true when the array is missing members.
   * @event: called for each prediction or action, with a description and
   *	   the member's device node.
   */
 -void replace_check(char *devnm, rpl_event_fn event)
-+void replace_check(char *devnm, char *devname, bool degraded,
-+		   rpl_event_fn event)
++void replace_check(char *devnm, char *devname, rpl_event_fn event)
  {
++	bool in_slot[MAX_DISKS] = { false };
++	bool degraded = false;
++	int s;
  	const struct replace_conf *rc = conf_get_replace();
  	struct mdinfo *sra, *dev;
-@@ -1364,8 +2009,9 @@ void replace_check(char *devnm, rpl_event_fn event)
+ 	struct rpl_array *arr;
+@@ -1522,8 +2222,9 @@ void replace_check(char *devnm, rpl_event_fn event)
  	int uuid[4];
  	int free_spares = 0;
  	int members = 0;
@@ -1176,7 +1235,20 @@ index d6391a0e..de82d0b0 100644
  		return;
  
  	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
-@@ -1385,19 +2031,24 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1540,22 +2241,37 @@ void replace_check(char *devnm, rpl_event_fn event)
+ 		sysfs_free(sra);
+ 		return;
+ 	}
++	/* missing members, as read now rather than when the pass began */
++	for (dev = sra->devs; dev; dev = dev->next)
++		if (dev->disk.raid_disk >= 0 &&
++		    dev->disk.raid_disk < sra->array.raid_disks &&
++		    (dev->disk.state & (1 << MD_DISK_SYNC)) &&
++		    !(dev->disk.state & (1 << MD_DISK_FAULTY)))
++			in_slot[dev->disk.raid_disk] = true;
++	for (s = 0; s < sra->array.raid_disks; s++)
++		if (!in_slot[s])
++			degraded = true;
  	arr = rpl_array(devnm, uuid);
  	prune_list(sra, arr->marked, &arr->nr_marked);
  	prune_list(sra, arr->reported, &arr->nr_reported);
@@ -1204,7 +1276,7 @@ index d6391a0e..de82d0b0 100644
  		why = dev_failing(dev, rc);
  		if (why) {
  			spare_bad = true;
-@@ -1438,7 +2089,7 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1596,7 +2312,7 @@ void replace_check(char *devnm, rpl_event_fn event)
  	if (spare_bad)
  		free_spares = 0;
  
@@ -1213,7 +1285,7 @@ index d6391a0e..de82d0b0 100644
  		const char *why;
  
  		if (dev->disk.raid_disk < 0 ||
-@@ -1456,12 +2107,20 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1614,12 +2330,20 @@ void replace_check(char *devnm, rpl_event_fn event)
  			add_list(arr->marked, &arr->nr_marked,
  				 member_devid(dev));
  			free_spares--;

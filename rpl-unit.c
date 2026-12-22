@@ -21,9 +21,9 @@ static int desc(unsigned char mid, unsigned char high)
 {
 	unsigned char s[RPL_SENSE_LEN] = { 0x72 };
 
-	s[8] = 0x09; s[9] = 12;
+	s[7] = 14; s[8] = 0x09; s[9] = 12; s[8 + 13] = 0x50;
 	s[8 + 9] = mid; s[8 + 11] = high;
-	return ata_status_from_sense(s);
+	return ata_status_from_sense(s, 22);
 }
 
 static int fixed(unsigned char mid, unsigned char high, unsigned char ascq)
@@ -32,7 +32,7 @@ static int fixed(unsigned char mid, unsigned char high, unsigned char ascq)
 
 	s[4] = 0x50; s[12] = 0; s[13] = ascq;
 	s[10] = mid; s[11] = high;
-	return ata_status_from_sense(s);
+	return ata_status_from_sense(s, 18);
 }
 
 int main(void)
@@ -52,12 +52,29 @@ int main(void)
 		unsigned char f[RPL_SENSE_LEN] = { 0x70 };
 		unsigned char c = 0xaa, m, h;
 
-		d[8] = 0x09; d[9] = 12; d[8 + 5] = 0x00;
-		expect("desc count standby", ata_regs_from_sense(d, &c, &m, &h) && c == 0, 1);
+		d[7] = 14; d[8] = 0x09; d[9] = 12; d[8 + 5] = 0x00; d[8 + 13] = 0x50;
+		expect("desc count standby", ata_regs_from_sense(d, 22, &c, &m, &h) && c == 0, 1);
+		expect("desc cut short by sb_len_wr", ata_regs_from_sense(d, 20, &c, &m, &h), 0);
+		d[8 + 13] = 0;
+		expect("desc without status", ata_regs_from_sense(d, 22, &c, &m, &h), 0);
+		d[8 + 13] = 0x50; d[9] = 10;
+		expect("desc wrong length", ata_regs_from_sense(d, 22, &c, &m, &h), 0);
 		f[4] = 0x50; f[6] = 0xff; f[13] = 0x1d;
-		expect("fixed count active", ata_regs_from_sense(f, &c, &m, &h) && c == 0xff, 1);
+		expect("fixed count active", ata_regs_from_sense(f, 18, &c, &m, &h) && c == 0xff, 1);
+		expect("fixed cut short", ata_regs_from_sense(f, 12, &c, &m, &h), 0);
 		f[4] = 0;
-		expect("fixed without status", ata_regs_from_sense(f, &c, &m, &h), 0);
+		expect("fixed without status", ata_regs_from_sense(f, 18, &c, &m, &h), 0);
+	}
+	{
+		/* an information descriptor (00h, 0Ah) before the ATA one */
+		unsigned char d[RPL_SENSE_LEN] = { 0x72 };
+		unsigned char c, m, h;
+
+		d[7] = 26; d[8] = 0x00; d[9] = 0x0a;
+		d[20] = 0x09; d[21] = 12; d[20 + 9] = 0xf4; d[20 + 11] = 0x2c;
+		d[20 + 13] = 0x50;
+		expect("desc ATA second", ata_regs_from_sense(d, 34, &c, &m, &h) &&
+		       m == 0xf4 && h == 0x2c, 1);
 	}
 	{
 		unsigned char d[RPL_SECTOR] = {0};
@@ -86,10 +103,10 @@ int main(void)
 		unsigned char f[RPL_SENSE_LEN] = { 0x70 };
 		unsigned char c, m, h;
 
-		d[8] = 0x09; d[9] = 12; d[8 + 13] = 0x51;
-		expect("desc status ERR", ata_regs_from_sense(d, &c, &m, &h), 0);
+		d[7] = 14; d[8] = 0x09; d[9] = 12; d[8 + 13] = 0x51;
+		expect("desc status ERR", ata_regs_from_sense(d, 22, &c, &m, &h), 0);
 		f[4] = 0x51; f[13] = 0x1d;
-		expect("fixed status ERR", ata_regs_from_sense(f, &c, &m, &h), 0);
+		expect("fixed status ERR", ata_regs_from_sense(f, 18, &c, &m, &h), 0);
 	}
 	{
 		unsigned char b[LOG_BUF_LEN] = { LOG_PAGE_IE, 0, 0, 8, 0, 0, 3, 1, 0x5d, 0 };
