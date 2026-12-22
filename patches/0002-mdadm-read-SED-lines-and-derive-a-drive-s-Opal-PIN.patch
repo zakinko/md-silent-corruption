@@ -1,6 +1,6 @@
-From f1f500a6100af57b5212dce3922cf4b57c9e4026 Mon Sep 17 00:00:00 2001
+From cac4096188fd10c857cb35bbcdee94d207460846 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 21:30:54 +0900
+Date: Tue, 22 Dec 2026 21:50:09 +0900
 Subject: [PATCH 2/5] mdadm: read SED lines and derive a drive's Opal PIN
 
 A SED line in mdadm.conf names an array whose members are to be locked by

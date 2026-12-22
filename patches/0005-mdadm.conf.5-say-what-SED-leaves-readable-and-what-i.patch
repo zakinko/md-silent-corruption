@@ -1,6 +1,6 @@
-From 87bf8b14fff2e20c792a64cd59d617e7f4e2b278 Mon Sep 17 00:00:00 2001
+From d8f2791cf2beb6ebb0f76ea15ecb28647c27c04f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 21:30:54 +0900
+Date: Tue, 22 Dec 2026 21:50:09 +0900
 Subject: [PATCH 5/5] mdadm.conf.5: say what SED leaves readable and what it
  needs
 

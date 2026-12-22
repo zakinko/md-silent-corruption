@@ -1,6 +1,6 @@
-From 6ac9cf6473d4e3d3696f0ffd1106146203d07fb4 Mon Sep 17 00:00:00 2001
+From 42ee3b4be6d2142c8696969f7cec3b2bcb626816 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 21:30:54 +0900
+Date: Tue, 22 Dec 2026 21:50:09 +0900
 Subject: [PATCH 4/5] mdadm: set up self-encrypting members in create and add
 
 Give each member of an array with a SED line a locking range from its data
@@ -24,10 +24,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Manage.c            |  46 ++-
  man/mdadm.conf.5.in |  81 +++++
  mdadm.h             |   7 +
- sed.c               | 715 +++++++++++++++++++++++++++++++++++++++++++-
- tests/06sed-create  | 353 ++++++++++++++++++++++
+ sed.c               | 718 +++++++++++++++++++++++++++++++++++++++++++-
+ tests/06sed-create  | 355 ++++++++++++++++++++++
  tests/06sed-monitor | 138 +++++++++
- 8 files changed, 1373 insertions(+), 6 deletions(-)
+ 8 files changed, 1378 insertions(+), 6 deletions(-)
  create mode 100644 tests/06sed-create
  create mode 100644 tests/06sed-monitor
 
@@ -341,7 +341,7 @@ index 17178f7f..09f79c1f 100644
  #if __GNUC__ < 3
  struct stat64;
 diff --git a/sed.c b/sed.c
-index 614ad64b..36af6fc0 100644
+index 805486f6..96135a6c 100644
 --- a/sed.c
 +++ b/sed.c
 @@ -70,9 +70,37 @@ struct sed_rule {
@@ -414,7 +414,7 @@ index 614ad64b..36af6fc0 100644
  	sed_keep_keys = false;
  }
  
-@@ -1254,6 +1291,357 @@ out:
+@@ -1254,6 +1291,360 @@ out:
  #define SED_CAN_PROVISION 1
  #endif
  
@@ -470,12 +470,13 @@ index 614ad64b..36af6fc0 100644
 +static void sed_undo_one(struct sed_undo *u)
 +{
 +	struct opal_user_lr_setup lr = {0};
-+	struct opal_revert_lsp rev = {0};
++	struct opal_revert_lsp rev;
 +	struct opal_key key = u->key;
 +	struct opal_status status = {0};
 +	enum { UNKNOWN, LSP_ACTIVE, LSP_OFF } state = UNKNOWN;
 +	int fd = dev_open(u->devname, O_RDONLY);
 +
++	memset(&rev, 0, sizeof(rev));
 +	if (!is_fd_valid(fd))
 +		goto stuck;
 +	if (u->owned) {
@@ -595,9 +596,9 @@ index 614ad64b..36af6fc0 100644
 +#else
 +	struct opal_status status = {0};
 +	struct opal_geometry geo = {0};
-+	struct opal_lr_status old = {0};
++	struct opal_lr_status old;
 +	struct opal_user_lr_setup lr = {0};
-+	struct opal_lr_act act = {0};
++	struct opal_lr_act act;
 +	unsigned long long start_s, end_s, used_s, start, end;
 +	struct sed_where w = *wp;
 +	struct sed_undo *u;
@@ -605,6 +606,8 @@ index 614ad64b..36af6fc0 100644
 +	char other[256];
 +	int rv = -1, ret;
 +
++	memset(&old, 0, sizeof(old));
++	memset(&act, 0, sizeof(act));
 +	if (st->ss != &super1 || st->minor_version < 1) {
 +		pr_err("SED: %s: a locking range needs metadata 1.1 or 1.2, which keep the superblock before the data\n",
 +		       devname);
@@ -772,7 +775,7 @@ index 614ad64b..36af6fc0 100644
  enum sed_state { SED_ST_ON, SED_ST_OFF, SED_ST_NO_OPAL, SED_ST_UNKNOWN };
  
  /*
-@@ -1394,6 +1782,61 @@ static int sed_pass_no_opal(const struct mdinfo *info, char *devname)
+@@ -1395,6 +1786,61 @@ static int sed_pass_no_opal(const struct mdinfo *info, char *devname)
  	return -1;
  }
  
@@ -834,7 +837,7 @@ index 614ad64b..36af6fc0 100644
  /*
   * The PIN of the member's drive in @key: from the array's SED line and
   * what the drive reports.
-@@ -1526,6 +1969,265 @@ out:
+@@ -1527,6 +1973,265 @@ out:
  	return rv;
  }
  
@@ -1100,7 +1103,7 @@ index 614ad64b..36af6fc0 100644
  /**
   * sed_readd_member() - unlock a member returning to its array.
   * @devname: the member device.
-@@ -1744,7 +2446,16 @@ void sed_end(void)
+@@ -1745,7 +2450,16 @@ void sed_end(void)
  {
  	struct sed_refused *f;
  	struct sed_rule *r;
@@ -1119,10 +1122,10 @@ index 614ad64b..36af6fc0 100644
  		r->cached = false;
 diff --git a/tests/06sed-create b/tests/06sed-create
 new file mode 100644
-index 00000000..0fed84ac
+index 00000000..f7162684
 --- /dev/null
 +++ b/tests/06sed-create
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,355 @@
 +# SED line: members are given a locking range when an array is created and
 +# when they are added to it, and drives are put back when that fails.
 +
@@ -1338,13 +1341,15 @@ index 00000000..0fed84ac
 +expect "^$dev0 lr-setup lr=1 start=256 len=$((e - 256)) rle=1 wle=1 key=ok"
 +stop /dev/md/sedt
 +sz=$(blockdev --getsz $dev0)
-+[ $((sz % 1024)) != 0 ] || die "this step needs a device that is not a multiple of 512K"
-+! SED_SHIM_GRAN=1024 create1 --data-offset=1M || die "array data past the end of the range"
++end=$((sz - sz % 4096))
++# md itself leaves up to 64K at the end of a member unused
++[ $((sz - end)) -gt 128 ] || die "this step needs a device that is not a multiple of 2M"
++! SED_SHIM_GRAN=4096 create1 --data-offset=2M || die "array data past the end of the range"
 +said "is past the last aligned block a locking range can cover"
 +did $dev0 ""
-+SED_SHIM_GRAN=1024 create1 --data-offset=1M -z 8192
-+said "the last $((sz % 1024)) sectors of $dev0 are past the end of the locking range"
-+expect "^$dev0 lr-setup lr=1 start=2048 len=$((sz - sz % 1024 - 2048)) rle=1 wle=1 key=ok"
++SED_SHIM_GRAN=4096 create1 --data-offset=2M -z 8192
++said "the last $((sz - end)) sectors of $dev0 are past the end of the locking range"
++expect "^$dev0 lr-setup lr=1 start=4096 len=$((end - 4096)) rle=1 wle=1 key=ok"
 +stop /dev/md/sedt
 +! SED_SHIM_LOWEST=1000000 create1 || die "create before the lowest aligned block succeeded"
 +said "locking range alignment"
@@ -1478,7 +1483,7 @@ index 00000000..0fed84ac
 +exit 0
 diff --git a/tests/06sed-monitor b/tests/06sed-monitor
 new file mode 100644
-index 00000000..1de329e7
+index 00000000..6b385450
 --- /dev/null
 +++ b/tests/06sed-monitor
 @@ -0,0 +1,138 @@
@@ -1494,8 +1499,8 @@ index 00000000..1de329e7
 +	seda=$(basename $(readlink -f /dev/md/seda))
 +	sedb=$(basename $(readlink -f /dev/md/sedb))
 +	{
-+		for a in seda sedb; do
-+			echo "ARRAY /dev/md/$a spare-group=sed UUID=$($mdadm --detail /dev/md/$a |
++		for md in seda sedb; do
++			echo "ARRAY /dev/md/$md spare-group=sed UUID=$($mdadm --detail /dev/md/$md |
 +				sed -n 's/^ *UUID : //p')"
 +		done
 +		printf '%s\n' "$@"
