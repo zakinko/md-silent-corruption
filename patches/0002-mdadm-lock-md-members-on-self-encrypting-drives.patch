@@ -1,4 +1,4 @@
-From f214f6a1ef6c22e46c029b473e89ac091da47657 Mon Sep 17 00:00:00 2001
+From cfa6b7f028f3f1bbe84cad3221a799847c62fac2 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -77,10 +77,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in |  136 ++++
  mdadm.c             |   14 +-
  mdadm.h             |   10 +
- sed.c               | 1464 +++++++++++++++++++++++++++++++++++++++++++
+ sed.c               | 1465 +++++++++++++++++++++++++++++++++++++++++++
  tests/06sed         |  395 ++++++++++++
  tests/sed-shim.c    |  348 ++++++++++
- 15 files changed, 2457 insertions(+), 6 deletions(-)
+ 15 files changed, 2458 insertions(+), 6 deletions(-)
  create mode 100644 sed.c
  create mode 100644 tests/06sed
  create mode 100644 tests/sed-shim.c
@@ -591,10 +591,10 @@ index baffb2bf..687b11f1 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..68a6b0f6
+index 00000000..1f2c0264
 --- /dev/null
 +++ b/sed.c
-@@ -0,0 +1,1464 @@
+@@ -0,0 +1,1465 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Self-encrypting drive (TCG Opal) locking for md members.
@@ -2020,8 +2020,9 @@ index 00000000..68a6b0f6
 +	 */
 +	load_conffile();
 +	memset(&info, 0, sizeof(info));
++	/* as getinfo_super() would give it, for same_uuid() in sed_find() */
 +	if (ident->uuid_set)
-+		memcpy(info.uuid, ident->uuid, sizeof(info.uuid));
++		copy_uuid(info.uuid, ident->uuid, st.ss->swapuuid);
 +	snprintf(info.name, sizeof(info.name), "%s", ident->name);
 +	if (!sed_find(&st, &info)) {
 +		pr_err("SED: no SED line names that array; give --uuid for a line with uuid= and --name for one with name=\n");
