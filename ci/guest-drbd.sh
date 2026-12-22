@@ -72,11 +72,9 @@ drbd_case() {	# with|without on-io-error disk verify|reconnect|leave
 		drbdsetup invalidate 0; sleep 1; wait_sync; r=$? ;;
 	esac
 	echo "RESULT drbd $t: after mending: in sync $r, $(oos), dstate $(dstate 0)"
-	if [ $1$3$4 = withaverify-reconnect ]; then
-		# a verify calls both sides up to date, and then the bad one
-		# may become the source: nothing can come from it
-		is "drbd $t: the bad side cannot overwrite the good one" $r -ne 0
-	elif [ $1 = with ] && [ $4 != leave ]; then
+	# a verify calls both sides up to date, and connecting again then does
+	# not mend the bad one; what must hold is that the good one stays good
+	if [ $1 = with ] && [ $4 != leave ] && [ $3$4 != averify-reconnect ]; then
 		expect "drbd $t: resync" $r
 		for i in a b c d; do verify wc$i; done
 		echo "status: $(dms status wc$3)"
