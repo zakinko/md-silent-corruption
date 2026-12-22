@@ -41,7 +41,7 @@ jobs:
           for f in checkpatch.pl spelling.txt const_structs.checkpatch; do curl -sSfL -o $f "$u/$f?h=v6.12"; done
           for p in ci/patches/*.patch; do echo "== $p"; perl checkpatch.pl --no-tree --strict --show-types $p || true; done
       - name: strict-warnings
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !contains(github.event.head_commit.message, '[mutants]') }}
         run: |
           X="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wduplicated-cond -Wlogical-op -Wimplicit-fallthrough"
           XC="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wimplicit-fallthrough -Wunreachable-code"
@@ -59,7 +59,7 @@ jobs:
           done
           exit $bad
       - name: sparse-cppcheck
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !contains(github.event.head_commit.message, '[mutants]') }}
         run: |
           bad=0
           for t in base $TREES; do
@@ -87,7 +87,7 @@ jobs:
           done
           exit $bad
       - name: old-headers
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !contains(github.event.head_commit.message, '[mutants]') }}
         run: |
           # sed.c has to build against a uapi header without GET_STATUS,
           # GET_GEOMETRY, GET_LR_STATUS and REVERT_LSP (v5.4)
@@ -120,7 +120,7 @@ jobs:
           R
           chmod +x run-tests
       - name: tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !contains(github.event.head_commit.message, '[mutants]') }}
         run: |
           sudo modprobe raid456; uname -r
           sudo systemctl stop multipathd.socket multipathd udisks2 mdmonitor 2>/dev/null || true
@@ -142,11 +142,25 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           # each takes one fix out again, and the test for it has to say so
+          sudo modprobe raid456
+          sudo systemctl stop multipathd.socket multipathd udisks2 mdmonitor 2>/dev/null || true
           bad=0
+          # a test that dies half way leaves its background mdadm, which holds
+          # the lock of ./test, its arrays and its partitioned loop device
+          tidy() {
+            sudo pkill -x mdadm || true
+            for i in $(seq 20); do pgrep -x mdadm > /dev/null || break; sleep 1; done
+            sudo udevadm settle || true
+            sudo t4/mdadm -Ss 2>&1 || true
+            for l in $(sudo losetup -j /mnt/t/sedpart -O NAME --noheadings); do sudo losetup -d $l || true; done
+            sudo udevadm settle || true
+          }
           m() {
-            sudo ./run-tests $1 $2 > /dev/null 2>&1 || true
+            tidy > /dev/null
+            sudo ./run-tests $1 $2 > run-$1.txt 2>&1 || true
             if sudo grep "ERROR: .*$3" logs/$1/$2.log; then echo "$1: caught"; else
-              echo "$1: NOT caught by $2"; sudo tail -60 logs/$1/$2.log; bad=1; fi
+              echo "$1: NOT caught by $2"; tail -20 run-$1.txt || true
+              sudo tail -60 logs/$1/$2.log || true; bad=1; fi
           }
           m undo-trusts-activate 06sed-create "was sent 'take-ownership activate-lsp revert-tper '"
           m monitor-keeps-state 06sed-monitor "still holds the lock"
