@@ -1,4 +1,4 @@
-From 19f812e0aefdbd86e4f0add5ed8cf2027d0d44f5 Mon Sep 17 00:00:00 2001
+From e02336daf0a62a7301978bcc0b8848f983597561 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -77,10 +77,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in |  136 ++++
  mdadm.c             |   14 +-
  mdadm.h             |   10 +
- sed.c               | 1463 +++++++++++++++++++++++++++++++++++++++++++
+ sed.c               | 1464 +++++++++++++++++++++++++++++++++++++++++++
  tests/06sed         |  391 ++++++++++++
  tests/sed-shim.c    |  348 ++++++++++
- 15 files changed, 2452 insertions(+), 6 deletions(-)
+ 15 files changed, 2453 insertions(+), 6 deletions(-)
  create mode 100644 sed.c
  create mode 100644 tests/06sed
  create mode 100644 tests/sed-shim.c
@@ -591,10 +591,10 @@ index baffb2bf..687b11f1 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..9deeb950
+index 00000000..10e9eff7
 --- /dev/null
 +++ b/sed.c
-@@ -0,0 +1,1463 @@
+@@ -0,0 +1,1464 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Self-encrypting drive (TCG Opal) locking for md members.
@@ -622,6 +622,7 @@ index 00000000..9deeb950
 +#include "xmalloc.h"
 +
 +#include <dirent.h>
++#include <limits.h>
 +#include <poll.h>
 +#include <signal.h>
 +#include <time.h>
