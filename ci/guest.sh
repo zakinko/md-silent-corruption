@@ -17,10 +17,13 @@ same() { echo 3 > /proc/sys/vm/drop_caches
 stop() { mdadm --stop /dev/md0 2>&1; }
 mk() {		# level: raid0 and linear alike
 	k=; [ $1 = raid0 ] && k=--chunk=64
-	# v0.90 cannot store the layout of raid0, and mdadm wants to be told
-	[ $1$V = raid00.90 ] && k="$k --layout=dangerous"
-	mdadm --create /dev/md0 --run --quiet --metadata=$V --level=$1 \
-		--raid-devices=2 $k $A $B
+	l=$1
+	# mdadm does not make a v0.90 raid0 here: turn a linear one into it
+	[ $1$V = raid00.90 ] && l=linear
+	mdadm --create /dev/md0 --run --metadata=$V --level=$l \
+		--raid-devices=2 $k $A $B 2>&1 || return
+	[ $l = $1 ] || { stop; sbtool raid0_90 $A $B && mdadm --assemble /dev/md0 $A $B 2>&1 &&
+		[ "$(cat $S/level)" = $1 ]; }
 }
 sysfs_members() {
 	[ -d $S ] || echo md0 > /sys/module/md_mod/parameters/new_array

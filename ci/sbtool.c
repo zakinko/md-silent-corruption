@@ -3,6 +3,7 @@
  *					superblock and fix the checksum
  * sbtool bitmap90 <dev>...		the same for a v0.90 superblock, which only
  *					has a flag
+ * sbtool raid0_90 <dev>...		make a v0.90 superblock one of a raid0
  * sbtool file <md> <file>		SET_BITMAP_FILE
  */
 #include <endian.h>
@@ -57,7 +58,7 @@ static uint32_t csum90(unsigned char *b)
 	return (s & 0xffffffff) + (s >> 32);
 }
 
-static int bitmap90(const char *dev)
+static int edit90(const char *dev, int raid0)
 {
 	unsigned char b[4096];
 	uint64_t size;
@@ -70,7 +71,13 @@ static int bitmap90(const char *dev)
 	if (pread(fd, b, 4096, o) != 4096 || get(b) != 0xa92b4efc ||
 	    csum90(b) != get(b + 152))
 		return 1;
-	put(b + 132, get(b + 132) | 1 << MD_SB_BITMAP_PRESENT);
+	if (raid0) {
+		put(b + 28, 0);		/* level */
+		put(b + 256, 0);	/* layout */
+		put(b + 260, 65536);	/* chunk_size */
+	} else {
+		put(b + 132, get(b + 132) | 1 << MD_SB_BITMAP_PRESENT);
+	}
 	put(b + 152, csum90(b));
 	if (pwrite(fd, b, 4096, o) != 4096 || fsync(fd))
 		return 1;
@@ -95,8 +102,10 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	for (i = 2; i < argc; i++) {
-		if (!strcmp(argv[1], "bitmap90")) {
-			if (bitmap90(argv[i])) {
+		int raid0 = !strcmp(argv[1], "raid0_90");
+
+		if (raid0 || !strcmp(argv[1], "bitmap90")) {
+			if (edit90(argv[i], raid0)) {
 				fprintf(stderr, "%s: failed\n", argv[i]);
 				return 1;
 			}
