@@ -67,3 +67,19 @@ jobs:
           sudo ls -la /var/lib/mdcheck
           [ "$(sudo cat /var/lib/mdcheck/sentinel)" = keep ] || { echo "state dir not restored"; exit 1; }
           exit $rc
+      - name: mdcheck without --duration (base and fix)
+        if: always()
+        run: |
+          sudo mdadm -Ss || true
+          for i in 0 1; do truncate -s 64M /mnt/t/d$i 2>/dev/null || sudo truncate -s 64M /mnt/t/d$i; done
+          l0=$(sudo losetup -f --show /mnt/t/d0); l1=$(sudo losetup -f --show /mnt/t/d1)
+          sudo mdadm -CR /dev/md9 -l1 -n2 --assume-clean -e1.2 $l0 $l1
+          echo 1000 | sudo tee /sys/block/md9/md/sync_speed_max >/dev/null
+          for t in base fix; do
+            sudo rm -rf /var/lib/mdcheck
+            sudo env INVOCATION_ID=t $t/misc/mdcheck; echo "$t rc=$?"
+            echo "$t: sync_action after mdcheck returned: $(cat /sys/block/md9/md/sync_action)"
+            echo "$t: state: $(sudo ls /var/lib/mdcheck)"
+            echo idle | sudo tee /sys/block/md9/md/sync_action >/dev/null
+          done
+          sudo mdadm -S /dev/md9

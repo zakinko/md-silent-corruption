@@ -1,4 +1,4 @@
-From c722f367ee1208e93ef2e1a36bc799d3c8e05d43 Mon Sep 17 00:00:00 2001
+From 8945c1c0d5ce68fb0b109eb92b6a4c5dc397824c Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:24:32 +0900
 Subject: [PATCH] mdcheck: add --speed-min and --speed-max
@@ -16,12 +16,17 @@ kernel parses the values with kstrtouint() and rejects 0, and shows
 them with "%d", so mdcheck refuses anything outside 1..2147483647
 before touching an array, and stops if a write to sysfs fails.
 
-The previous values are recorded in /var/lib/mdcheck/Speed_<UUID>
-before the new ones are written, so that if mdcheck is killed without
-running its cleanup, the next run puts them back instead of taking the
-left-over limits for the array's own.  The record carries the boot
-id, and one from an earlier boot is dropped, since the array has been
-assembled again since then.
+The previous values are recorded in /var/lib/mdcheck/Speed_<UUID>,
+with the boot id and the values mdcheck sets, before the new ones are
+written.  If mdcheck is killed without running its cleanup, the next
+run puts them back instead of taking the left-over limits for the
+array's own, but only where the array still shows what mdcheck set:
+a record from another boot, or for an array that has been assembled
+again or had its limits changed since, is not applied.  A lock keeps
+a second mdcheck from starting while one runs.
+
+The limits apply to a resync or recovery that starts while they are
+set, until mdcheck next sees that the array is no longer checking.
 
 mdcheck_continue.service takes the options from MDADM_CHECK_OPTIONS,
 so a drop-in can set them without replacing ExecStart.  The test suite
@@ -31,10 +36,10 @@ also runs from the installed suite.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile                            |   1 +
- misc/mdcheck.in                     | 128 ++++++++++++++++-
+ misc/mdcheck.in                     | 178 +++++++++++++++++++++-
  systemd/mdcheck_continue.service.in |   5 +-
- tests/19mdcheck-speed               | 212 ++++++++++++++++++++++++++++
- 4 files changed, 340 insertions(+), 6 deletions(-)
+ tests/19mdcheck-speed               | 227 ++++++++++++++++++++++++++++
+ 4 files changed, 403 insertions(+), 8 deletions(-)
  create mode 100644 tests/19mdcheck-speed
 
 diff --git a/Makefile b/Makefile
@@ -50,10 +55,10 @@ index df6ca60b..93d97060 100644
  
  uninstall: uninstall-udev
 diff --git a/misc/mdcheck.in b/misc/mdcheck.in
-index b65b89aa..c209f6c6 100644
+index b65b89aa..6fbc0d67 100644
 --- a/misc/mdcheck.in
 +++ b/misc/mdcheck.in
-@@ -63,6 +63,13 @@ Options:
+@@ -63,6 +63,18 @@ Options:
  	--duration <time-offset>
  			Set the amount of time to run the checks for
  			(<time-offset> must be understood by "date --date").
@@ -63,11 +68,16 @@ index b65b89aa..c209f6c6 100644
 +			values back when the check is paused or finished.
 +			md does not slow a check below sync_speed_min, so a
 +			--speed-max below the array's effective minimum has
-+			no effect.
++			no effect.  The limits also apply to a resync or
++			recovery that starts on the array before mdcheck
++			next looks (at most 220 seconds), after which they
++			are put back.  Without --duration, mdcheck pauses
++			the checks as soon as it has started them, so the
++			limits are put back straight away.
  
  Arrays are identified by UUID, and the 'sync_completed' value is stored
  in /var/lib/mdcheck/MD_UUID_<UUID>. When mdcheck has finished checking an
-@@ -83,6 +90,14 @@ While checks are running, progress is monitored and stored in state files.
+@@ -83,6 +95,17 @@ While checks are running, progress is monitored and stored in state files.
  If mdcheck exits, then a subsequent invocation via --continue or --start will
  resume any unfinished checks from the last location.
  
@@ -75,14 +85,17 @@ index b65b89aa..c209f6c6 100644
 +and slows it down towards sync_speed_min while other I/O is going on. The
 +system-wide limits in /proc/sys/dev/raid/ apply to every resync and recovery
 +as well, so --speed-min and --speed-max let a scheduled check be made gentler
-+(or faster) without touching those. The values the array had before are kept
-+in /var/lib/mdcheck/Speed_<UUID> until they are put back, so that a later
-+run in the same boot can restore them if mdcheck was killed before it could.
++(or faster) without touching those. The values the array had before, and
++the ones mdcheck set, are kept in /var/lib/mdcheck/Speed_<UUID> until they
++are put back, so that a later run can restore them if mdcheck was killed
++before it could. A limit is only put back if the array still shows the
++value mdcheck set; otherwise it was changed since, or the array was
++assembled again, and is left alone.
 +
  If mdcheck is run from systemd, logs are written to the systemd journal;
  otherwise, logs are written to the syslog "daemon" facility.
  EOF
-@@ -100,7 +115,7 @@ set_mode() {
+@@ -100,7 +123,7 @@ set_mode() {
  }
  
  endtime_file=/var/lib/mdcheck/endtime
@@ -91,7 +104,7 @@ index b65b89aa..c209f6c6 100644
  rv=$?
  if [ $rv -ne 0 ]; then
  	usage
-@@ -111,6 +126,8 @@ eval set -- $args
+@@ -111,6 +134,8 @@ eval set -- $args
  
  MODE=
  endtime=
@@ -100,7 +113,7 @@ index b65b89aa..c209f6c6 100644
  while [ " $1" != " --" ]
  do
      case $1 in
-@@ -125,6 +142,18 @@ do
+@@ -125,6 +150,18 @@ do
  		shift; dur=$1
  		endtime=$(date --date "$dur" "+%s")
  		;;
@@ -119,7 +132,7 @@ index b65b89aa..c209f6c6 100644
      esac
      shift
  done
-@@ -151,6 +180,67 @@ esac
+@@ -151,6 +188,103 @@ esac
  tmp=/var/lib/mdcheck/.md-check-$$
  cnt=0
  
@@ -127,26 +140,55 @@ index b65b89aa..c209f6c6 100644
 +# read back as "<value> (system)" or "<value> (local)", and writing the
 +# word "system" returns the array to the system-wide value.
 +#
-+# speed_save <sysfs> <file>: record in <file> our pid, the boot id and
-+# what the array had ("-" for a limit we do not set), then set ours.
++# A limit as recorded: "-" for one not recorded, "system", or a value
++# the kernel shows back as it was written (it uses "%d").
++valid_speed() {
++    [[ "$1" = - || "$1" = system ]] ||
++	{ [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 <= 2147483647 )); }
++}
++
++# speed_read <file>: set rec_boot, rec_set_{min,max} and rec_old_{min,max}
++# from a record, or fail if it is not one.
++speed_read() {
++    local extra
++    read -r rec_boot rec_set_min rec_set_max rec_old_min rec_old_max extra < "$1" &&
++	[ -z "$extra" ] &&
++	valid_speed "$rec_set_min" && valid_speed "$rec_set_max" &&
++	valid_speed "$rec_old_min" && valid_speed "$rec_old_max"
++}
++
++# speed_save <sysfs> <file>: record in <file> the boot id, the limits we
++# set ("-" for one we do not set) and what the array had, then set ours.
 +# The record is written first, so that a run that is killed part way
 +# leaves enough behind for the next one to undo it.  If a record that
 +# could not be put back is already there, the values in it are the
 +# array's own, so they are kept rather than replaced by what the array
 +# shows now.
 +speed_save() {
-+    local sys=$1 file=$2 a want v how saved old_min=- old_max=-
-+    [ -f "$file" ] && read -r _ _ old_min old_max < "$file"
-+    saved="$$ $boot_id"
++    local sys=$1 file=$2 a want old v how saved set=
++    if ! [ -f "$file" ] || ! speed_read "$file" ||
++	[ "$rec_boot" != "$boot_id" ]; then
++	rec_old_min=- rec_old_max=-
++    fi
 +    for a in min max; do
-+	if [ "$a" = min ]; then want=$speed_min; v=$old_min; else want=$speed_max; v=$old_max; fi
-+	if [ -n "$v" ] && [ "$v" != - ]; then saved+=" $v"; continue; fi
-+	if [ -z "$want" ]; then saved+=" -"; continue; fi
-+	read -r v how < "$sys/md/sync_speed_$a"
-+	[ "$how" = "(local)" ] || v=system
-+	saved+=" $v"
++	if [ "$a" = min ]; then want=$speed_min; old=$rec_old_min v=$rec_set_min
++	else want=$speed_max; old=$rec_old_max v=$rec_set_max; fi
++	# A limit we leave alone keeps what the old record set, if anything.
++	if [ -n "$want" ]; then set+=" $want"
++	elif [ "$old" != - ]; then set+=" $v"
++	else set+=" -"; fi
++	if [ "$old" = - ] && [ -n "$want" ]; then
++	    read -r v how < "$sys/md/sync_speed_$a"
++	    [ "$how" = "(local)" ] || v=system
++	    valid_speed "$v" || {
++		log "ERROR: cannot record $sys/md/sync_speed_$a: '$v $how'"
++		return 1
++	    }
++	    old=$v
++	fi
++	saved+=" $old"
 +    done
-+    echo "$saved" > "$file" || return 1
++    echo "$boot_id$set$saved" > "$file" || return 1
 +    for a in min max; do
 +	if [ "$a" = min ]; then want=$speed_min; else want=$speed_max; fi
 +	[ -n "$want" ] || continue
@@ -158,36 +200,43 @@ index b65b89aa..c209f6c6 100644
 +    done
 +}
 +
-+# speed_restore <sysfs> <file>: put back what speed_save recorded, and
-+# remove the record once everything in it has been written back.
++# speed_restore <sysfs> <file>: put back what speed_save recorded, where
++# the array still shows the value mdcheck set, and remove the record once
++# that is done.  A record that is not one, or is from another boot, is
++# dropped.
 +speed_restore() {
-+    local sys=$1 file=$2 pid boot min max a v ok=yes
++    local sys=$1 file=$2 a set old v how ok=yes
 +    [ -f "$file" ] || return 0
-+    read -r pid boot min max < "$file"
++    if ! speed_read "$file"; then
++	log "WARNING: ignoring malformed $file"
++	rm -f "$file"
++	return 0
++    fi
++    if [ "$rec_boot" != "$boot_id" ]; then
++	rm -f "$file"
++	return 0
++    fi
 +    for a in min max; do
-+	if [ "$a" = min ]; then v=$min; else v=$max; fi
-+	if [ -z "$v" ] || [ "$v" = - ]; then continue; fi
-+	echo "$v" > "$sys/md/sync_speed_$a" || {
-+	    log "WARNING: cannot put $sys/md/sync_speed_$a back to $v, see $file"
++	if [ "$a" = min ]; then set=$rec_set_min old=$rec_old_min
++	else set=$rec_set_max old=$rec_old_max; fi
++	if [ "$set" = - ] || [ "$old" = - ]; then continue; fi
++	read -r v how < "$sys/md/sync_speed_$a"
++	[ "$v $how" = "$set (local)" ] || {
++	    log "leaving $sys/md/sync_speed_$a at $v $how, changed since mdcheck set it"
++	    continue
++	}
++	echo "$old" > "$sys/md/sync_speed_$a" || {
++	    log "WARNING: cannot put $sys/md/sync_speed_$a back to $old, see $file"
 +	    ok=
 +	}
 +    done
 +    [ -z "$ok" ] || rm -f "$file"
 +}
 +
-+# is_mdcheck <pid>: whether <pid> is an mdcheck, run as "mdcheck ..." or
-+# "<shell> .../mdcheck ...".
-+is_mdcheck() {
-+    local -a argv
-+    [[ "$1" =~ ^[0-9]+$ ]] || return 1
-+    mapfile -d '' -t -n 2 argv < "/proc/$1/cmdline" 2>/dev/null || return 1
-+    [[ "${argv[0]##*/}" = mdcheck || "${argv[1]##*/}" = mdcheck ]]
-+}
-+
  cleanup() {
      # We've waited, and there are still checks running.
      # Time to stop them.
-@@ -166,9 +256,11 @@ cleanup() {
+@@ -166,9 +300,11 @@ cleanup() {
  	then
  	    eval MD_${i}_fl=
  	    rm -f $fl
@@ -199,7 +248,7 @@ index b65b89aa..c209f6c6 100644
  	cat $sys/md/sync_min > $fl
  	log pause checking $dev at `cat $fl`
      done
-@@ -206,6 +298,8 @@ trap 'exit 129' 2 3
+@@ -206,8 +342,19 @@ trap 'exit 129' 2 3
  trap 'exit 0' 15
  trap 'cleanup' 0
  
@@ -207,8 +256,19 @@ index b65b89aa..c209f6c6 100644
 +
  # firstly, clean out really old state files
  mkdir -p /var/lib/mdcheck
++
++# One mdcheck at a time: they would take each other's checks and limits.
++# Children that may outlive us do not get the lock.
++exec {lock_fd}> /var/lib/mdcheck/.lock
++flock -n "$lock_fd" || {
++	log "ERROR: another mdcheck is running"
++	exit 1
++}
++
  find /var/lib/mdcheck -name "MD_UUID*" -type f -mtime +180 -exec rm {} \;
-@@ -237,10 +331,6 @@ fi
+ 
+ # if we are using a duration, check for originally-specified endtime
+@@ -237,10 +384,6 @@ fi
  for sync_act in /sys/block/*/md/sync_action
  do
  	[ -e "$sync_act" ] || continue
@@ -219,24 +279,17 @@ index b65b89aa..c209f6c6 100644
  
  	sys=${sync_act%/md/*}
  	dev=$(devname "$sys") || continue
-@@ -262,6 +352,26 @@ do
+@@ -262,6 +405,19 @@ do
  
  	fl="/var/lib/mdcheck/MD_UUID_$MD_UUID"
  	checked="${fl/MD_UUID_/Checked_}"
 +	speedfl="${fl/MD_UUID_/Speed_}"
 +
-+	# Limits left behind by an mdcheck that could not put them back,
-+	# unless that mdcheck is still running.  A record from an earlier
-+	# boot is dropped: the array has been assembled again since, and
-+	# no longer carries the limits that were set.
++	# Limits left behind by an mdcheck that could not put them back.
++	# The lock above means that mdcheck is no longer running.
 +	if [[ -f "$speedfl" ]]; then
-+		read -r pid boot rest < "$speedfl"
-+		if [[ "$boot" != "$boot_id" ]]; then
-+			rm -f "$speedfl"
-+		elif ! is_mdcheck "$pid"; then
-+			log "restoring sync speed limits of $dev left by an earlier run"
-+			speed_restore "$sys" "$speedfl"
-+		fi
++		log "restoring sync speed limits of $dev left by an earlier run"
++		speed_restore "$sys" "$speedfl"
 +	fi
 +
 +	if [ "`cat $sync_act`" != 'idle' ]
@@ -246,7 +299,7 @@ index b65b89aa..c209f6c6 100644
  	if [[ -f "$fl" ]]; then
  		[[ ! -f "$checked" ]] || {
  		    log "WARNING: $checked exists, continuing anyway"
-@@ -273,6 +383,13 @@ do
+@@ -273,6 +429,13 @@ do
  		continue
  	fi
  
@@ -260,7 +313,7 @@ index b65b89aa..c209f6c6 100644
  	: "$((cnt+=1))"
  	eval MD_${cnt}_fl=\$fl
  	eval MD_${cnt}_sys=\$sys
-@@ -309,6 +426,7 @@ do
+@@ -309,6 +472,7 @@ do
  			log finished checking $dev
  			eval MD_${i}_fl=
  			rm -f "$fl"
@@ -268,6 +321,18 @@ index b65b89aa..c209f6c6 100644
  			touch "${fl/MD_UUID_/Checked_}"
  			continue;
  		fi
+@@ -333,9 +497,9 @@ do
+ 	elif [ "$remaining" -lt "$loop_interval" ]
+ 	then
+ 		# almost out of time; short sleep
+-		sleep "$remaining" &
++		sleep "$remaining" {lock_fd}>&- &
+ 	else
+-		sleep "$loop_interval" &
++		sleep "$loop_interval" {lock_fd}>&- &
+ 	fi
+ 	wait $!
+ done
 diff --git a/systemd/mdcheck_continue.service.in b/systemd/mdcheck_continue.service.in
 index 310afdf7..9729ebb7 100644
 --- a/systemd/mdcheck_continue.service.in
@@ -285,10 +350,10 @@ index 310afdf7..9729ebb7 100644
 +ExecStart=@MISCDIR@/mdcheck --start --duration ${MDADM_CHECK_DURATION} $MDADM_CHECK_OPTIONS
 diff --git a/tests/19mdcheck-speed b/tests/19mdcheck-speed
 new file mode 100644
-index 00000000..d0a690bf
+index 00000000..01308d95
 --- /dev/null
 +++ b/tests/19mdcheck-speed
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,227 @@
 +# mdcheck --speed-min/--speed-max set the array's own sync speed limits
 +# while its check runs, and put back what the array had before, on each
 +# of the ways a check ends: the window runs out, the check finishes, or
@@ -451,6 +516,8 @@ index 00000000..d0a690bf
 +# 4. mdcheck is killed outright with only --speed-max given; the minimum
 +#    is left alone, and the next run, given no limits, puts the maximum
 +#    back from what the killed one recorded and leaves both alone after.
++#    md0 is stopped and assembled again in between, which drops its
++#    limits; the record must then not be applied to it.
 +: > "$log"
 +bg_mdcheck --speed-max 1000 --duration "2 minutes"
 +sleep 3
@@ -465,35 +532,48 @@ index 00000000..d0a690bf
 +kill $kids 2>/dev/null || true
 +pid=
 +files "Speed_*" 2
-+# A record whose pid now belongs to some other process is still stale.
-+f=$(ls $state/Speed_*| head -1)
-+sleep 60 &
-+other=$!
-+read -r p rest < "$f"
-+echo "$other $rest" > "$f"
 +echo idle > /sys/block/md0/md/sync_action
 +echo idle > /sys/block/md1/md/sync_action
++mdadm -S $md0
++mdadm -A $md0 $dev0 $dev1
++expect md0 max "(system)"
++echo 500 > /sys/block/md0/md/sync_speed_min
 +bg_mdcheck --continue --duration "6 seconds"
 +sleep 3
-+grep -q "restoring sync speed limits of $md0" "$log" ||
-+	die "md0 limits not restored: $(cat $log)"
++grep -q "leaving /sys/block/md0/md/sync_speed_max" "$log" ||
++	die "md0 record was applied after reassembly: $(cat $log)"
 +grep -q "restoring sync speed limits of $md1" "$log" ||
 +	die "md1 limits not restored: $(cat $log)"
-+kill $other
 +files "Speed_*" 0
 +expect_own
 +wait $pid || die "mdcheck failed: $(cat $log)"
 +pid=
 +expect_own
 +
-+# A record from an earlier boot is dropped, not applied.
++# A record from an earlier boot, or one that is not a record, is dropped
++# and not applied.
 +f=$state/Speed_$(ls $state | sed -n 's/^MD_UUID_//p' | head -1)
-+echo "1 not-this-boot 123 -" > "$f"
++for rec in "not-this-boot 123 - system -" "$(cat /proc/sys/kernel/random/boot_id) 500 - -5 -"; do
++	echo "$rec" > "$f"
++	echo 123 > /sys/block/md0/md/sync_speed_min
++	echo 123 > /sys/block/md1/md/sync_speed_min
++	: > "$log"
++	run_mdcheck --continue --duration "2 seconds" ||
++		die "mdcheck failed: $(cat $log)"
++	[[ -e "$f" ]] && die "record '$rec' was kept"
++	expect md0 min "123 (local)"
++	expect md1 min "123 (local)"
++done
++grep -q "ignoring malformed" "$log" || die "malformed record not reported: $(cat $log)"
++set_own
++
++# Only one mdcheck runs at a time.
++exec {held}> $state/.lock
++flock -n $held
 +: > "$log"
-+run_mdcheck --continue --duration "2 seconds" || die "mdcheck failed: $(cat $log)"
-+[[ -e "$f" ]] && die "record from another boot was kept"
-+grep -q "123 (local)" /sys/block/md*/md/sync_speed_min &&
-+	die "record from another boot was applied"
++run_mdcheck --start --duration "2 seconds" && die "a second mdcheck ran"
++grep -q "another mdcheck is running" "$log" || die "no lock message: $(cat $log)"
++exec {held}>&-
 +expect_own
 +
 +for md in md0 md1; do
