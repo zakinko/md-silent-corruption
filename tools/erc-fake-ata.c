@@ -8,6 +8,7 @@
  *                 abortnz (abort any limit but 0) | gplabort (abort
  *                 WRITE LOG EXT, take SMART WRITE LOG)
  *   ERC_FAKE_GPL  1 to report the GPL feature set in IDENTIFY word 84
+ *   ERC_FAKE_SMARTOFF  1 to report SMART disabled in IDENTIFY word 85
  *   ERC_FAKE_LOG  file that gets one line per SCT command
  */
 #define _GNU_SOURCE
@@ -147,6 +148,9 @@ static int fake(sg_io_hdr_t *h)
 		b[206 * 2] = 0x09;
 		b[84 * 2] = getenv("ERC_FAKE_GPL") ? 0x20 : 0;
 		b[84 * 2 + 1] = 0x40;
+		/* words 85 and 87: SMART enabled, unless asked otherwise */
+		b[85 * 2] = getenv("ERC_FAKE_SMARTOFF") ? 0 : 0x01;
+		b[87 * 2 + 1] = 0x40;
 		return 0;
 	case 0xb0:
 	case 0x3f:
