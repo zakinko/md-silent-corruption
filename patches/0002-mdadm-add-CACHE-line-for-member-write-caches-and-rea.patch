@@ -1,4 +1,4 @@
-From 6195311504c89aa85d556e590013e78882c7ce95 Mon Sep 17 00:00:00 2001
+From a3f3dfe15bf9374234b80c4bba01752ebbb9c678 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH 2/2] mdadm: add CACHE line for member write caches and
@@ -61,9 +61,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in |  139 +++++
  mdadm.h             |   11 +
  mdmonitor.c         |   29 +-
- sysfs.c             | 1199 +++++++++++++++++++++++++++++++++++++++++++
+ sysfs.c             | 1202 +++++++++++++++++++++++++++++++++++++++++++
  tests/06cache       |  222 ++++++++
- 8 files changed, 1648 insertions(+), 4 deletions(-)
+ 8 files changed, 1651 insertions(+), 4 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -511,7 +511,7 @@ index 4a709862..0b4e0309 100644
  	    st->working == array.working_disks &&
  	    st->spare == array.spare_disks &&
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..af5447da 100644
+index eaf956ee..f7e2c179 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,9 +27,13 @@
@@ -528,7 +528,7 @@ index eaf956ee..af5447da 100644
  #include <limits.h>
  
  #define MAX_SYSFS_PATH_LEN	120
-@@ -1427,3 +1431,1198 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
+@@ -1427,3 +1431,1201 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
  		return true;
  	return false;
  }
@@ -880,7 +880,7 @@ index eaf956ee..af5447da 100644
 + * that takes the same name: the uuid from the map file, or else the
 + * creation time of the superblock.
 + */
-+static void cache_array_ident(const char *devnm, char *ident, int size)
++static void cache_array_ident(const char *devnm, char *ident, size_t size)
 +{
 +	struct map_ent *map = NULL, *me;
 +	mdu_array_info_t array;
@@ -919,7 +919,7 @@ index eaf956ee..af5447da 100644
 +static int disk_holders_off(const char *dir, const char *kname,
 +			    struct map_ent **map, const char *self)
 +{
-+	char path[PATH_MAX + 64], state[128];
++	char path[PATH_MAX + NAME_MAX + 64], state[128];
 +	const struct dirent *de;
 +	DIR *hd;
 +	int off = 0;
@@ -950,7 +950,7 @@ index eaf956ee..af5447da 100644
 +static int disk_write_cache(const char *sysdir, int want,
 +			    struct map_ent **map, const char *self)
 +{
-+	char path[PATH_MAX + 64];
++	char path[PATH_MAX + NAME_MAX + 32];
 +	const struct dirent *de;
 +	DIR *dir;
 +
@@ -1033,6 +1033,9 @@ index eaf956ee..af5447da 100644
 +	cache_reporter = fn;
 +	cache_oneshot = oneshot;
 +}
++
++static void cache_say(int failed, const char *member, const char *fmt, ...)
++	__attribute__((format(printf, 3, 4)));
 +
 +static void cache_say(int failed, const char *member, const char *fmt, ...)
 +{
@@ -1242,9 +1245,9 @@ index eaf956ee..af5447da 100644
 +		cache_say(1, own->member, "%s %s; giving up after %d tries",
 +			  cache_fail_msg[why], own->member + 4, cn->tries);
 +	else if (cn->tries == 1)
-+		cache_say(1, own->member, cache_oneshot ? "%s %s" :
-+			  "%s %s; will try again", cache_fail_msg[why],
-+			  own->member + 4);
++		cache_say(1, own->member, "%s %s%s", cache_fail_msg[why],
++			  own->member + 4,
++			  cache_oneshot ? "" : "; will try again");
 +	cn->next_try = cache_now() + CACHE_RETRY_SECS;
 +	return -1;
 +}
