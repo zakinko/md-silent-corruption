@@ -1,4 +1,4 @@
-From d68f9fa0fd8607bb43cd221c455e2cd564a9b8f4 Mon Sep 17 00:00:00 2001
+From 7b687d875f6c506325605b0534665ff19c242a4a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -639,7 +639,7 @@ index 4a709862..e3d228a0 100644
  		       int increments, char *prefer)
  {
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..41d8554d 100644
+index eaf956ee..674bb6af 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,9 +27,13 @@
@@ -1753,7 +1753,7 @@ index eaf956ee..41d8554d 100644
 +static void cache_disk_leave(const char *key, const struct cache_owner *own,
 +			     const char *prefix, const char *msg)
 +{
-+	char mkey[PATH_MAX + 300];
++	char mkey[PATH_MAX + 310];
 +
 +	snprintf(mkey, sizeof(mkey), "%s|%s", prefix, key);
 +	if (cache_note_once(mkey, own))
