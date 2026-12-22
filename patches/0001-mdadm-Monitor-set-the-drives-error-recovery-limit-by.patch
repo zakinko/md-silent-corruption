@@ -1,4 +1,4 @@
-From daa7e33848f11685fa5531bacc41095c9a05b545 Mon Sep 17 00:00:00 2001
+From 22ea96b32cd350cb9757c2f0fa0dae197d8c1eeb Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -26,13 +26,13 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.8.in      |   42 +-
  man/mdadm.conf.5.in |  169 +++++++
  mdadm.h             |   75 ++++
- mdmonitor.c         | 1012 +++++++++++++++++++++++++++++++++++++++++-
+ mdmonitor.c         | 1013 +++++++++++++++++++++++++++++++++++++++++-
  mdstat.c            |   19 +-
  mdstat.h            |    1 +
  tests/07monitor-erc |  319 +++++++++++++
  udev.c              |    8 +-
  udev.h              |    2 +-
- 12 files changed, 2837 insertions(+), 19 deletions(-)
+ 12 files changed, 2838 insertions(+), 19 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -263,7 +263,7 @@ index 2556ce5..25f23f2 100644
  	load_conffile();
 diff --git a/erc.c b/erc.c
 new file mode 100644
-index 0000000..b0bbd3d
+index 0000000..ea78cad
 --- /dev/null
 +++ b/erc.c
 @@ -0,0 +1,1034 @@
@@ -1155,7 +1155,7 @@ index 0000000..b0bbd3d
 +		memset(j->page, 0, MODE_HDR10_LEN);
 +		j->page[2] = buf[2];
 +		memcpy(j->page + MODE_HDR10_LEN, page, j->plen);
-+		j->page[MODE_HDR10_LEN] &= (unsigned char)~MODE_PAGE_PS;
++		j->page[MODE_HDR10_LEN] &= 0xff & ~MODE_PAGE_PS;
 +		put_be16(j->page + MODE_HDR10_LEN + RW_ERR_RTL_OFFSET, ms);
 +		j->stage = ERC_ST_SELECT;
 +		return ERC_MORE;
@@ -1656,7 +1656,7 @@ index baffb2b..23c2b83 100644
  extern bool conf_get_probing_ddf_extended(void);
  extern bool conf_get_imsm_disable_orom(void);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a70986..6300972 100644
+index 4a70986..c5031e9 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -28,6 +28,7 @@
@@ -1855,7 +1855,7 @@ index 4a70986..6300972 100644
  		execl(info.alert_cmd, info.alert_cmd, data->event_name, data->dev, data->disc, NULL);
  		exit(2);
  	}
-@@ -749,6 +824,925 @@ static void alert(const enum event event_enum, const char *description, const ui
+@@ -749,6 +824,926 @@ static void alert(const enum event event_enum, const char *description, const ui
  		log_event_to_syslog(&data);
  }
  
@@ -2381,7 +2381,8 @@ index 4a70986..6300972 100644
 +	} else if (rv == 1 && want == 2 && d->touched) {
 +		/* the array is degraded, and the short limit may still be there */
 +		if (!d->refuse_told)
-+			erc_note(d, true, "no longer has error recovery control to set; it may still hold a short limit");
++			erc_note(d, true,
++				 "no longer has error recovery control to set; it may still hold a short limit");
 +		d->refuse_told = true;
 +	} else if (rv == 1 && !d->unsup_told) {
 +		erc_note(d, false, "has no error recovery control to set");
@@ -2781,7 +2782,7 @@ index 4a70986..6300972 100644
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
  {
-@@ -947,6 +1941,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -947,6 +1942,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	st->failed = array.failed_disks;
  	st->utime = array.utime;
  	st->raid = array.raid_disks;
@@ -2789,7 +2790,7 @@ index 4a70986..6300972 100644
  	st->err = 0;
  	if ((st->active < st->raid) && st->spare == 0)
  		retval = 1;
-@@ -957,7 +1952,8 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -957,7 +1953,8 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	return retval;
  
   disappeared:
