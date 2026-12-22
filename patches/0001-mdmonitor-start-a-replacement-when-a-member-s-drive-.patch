@@ -1,4 +1,4 @@
-From c8e5365deb0bd893151287b97846e7989bcb0c74 Mon Sep 17 00:00:00 2001
+From 5270af417dbf2175bd045baddf6639be1805c89d Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -42,9 +42,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in     |  123 ++++
  mdadm.h                 |   29 +
  mdmonitor.c             |   63 +-
- replace.c               | 1461 +++++++++++++++++++++++++++++++++++++++
+ replace.c               | 1467 +++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace |  167 +++++
- 8 files changed, 1963 insertions(+), 5 deletions(-)
+ 8 files changed, 1969 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -249,7 +249,7 @@ index 7b9b87c7..bc8c80f7 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..97b91397 100644
+index a5b3f323..fe92e1b9 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
 @@ -621,6 +621,127 @@ metadata.
@@ -311,8 +311,8 @@ index a5b3f323..97b91397 100644
 +ATA drive that has not answered twice is asked through the SCSI log
 +page instead, and through ATA again once an interval.  A drive that
 +answers but whose result cannot be read keeps its last result, and so
-+does an ATA drive whose own status cannot be read while its SCSI log
-+page reports nothing.  A command that ends with UNIT ATTENTION or BUSY
++does an ATA drive whose own status, read before, cannot be read while
++its SCSI log page reports nothing.  A command that ends with UNIT ATTENTION or BUSY
 +is sent once more, and an ATA command the drive aborts is not taken
 +as an answer.
 +
@@ -589,10 +589,10 @@ index 4a709862..1740dda8 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..92eedba5
+index 00000000..d6391a0e
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,1461 @@
+@@ -0,0 +1,1467 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -777,6 +777,8 @@ index 00000000..92eedba5
 +	const char *unread;
 +	bool unread_always;
 +	bool unread_reported;
++	/* the ATA status has been read from it at least once */
++	bool ata_read;
 +	/* ident is a wwid or serial number, not only a new-device marker */
 +	bool strong;
 +	/* changes whenever another disk is found under the name */
@@ -1439,6 +1441,8 @@ index 00000000..92eedba5
 +		if (failing < -1)
 +			goto unanswered;
 +		drv->ata_silent = 0;
++		if (failing >= 0)
++			drv->ata_read = true;
 +	}
 +	ata = failing >= 0;
 +	if (!ata) {
@@ -1454,10 +1458,12 @@ index 00000000..92eedba5
 +				goto unanswered;
 +			}
 +			ata = ret >= 0;
-+		} else if (ret == 0 && ata_tried) {
++		} else if (ret == 0 && ata_tried && drv->ata_read) {
 +			/*
-+			 * The drive could not give its own status; what the
-+			 * SAT layer's log page leaves out says nothing of it.
++			 * A drive that has given its own status before could
++			 * not now; what the SAT layer's log page leaves out
++			 * says nothing of it.  A SAT layer that never passes
++			 * the command through is read by its log page.
 +			 */
 +			drv->unread = "SMART status cannot be read";
 +			drv->unread_always = true;
