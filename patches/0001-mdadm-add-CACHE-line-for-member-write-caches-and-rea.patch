@@ -1,4 +1,4 @@
-From 4efd0308ccdc8b0830b6dedc6b5e8dc8ea6ab119 Mon Sep 17 00:00:00 2001
+From 48c62160c0c078557081765ffbfbfe3b2f1c6fe2 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -11,22 +11,30 @@ queue/read_ahead_kb.  They end up in udev rules or boot scripts, and a
 member added later keeps whatever its cache was.
 
 Add a CACHE line that names the array by uuid= or name=, as SYSFS does,
-and takes write-cache=on|off and read-ahead=<KiB>.  It is applied next
-to the SYSFS rules when the array is assembled, also when Incremental
+and takes write-cache=on|off and read-ahead=<KiB>.  It is applied next to
+the SYSFS rules when the array is assembled, also when Incremental
 starts it, and the monitor applies it again whenever the array's state
-changes, so a spare that joins gets the same setting.  A value is written only when it differs, as writing
-cache_type makes sd revalidate the disk; read-ahead is rounded to whole
-pages for the same reason, since the kernel keeps it in pages.
+changes, so a spare that joins gets the same setting.  A value is written
+only when it differs, as writing cache_type makes sd revalidate the
+disk; read-ahead is rounded to whole pages for the same reason, since
+the kernel keeps it in pages.
 
 The write cache is set through the sd driver's cache_type, which issues
 MODE SELECT on the Caching mode page; libata turns that into SET
 FEATURES for SATA disks.  The read cache bit goes with it, so the disk's
 current one is kept.  The cache belongs to the whole disk, and a disk
 can hold members of several arrays; when their lines disagree the cache
-is turned off rather than switched back and forth.  Faulty members,
-journal devices and members without cache_type, such as NVMe, are
-skipped, and a disk that refuses the setting is reported once rather
-than on every pass.
+is turned off rather than switched back and forth, and a member that is
+a partition gets a warning, as everything else on the disk shares the
+setting.  Faulty members, journal devices and members without
+cache_type, such as NVMe, are skipped.  A disk that refuses the setting
+or does not keep it is tried three times, ten minutes apart.
+
+A cache_type written with "temporary " is an override: sd stops reading
+the disk's Caching page, and any later write without the prefix clears
+the override before it reaches the disk.  Such a disk shows a cache_type
+that differs from what MODE SENSE returns, and is left alone; a copy
+that is merely stale is refreshed by a rescan first.
 
 md flushes the members when it must, so the cache on its own does not
 lose flushed writes, but a power loss with writes in flight on a parity
@@ -36,14 +44,14 @@ the caches on for such an array without either gives a warning.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Assemble.c          |   5 +
- Incremental.c       |   4 +
+ Incremental.c       |   8 +
  config.c            |   7 +-
- man/mdadm.conf.5.in |  44 +++++
- mdadm.h             |   5 +
- mdmonitor.c         |  11 +-
- sysfs.c             | 458 ++++++++++++++++++++++++++++++++++++++++++++
- tests/06cache       | 160 ++++++++++++++++
- 8 files changed, 692 insertions(+), 2 deletions(-)
+ man/mdadm.conf.5.in |  79 ++++++
+ mdadm.h             |   6 +
+ mdmonitor.c         |  12 +-
+ sysfs.c             | 668 ++++++++++++++++++++++++++++++++++++++++++++
+ tests/06cache       | 180 ++++++++++++
+ 8 files changed, 963 insertions(+), 2 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -77,18 +85,22 @@ index 0b3e863f..107daae4 100644
  	}
  
 diff --git a/Incremental.c b/Incremental.c
-index 40611387..c24215c0 100644
+index 40611387..e865789f 100644
 --- a/Incremental.c
 +++ b/Incremental.c
-@@ -476,6 +476,7 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
+@@ -476,6 +476,11 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
  			       chosen_name, info.array.working_disks,
  			       info.array.working_disks == 1?"":"s");
  		sysfs_rules_apply(chosen_name, &info, st);
-+		cache_rules_apply(chosen_name, info.sys_name, info.uuid, st);
++		/*
++		 * info.sys_name is only set when this disk created the
++		 * container; ask the fd instead.
++		 */
++		cache_rules_apply(chosen_name, fd2devnm(mdfd), info.uuid, st);
  		if (st->ss->external)
  			strcpy(devnm, fd2devnm(mdfd));
  		if (st->ss->load_container)
-@@ -611,6 +612,9 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
+@@ -611,6 +616,9 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
  				pr_err("%s attached to %s, which has been started.\n",
  				       devname, chosen_name);
  			array_started = true;
@@ -131,10 +143,10 @@ index 2556ce5a..1643a3e6 100644
  			monitordelayline(line);
  			break;
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..cc7b4dc6 100644
+index a5b3f323..4749e9ed 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -589,6 +589,50 @@ when the array was created. It will be ignored if
+@@ -589,6 +589,85 @@ when the array was created. It will be ignored if
  is not empty.
  .RE
  
@@ -145,10 +157,19 @@ index a5b3f323..cc7b4dc6 100644
 +line sets caches of an array that are not attributes of the MD device
 +itself, so a
 +.B SYSFS
-+line cannot reach them.  They are set after the array is assembled, and
++line cannot reach them.  They are set once
++.I mdadm \-\-assemble
++or
++.I mdadm \-\-incremental
++has started the array, or has assembled or added to a container.
++.I mdadm \-\-create
++does not set them, and neither does
++.I mdadm \-\-add
++for the device it adds;
 +.I mdadm \-\-monitor
-+sets them again whenever the state of the array changes, so members that
-+join later get them too.  A value is only written when
++sets them whenever the state of the array changes, which includes a member
++being added, so until the monitor next looks at the array a new array or
++a new member keeps the cache it had.  A value is only written when
 +it differs from the current one.  Each line has to contain the uuid or the
 +name of the device to which it relates, as for
 +.BR SYSFS .
@@ -170,14 +191,40 @@ index a5b3f323..cc7b4dc6 100644
 +libata, and the drive may keep the setting across power cycles.  Members
 +without that attribute, such as NVMe devices, are skipped, as are faulty
 +members and journal devices.  The read cache of the disk is left as it
-+is.  When a disk holds members of several arrays and their lines
-+disagree, the cache is turned off.  With the cache on, a RAID4, RAID5 or
++is.
++
++The cache belongs to the whole disk.  When a member is a partition, the
++setting also applies to everything else on that disk: other partitions
++in arrays without a
++.B CACHE
++line, LVM, filesystems and swap.
++.I mdadm
++says so when it changes the cache through a partition.  When a disk holds
++members of several arrays and their lines disagree, the cache is turned
++off.
++
++A disk whose
++.I cache_type
++does not match what the disk itself reports, as after
++.I temporary
++was written to it, for example by a udev rule, is left alone: changing
++the disk would drop that setting, and the kernel would then decide by
++the disk whether to send flushes.  A disk that refuses the setting, or
++does not keep it, is tried three times ten minutes apart and then left
++alone until the monitor is restarted.  Each write makes the disk driver
++send MODE SELECT and read the disk again, and
++.I mdadm \-\-monitor
++checks no array until that is done, which with a disk that does not
++answer can be as long as the SCSI command timeout and its retries.
++
++With the cache on, a RAID4, RAID5 or
 +RAID6 array that has neither a journal nor PPL gets a warning, as only
 +those close the write hole that a power loss can leave.
 +.TP
 +.B read\-ahead=
 +read\-ahead of the array in KiB, written to
-+.IR queue/read_ahead_kb .
++.IR queue/read_ahead_kb ,
++up to 4294967295.
 +The kernel keeps it in pages, so it is rounded down to a multiple of the
 +page size.
 +.RE
@@ -186,15 +233,16 @@ index a5b3f323..cc7b4dc6 100644
  .B MONITORDELAY
  The
 diff --git a/mdadm.h b/mdadm.h
-index baffb2bf..0ad953cc 100644
+index baffb2bf..0b124298 100644
 --- a/mdadm.h
 +++ b/mdadm.h
-@@ -1427,6 +1427,11 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
+@@ -1427,6 +1427,12 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
  
  extern void sysfs_rules_apply(char *devnm, struct mdinfo *dev, const struct supertype *st);
  extern void sysfsline(char *line);
 +extern void cacheline(char *line);
 +extern int cache_rules_present(void);
++extern int cache_retry_due(void);
 +extern void cache_rules_apply(const char *devname, char *sys_name,
 +			      int uuid[4], const struct supertype *st);
 +extern void cache_rules_monitor(const char *devname, char *devnm);
@@ -202,7 +250,7 @@ index baffb2bf..0ad953cc 100644
  #if __GNUC__ < 3
  struct stat64;
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a709862..47a54926 100644
+index 4a709862..8070e129 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -203,7 +203,8 @@ int Monitor(struct mddev_dev *devlist,
@@ -215,7 +263,7 @@ index 4a709862..47a54926 100644
  		pr_err("No mail address or alert command - not monitoring.\n");
  		return 1;
  	}
-@@ -945,6 +946,14 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -945,6 +946,15 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	st->working = array.working_disks;
  	st->spare = array.spare_disks;
  	st->failed = array.failed_disks;
@@ -223,18 +271,19 @@ index 4a709862..47a54926 100644
 +	 * utime moves whenever the superblock is written: a member joining
 +	 * or leaving, but also the array going clean or active.  Checking
 +	 * then catches a member that joined since assembly; for the others
-+	 * the values already match and nothing is written.
++	 * the values already match and nothing is written.  A disk that
++	 * refused its setting is tried again later, utime or not.
 +	 */
-+	if (new_array || st->utime != array.utime)
++	if (new_array || st->utime != array.utime || cache_retry_due())
 +		cache_rules_monitor(dev, st->devnm);
  	st->utime = array.utime;
  	st->raid = array.raid_disks;
  	st->err = 0;
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..f71b33de 100644
+index eaf956ee..ad3d093f 100644
 --- a/sysfs.c
 +++ b/sysfs.c
-@@ -27,6 +27,7 @@
+@@ -27,9 +27,13 @@
  #include "md_common.h"
  #include "dlink.h"
  #include "xmalloc.h"
@@ -242,7 +291,13 @@ index eaf956ee..f71b33de 100644
  
  #include <dirent.h>
  #include <ctype.h>
-@@ -1427,3 +1428,460 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
++#include <scsi/scsi.h>
++#include <scsi/sg.h>
++#include <sys/ioctl.h>
+ #include <limits.h>
+ 
+ #define MAX_SYSFS_PATH_LEN	120
+@@ -1427,3 +1431,667 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
  		return true;
  	return false;
  }
@@ -271,7 +326,7 @@ index eaf956ee..f71b33de 100644
 +	int uuid[4];
 +	int uuid_set;
 +	int write_cache;	/* -1: leave alone, 0: off, 1: on */
-+	long read_ahead;	/* KiB, -1: leave alone */
++	long long read_ahead;	/* KiB, -1: leave alone */
 +};
 +
 +static struct cache_rule *cache_rules;
@@ -308,13 +363,21 @@ index eaf956ee..f71b33de 100644
 +		} else if (strcasecmp(w, "write-cache=off") == 0) {
 +			cr->write_cache = 0;
 +		} else if (strncasecmp(w, "read-ahead=", 11) == 0) {
++			const char *v = w + 11;
++			unsigned long long kb;
 +			char *end;
-+			long kb = strtol(w + 11, &end, 10);
 +
-+			if (end == w + 11 || *end || kb < 0)
++			/*
++			 * queue_var_store() takes up to UINT_MAX; strtoull()
++			 * would also take "-1" and wrap it, so digits only.
++			 */
++			errno = 0;
++			kb = strtoull(v, &end, 10);
++			if (!isdigit((unsigned char)*v) || *end ||
++			    errno == ERANGE || kb > UINT_MAX)
 +				pr_err("Cannot parse \"%s\" - ignoring.\n", w);
 +			else
-+				cr->read_ahead = kb;
++				cr->read_ahead = (long long)kb;
 +		} else {
 +			pr_err("Cannot parse \"%s\" - ignoring.\n", w);
 +		}
@@ -360,7 +423,7 @@ index eaf956ee..f71b33de 100644
 + */
 +static void cache_rules_find(const char *devname, const char *path,
 +			     int uuid[4], int swapuuid,
-+			     int *write_cache, long *read_ahead)
++			     int *write_cache, long long *read_ahead)
 +{
 +	struct cache_rule *cr;
 +
@@ -397,17 +460,22 @@ index eaf956ee..f71b33de 100644
 + * The write cache belongs to the whole disk, so a partition is resolved
 + * to the disk that holds it.  /sys/dev/block is used rather than
 + * /sys/class/block, which kernels built with CONFIG_SYSFS_DEPRECATED do
-+ * not have.  @sysdir must hold PATH_MAX bytes.
++ * not have.  @sysdir must hold PATH_MAX bytes.  Return: 1 for a
++ * partition, 0 for a whole disk, -1 on error.
 + */
 +static int cache_disk_sysdir(int major, int minor, char *sysdir)
 +{
 +	char path[64], part[80];
++	int is_part;
 +
 +	snprintf(path, sizeof(path), "/sys/dev/block/%d:%d", major, minor);
 +	snprintf(part, sizeof(part), "%s/partition", path);
-+	if (access(part, F_OK) == 0)
++	is_part = access(part, F_OK) == 0;
++	if (is_part)
 +		strncat(path, "/..", sizeof(path) - strlen(path) - 1);
-+	return realpath(path, sysdir) ? 0 : -1;
++	if (!realpath(path, sysdir))
++		return -1;
++	return is_part;
 +}
 +
 +/* Members whose cache is not the array's business: faulty and journal. */
@@ -471,6 +539,84 @@ index eaf956ee..f71b33de 100644
 +}
 +
 +/*
++ * sd_cache_types[] in drivers/scsi/sd.c, indexed by RCD + 2 * WCE.
++ * Writing one sets both bits.
++ */
++static const char * const sd_cache_types[] = {
++	"write through", "none", "write back", "write back, no read (daft)",
++};
++
++static int cache_type_index(const char *s)
++{
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(sd_cache_types); i++)
++		if (strcmp(s, sd_cache_types[i]) == 0)
++			return i;
++	return -1;
++}
++
++/*
++ * RCD + 2 * WCE as the disk itself reports them in its Caching mode page,
++ * read the way sd_read_cache_type() does: MODE SENSE(10), or MODE SENSE(6)
++ * where that is not supported, page 08h, WCE in bit 2 and RCD in bit 0 of
++ * byte 2 of the page.  Return -1 if the page cannot be read.
++ */
++static int disk_cache_page(const char *sysdir)
++{
++	unsigned char buf[64], sense[32], cdb[10];
++	unsigned int hdr, bdl;
++	char kname[NAME_MAX + 1];
++	sg_io_hdr_t sg;
++	int fd, ten, ret = -1;
++
++	snprintf(kname, sizeof(kname), "%s", strrchr(sysdir, '/') + 1);
++	fd = open_dev(kname);
++	if (fd < 0)
++		return -1;
++	for (ten = 1; ten >= 0 && ret < 0; ten--) {
++		memset(cdb, 0, sizeof(cdb));
++		memset(buf, 0, sizeof(buf));
++		memset(&sg, 0, sizeof(sg));
++		if (ten) {
++			cdb[0] = MODE_SENSE_10;
++			cdb[2] = 0x08;
++			cdb[8] = sizeof(buf);
++		} else {
++			cdb[0] = MODE_SENSE;
++			cdb[2] = 0x08;
++			cdb[4] = sizeof(buf);
++		}
++		sg.interface_id = 'S';
++		sg.cmd_len = ten ? 10 : 6;
++		sg.cmdp = cdb;
++		sg.dxfer_direction = SG_DXFER_FROM_DEV;
++		sg.dxferp = buf;
++		sg.dxfer_len = sizeof(buf);
++		sg.sbp = sense;
++		sg.mx_sb_len = sizeof(sense);
++		sg.timeout = 30000;
++		if (ioctl(fd, SG_IO, &sg) < 0 || sg.status || sg.host_status ||
++		    sg.driver_status)
++			continue;
++		if (ten) {
++			hdr = 8;
++			bdl = (unsigned int)buf[6] << 8 | buf[7];
++		} else {
++			hdr = 4;
++			bdl = buf[3];
++		}
++		if (hdr + bdl + 3 > sizeof(buf) - (unsigned int)sg.resid ||
++		    (buf[hdr + bdl] & 0x3f) != 0x08)
++			continue;
++		ret = (buf[hdr + bdl + 2] & 0x01) |
++		      (buf[hdr + bdl + 2] & 0x04 ? 2 : 0);
++	}
++	close(fd);
++	return ret;
++}
++
++/*
 + * A disk can hold members of several arrays whose lines disagree.  Each
 + * array setting its own wish would flip the cache on every pass, so the
 + * disk gets the safe setting: off if any array on it wants it off.
@@ -483,7 +629,7 @@ index eaf956ee..f71b33de 100644
 +	for (me = map; me && want == 1; me = me->next) {
 +		struct mdinfo *sra, *d;
 +		int wc;
-+		long ra;
++		long long ra;
 +
 +		if (strcmp(me->devnm, self) == 0)
 +			continue;
@@ -512,18 +658,80 @@ index eaf956ee..f71b33de 100644
 +}
 +
 +/*
-+ * Disks that refused a cache_type write, such as USB bridges or LUNs of a
-+ * hardware RAID controller.  Monitor applies the rules again whenever the
-+ * array changes, so without this the same error would be logged each
-+ * time.  A disk is keyed by its sysfs path and its wwid, so a different
-+ * disk in its place is tried, and reported, afresh.
++ * What Monitor has to remember between passes, keyed by a string:
++ * disks whose write cache could not be set, and messages that are given
++ * only once.  A disk is keyed by its sysfs path and its wwid, so a
++ * different disk in its place starts afresh.
++ *
++ * A disk that refuses the setting (a USB bridge, a LUN of a hardware RAID
++ * controller) or does not keep it is tried CACHE_TRIES times,
++ * CACHE_RETRY_SECS apart, and then left alone.  Each try may hold Monitor
++ * for as long as the disk takes to answer MODE SELECT.
 + */
-+struct cache_failed {
-+	struct cache_failed *next;
++#define CACHE_TRIES		3
++#define CACHE_RETRY_SECS	600
++
++struct cache_note {
++	struct cache_note *next;
 +	char *key;
++	int tries;
++	time_t next_try;
 +};
 +
-+static struct cache_failed *cache_failed;
++static struct cache_note *cache_notes;
++
++static struct cache_note *cache_note(const char *key, int create)
++{
++	struct cache_note *cn;
++
++	for (cn = cache_notes; cn; cn = cn->next)
++		if (strcmp(cn->key, key) == 0)
++			return cn;
++	if (!create)
++		return NULL;
++	cn = xcalloc(1, sizeof(*cn));
++	cn->key = xstrdup(key);
++	cn->next = cache_notes;
++	cache_notes = cn;
++	return cn;
++}
++
++static void cache_note_drop(const char *key)
++{
++	struct cache_note **cnp, *cn;
++
++	for (cnp = &cache_notes; *cnp; cnp = &(*cnp)->next)
++		if (strcmp((*cnp)->key, key) == 0)
++			break;
++	cn = *cnp;
++	if (!cn)
++		return;
++	*cnp = cn->next;
++	free(cn->key);
++	free(cn);
++}
++
++/* Return: 1 the first time @key is seen, 0 after that. */
++static int cache_note_once(const char *key)
++{
++	if (cache_note(key, 0))
++		return 0;
++	cache_note(key, 1);
++	return 1;
++}
++
++/* Whether a disk that refused the write cache setting is due another try. */
++int cache_retry_due(void)
++{
++	const struct cache_note *cn;
++	time_t now = time(NULL);
++
++	for (cn = cache_notes; cn; cn = cn->next)
++		if (cn->tries > 0 && cn->tries < CACHE_TRIES &&
++		    now >= cn->next_try)
++			return 1;
++	return 0;
++}
 +
 +static void cache_disk_key(const char *sysdir, char *key, size_t len)
 +{
@@ -538,41 +746,130 @@ index eaf956ee..f71b33de 100644
 +			wwid[0] = 0;
 +		close(fd);
 +	}
-+	snprintf(key, len, "%s|%s", sysdir, wwid);
++	snprintf(key, len, "wc|%s|%s", sysdir, wwid);
 +}
 +
-+/* Return: 1 if the failure was already reported, after recording it. */
-+static int cache_failed_seen(const char *key, int failed)
++static void cache_read_ahead(char *sys_name, long long read_ahead)
 +{
-+	struct cache_failed **cfp, *cf;
++	long page_kb = sysconf(_SC_PAGESIZE) / 1024;
++	char path[PATH_MAX], cur[32], want[32], key[64];
++	int failed;
 +
-+	for (cfp = &cache_failed; *cfp; cfp = &(*cfp)->next)
-+		if (strcmp((*cfp)->key, key) == 0)
-+			break;
-+	cf = *cfp;
-+	if (!failed) {
-+		if (cf) {
-+			*cfp = cf->next;
-+			free(cf->key);
-+			free(cf);
-+		}
-+		return 0;
++	/*
++	 * The kernel keeps read-ahead in pages (queue_ra_store()), so round
++	 * down as it does; otherwise the value read back never matches and
++	 * it is written again on every pass.
++	 */
++	if (page_kb > 0)
++		read_ahead = read_ahead / page_kb * page_kb;
++	snprintf(path, sizeof(path), "/sys/block/%s/queue/read_ahead_kb",
++		 sys_name);
++	snprintf(want, sizeof(want), "%lld", read_ahead);
++	snprintf(key, sizeof(key), "ra|%s", sys_name);
++	if (read_line(path, cur, sizeof(cur)) < 0)
++		return;
++	if (strcmp(cur, want) == 0) {
++		cache_note_drop(key);
++		return;
 +	}
-+	if (cf)
-+		return 1;
-+	cf = xcalloc(1, sizeof(*cf));
-+	cf->key = xstrdup(key);
-+	cf->next = cache_failed;
-+	cache_failed = cf;
-+	return 0;
++	failed = write_line(path, want) < 0 ||
++		 read_line(path, cur, sizeof(cur)) < 0 || strcmp(cur, want);
++	if (!failed)
++		cache_note_drop(key);
++	else if (cache_note_once(key))
++		pr_err("CACHE: failed to set read-ahead of %s\n", sys_name);
 +}
 +
-+static void cache_apply(char *sys_name, int write_cache, long read_ahead,
++/*
++ * Set the write cache of one member disk.  Return 1 if it is on when this
++ * is done, 0 otherwise.
++ */
++static int cache_disk_set(struct mdinfo *d, const char *sysdir, int is_part,
++			  const char *path, int want)
++{
++	char cur[64], key[PATH_MAX + 260];
++	const char *kname = strrchr(sysdir, '/') + 1;
++	struct cache_note *cn;
++	int ct, dev_ct;
++
++	if (read_line(path, cur, sizeof(cur)) < 0)
++		return 0;
++	ct = cache_type_index(cur);
++	if (ct < 0 || (ct >> 1) == want)
++		return ct >= 0 && (ct >> 1);
++
++	cache_disk_key(sysdir, key, sizeof(key));
++	cn = cache_note(key, 0);
++	if (cn && (cn->tries >= CACHE_TRIES || time(NULL) < cn->next_try))
++		return ct >> 1;
++
++	/*
++	 * cache_type is sd's copy of the disk's Caching mode page, unless
++	 * someone wrote "temporary <type>" to it: then the copy is what the
++	 * kernel was told to believe, sd stops reading the page
++	 * (sd_read_cache_type()), and FLUSH is sent or not by that.  A write
++	 * without "temporary" clears the override before it even talks to
++	 * the disk (cache_type_store()), and one with it would change the
++	 * copy and not the disk.  So a disk whose copy differs from its
++	 * page is left alone.  The copy can also just be stale, when the
++	 * cache was changed some other way; a rescan re-reads the page then,
++	 * and keeps the override otherwise.
++	 */
++	dev_ct = disk_cache_page(sysdir);
++	if (dev_ct >= 0 && dev_ct != ct) {
++		char rescan[PATH_MAX + 32];
++
++		snprintf(rescan, sizeof(rescan), "%s/device/rescan", sysdir);
++		if (write_line(rescan, "1") == 0 &&
++		    read_line(path, cur, sizeof(cur)) == 0)
++			ct = cache_type_index(cur);
++		if (ct != dev_ct) {
++			if (cache_note_once(key))
++				pr_err("CACHE: %s: cache_type is not what the disk reports, as with a \"temporary\" setting - left alone\n",
++				       d->sys_name + 4);
++			cn = cache_note(key, 1);
++			cn->tries = CACHE_TRIES;
++			return ct >= 0 && (ct >> 1);
++		}
++		if ((ct >> 1) == want) {
++			cache_note_drop(key);
++			return ct >> 1;
++		}
++	}
++
++	if (is_part) {
++		char pkey[PATH_MAX + 64];
++
++		snprintf(pkey, sizeof(pkey), "part|%s", d->sys_name);
++		if (cache_note_once(pkey))
++			pr_err("CACHE: %s is a partition; the write cache of %s is shared with all else on that disk\n",
++			       d->sys_name + 4, kname);
++	}
++
++	if (dev_ct >= 0 &&
++	    write_line(path, sd_cache_types[(ct & 1) | want << 1]) == 0 &&
++	    read_line(path, cur, sizeof(cur)) == 0 &&
++	    cache_type_index(cur) == ((ct & 1) | want << 1)) {
++		cache_note_drop(key);
++		return want;
++	}
++
++	cn = cache_note(key, 1);
++	if (++cn->tries >= CACHE_TRIES)
++		pr_err("CACHE: failed to set write cache of %s; giving up after %d tries\n",
++		       d->sys_name + 4, cn->tries);
++	else if (cn->tries == 1)
++		pr_err("CACHE: failed to set write cache of %s; will try again\n",
++		       d->sys_name + 4);
++	cn->next_try = time(NULL) + CACHE_RETRY_SECS;
++	return ct >> 1;
++}
++
++static void cache_apply(char *sys_name, int write_cache, long long read_ahead,
 +			int verbose)
 +{
 +	struct map_ent *map = NULL;
 +	struct mdinfo *sra, *d;
-+	char path[PATH_MAX], cur[64];
 +	int turned_on = 0;
 +
 +	sra = sysfs_read(-1, sys_name,
@@ -580,70 +877,29 @@ index eaf956ee..f71b33de 100644
 +	if (!sra)
 +		return;
 +
-+	if (read_ahead >= 0) {
-+		long page_kb = sysconf(_SC_PAGESIZE) / 1024;
-+		char want[32];
-+
-+		/*
-+		 * The kernel keeps read-ahead in pages (queue_ra_store()), so
-+		 * round down as it does; otherwise the value read back never
-+		 * matches and it is written again on every pass.
-+		 */
-+		if (page_kb > 0)
-+			read_ahead = read_ahead / page_kb * page_kb;
-+		snprintf(path, sizeof(path),
-+			 "/sys/block/%s/queue/read_ahead_kb", sys_name);
-+		snprintf(want, sizeof(want), "%ld", read_ahead);
-+		if (read_line(path, cur, sizeof(cur)) == 0 &&
-+		    strcmp(cur, want) != 0 && write_line(path, want) != 0)
-+			pr_err("CACHE: failed to set read-ahead of %s\n",
-+			       sys_name);
-+	}
++	if (read_ahead >= 0)
++		cache_read_ahead(sys_name, read_ahead);
 +
 +	if (write_cache >= 0)
 +		map_read(&map);
 +	for (d = sra->devs; write_cache >= 0 && d; d = d->next) {
-+		char sysdir[PATH_MAX], key[PATH_MAX + 260];
-+		const char *want;
-+		int failed;
-+		int on, no_read;
++		char sysdir[PATH_MAX], path[PATH_MAX];
++		int is_part, want;
 +
 +		if (cache_member_skip(sra, d))
 +			continue;
-+		if (cache_disk_sysdir(d->disk.major, d->disk.minor,
-+				      sysdir) < 0 ||
++		is_part = cache_disk_sysdir(d->disk.major, d->disk.minor,
++					    sysdir);
++		if (is_part < 0 ||
 +		    disk_cache_type(sysdir, path, sizeof(path)) < 0) {
 +			if (verbose >= 0)
 +				pr_err("CACHE: %s has no cache control - skipped\n",
 +				       d->sys_name);
 +			continue;
 +		}
-+		if (read_line(path, cur, sizeof(cur)) < 0)
-+			continue;
-+		/*
-+		 * sd_cache_types[] in drivers/scsi/sd.c: "write through",
-+		 * "none", "write back", "write back, no read (daft)", for
-+		 * RCD + 2 * WCE.  Writing one sets both WCE and RCD, so keep
-+		 * the read cache as it is.
-+		 */
-+		on = strncmp(cur, "write back", 10) == 0;
-+		no_read = strcmp(cur, "none") == 0 ||
-+			  strcmp(cur, "write back, no read (daft)") == 0;
-+		if (disk_write_cache(sysdir, write_cache, map, sys_name) == on)
-+			continue;
-+		if (on)
-+			want = no_read ? "none" : "write through";
-+		else
-+			want = no_read ? "write back, no read (daft)" :
-+					 "write back";
-+		failed = write_line(path, want) < 0;
-+		cache_disk_key(sysdir, key, sizeof(key));
-+		if (cache_failed_seen(key, failed))
-+			continue;
-+		if (failed)
-+			pr_err("CACHE: failed to set write cache of %s\n",
-+			       d->sys_name);
-+		else if (!on)
++		want = disk_write_cache(sysdir, write_cache, map, sys_name);
++		if (cache_disk_set(d, sysdir, is_part, path, want) &&
++		    want)
 +			turned_on = 1;
 +	}
 +	map_free(map);
@@ -652,15 +908,20 @@ index eaf956ee..f71b33de 100644
 +	 * md flushes the members when it must, so a volatile cache does not
 +	 * by itself lose writes that were flushed.  What it widens on a
 +	 * parity array is the write hole after a power loss: only a journal
-+	 * or PPL closes that.
++	 * or PPL closes that.  Monitor says it once.
 +	 */
 +	if (turned_on &&
 +	    (sra->array.level == 4 || sra->array.level == 5 ||
 +	     sra->array.level == 6) &&
 +	    sra->consistency_policy != CONSISTENCY_POLICY_JOURNAL &&
-+	    sra->consistency_policy != CONSISTENCY_POLICY_PPL)
-+		pr_err("CACHE: %s has member write caches on but neither a journal nor PPL; a power loss can leave the parity inconsistent (write hole)\n",
-+		       sys_name);
++	    sra->consistency_policy != CONSISTENCY_POLICY_PPL) {
++		char key[64];
++
++		snprintf(key, sizeof(key), "hole|%s", sys_name);
++		if (cache_note_once(key))
++			pr_err("CACHE: %s has member write caches on but neither a journal nor PPL; a power loss can leave the parity inconsistent (write hole)\n",
++			       sys_name);
++	}
 +
 +	sysfs_free(sra);
 +}
@@ -669,9 +930,9 @@ index eaf956ee..f71b33de 100644
 +		       const struct supertype *st)
 +{
 +	int write_cache;
-+	long read_ahead;
++	long long read_ahead;
 +
-+	if (!cache_rules)
++	if (!cache_rules || !sys_name || !sys_name[0])
 +		return;
 +	cache_rules_find(devname, NULL, uuid, st->ss->swapuuid,
 +			 &write_cache, &read_ahead);
@@ -680,14 +941,15 @@ index eaf956ee..f71b33de 100644
 +}
 +
 +/*
-+ * For Monitor, when the array's state changes: members that joined since
-+ * assembly get the settings.  The uuid comes from the map file.
++ * For Monitor, when the array's state changes or a retry is due: members
++ * that joined since assembly get the settings.  The uuid comes from the
++ * map file.
 + */
 +void cache_rules_monitor(const char *devname, char *devnm)
 +{
 +	struct map_ent *map = NULL, *me;
 +	int write_cache;
-+	long read_ahead;
++	long long read_ahead;
 +
 +	if (!cache_rules)
 +		return;
@@ -705,10 +967,10 @@ index eaf956ee..f71b33de 100644
 +}
 diff --git a/tests/06cache b/tests/06cache
 new file mode 100644
-index 00000000..4268367c
+index 00000000..ca2a1176
 --- /dev/null
 +++ b/tests/06cache
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,180 @@
 +# The CACHE line: member write caches and the array's read-ahead are set
 +# when the array is assembled, and the monitor sets them on a member that
 +# joins later.  scsi_debug gives SCSI disks whose Caching mode page can be
@@ -777,8 +1039,27 @@ index 00000000..4268367c
 +expect_ra $((4095 / pk * pk))
 +grep -q "write hole" $targetdir/stderr || die "no write hole warning"
 +
-+# A line for another array changes nothing.
++# A read-ahead the kernel would refuse is refused here too.
 +mdadm -S $md0
++echo "CACHE uuid=$uuid read-ahead=4294967296" > $conf
++mdadm -A $md0 --config=$conf $s0 $s1 $s2 $s3 2> $targetdir/stderr
++grep -q 'Cannot parse "read-ahead=4294967296"' $targetdir/stderr ||
++	die "read-ahead beyond UINT_MAX was taken"
++mdadm -S $md0
++
++# A disk with a "temporary" cache_type is left alone: writing a type
++# without it would drop the override.
++set_all "write back"
++echo "temporary write through" > /sys/block/$1/device/scsi_disk/*/cache_type
++echo "CACHE uuid=$uuid write-cache=on" > $conf
++mdadm -A $md0 --config=$conf $s0 $s1 $s2 $s3 2> $targetdir/stderr
++t=$(cache_type $1)
++[ "$t" = "write through" ] || die "$1 lost its temporary setting: '$t'"
++grep -q temporary $targetdir/stderr || die "no word on the temporary setting"
++mdadm -S $md0
++echo "write back" > /sys/block/$1/device/scsi_disk/*/cache_type
++
++# A line for another array changes nothing.
 +set_all "write through"
 +echo "CACHE uuid=00000000:11111111:22222222:33333333 write-cache=on" > $conf
 +mdadm -A $md0 --config=$conf $s0 $s1 $s2 $s3
@@ -852,7 +1133,8 @@ index 00000000..4268367c
 +mdadm -S $md0 $md1
 +printf 'CACHE uuid=%s write-cache=on\nCACHE uuid=%s write-cache=off\n' \
 +	$u0 $u1 > $conf
-+mdadm -A $md1 --config=$conf ${s0}1 ${s1}1
++mdadm -A $md1 --config=$conf ${s0}1 ${s1}1 2> $targetdir/stderr
++grep -q "is a partition" $targetdir/stderr || die "no word on the partition"
 +mdadm -A $md0 --config=$conf ${s0}2 ${s1}2
 +for d in $1 $2; do
 +	t=$(cache_type $d)
