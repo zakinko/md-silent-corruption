@@ -173,7 +173,7 @@ jobs:
           m adds-partition 06sed-create "added a partition with a range"
           m raid10-late 06sed-create "component_size went from"
           m forgets-msid 06sed-create "the refused MSID was not recorded"
-          m drops-readable 06sed-assemble "a readable member was left out"
+          m drops-readable 06sed-assemble "it reads, so it is used as it is"
           m forgets-unknown 06sed-assemble "no refusal kept for a drive that reads"
           m no-unlock-lock 06sed-assemble "was sent twice"
           exit $bad
