@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
-            build-essential bc bison flex libelf-dev libssl-dev cpio sparse \
+            build-essential bc bison flex libelf-dev libssl-dev cpio \
             clang lld llvm busybox-static mdadm dmsetup qemu-system-x86 ccache \
             fio drbd-utils cryptsetup-bin e2fsprogs diffutils
           sudo chmod 666 /dev/kvm || true
@@ -59,6 +59,11 @@ jobs:
       - name: Static checks
         if: matrix.what == 'compile'
         run: |
+          # the sparse in Ubuntu is too old for this kernel, which then skips it and goes on
+          git clone -q https://git.kernel.org/pub/scm/devel/sparse/sparse.git $RUNNER_TEMP/sparse
+          git -C $RUNNER_TEMP/sparse checkout -q 56b9aef7e92602dceb11a8d9e4f17026405edb79
+          make -s -C $RUNNER_TEMP/sparse -j"$(nproc)" sparse >/dev/null
+          export PATH="$RUNNER_TEMP/sparse:$PATH"
           cd linux
           M=$(realpath ../module)
           make -s -j"$(nproc)" modules_prepare
@@ -70,7 +75,8 @@ jobs:
           done
           echo "=== sparse, everything it says"
           make M=$M clean >/dev/null
-          make M=$M KBUILD_MODPOST_WARN=1 V=1 C=2 2>&1 | grep -v 'undefined!' | cut -c1-400 | head -40
+          make M=$M KBUILD_MODPOST_WARN=1 C=2 2>&1 | grep -v 'undefined!' | tee $RUNNER_TEMP/sparse.log | head -60
+          grep -q ' CHECK ' $RUNNER_TEMP/sparse.log
           make M=$M clean >/dev/null
           make M=$M KBUILD_MODPOST_WARN=1 W=1 2>&1 | grep -v 'undefined!' | tail -5
           test -f $M/dm-write-check.ko
