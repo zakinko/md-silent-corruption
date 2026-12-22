@@ -1,4 +1,4 @@
-From 2eaa01ba25cfcd938479c71b88ca056407a466a2 Mon Sep 17 00:00:00 2001
+From 3a208f6d7e52312ddc4b5f5246f938c2138e4cb2 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -55,10 +55,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdmonitor.c         | 494 ++++++++++++++++++++++++++++-
  mdstat.c            |  19 +-
  mdstat.h            |   1 +
- tests/07monitor-erc | 191 ++++++++++++
+ tests/07monitor-erc | 194 ++++++++++++
  udev.c              |   8 +-
  udev.h              |   2 +-
- 11 files changed, 1667 insertions(+), 14 deletions(-)
+ 11 files changed, 1670 insertions(+), 14 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -1753,10 +1753,10 @@ index 227a68b..fa4e56a 100644
  bool is_mdstat_ent_external(struct mdstat_ent *ent);
 diff --git a/tests/07monitor-erc b/tests/07monitor-erc
 new file mode 100644
-index 0000000..74d2e38
+index 0000000..88b06dc
 --- /dev/null
 +++ b/tests/07monitor-erc
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,194 @@
 +# The ERC line: the monitor sets the member drives' command timer, and
 +# their recovery limit where the drive has one, according to whether the
 +# array still has redundancy.  scsi_debug gives SCSI disks whose timer can
@@ -1789,7 +1789,10 @@ index 0000000..74d2e38
 +	shift
 +	for d in "$@"; do
 +		t=$(timer $d)
-+		[ "$t" = "$want" ] || die "$d timeout is $t, expected $want"
++		if [ "$t" != "$want" ]; then
++			cat $targetdir/monitor.err /proc/mdstat >&2
++			die "$d timeout is $t, expected $want"
++		fi
 +	done
 +}
 +
