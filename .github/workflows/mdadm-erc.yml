@@ -42,13 +42,13 @@ jobs:
           for t in base fix; do
             for cc in gcc clang; do
               if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
-              objs="config.o mdmonitor.o"; [ $t = fix ] && objs="$objs erc.o"
+              objs="config.o mdmonitor.o mdstat.o udev.o"; [ $t = fix ] && objs="$objs erc.o"
               make -C $t clean >/dev/null 2>&1 || true
               if ! make -C $t CC=$cc CWFLAGS="$f" $objs > log-$t-$cc.txt 2>&1; then
                 echo "BUILD FAILED: $t $cc"; tail -30 log-$t-$cc.txt; fail=1
               fi
               for o in $objs; do [ -f $t/$o ] || { echo "MISSING $t/$o ($cc)"; fail=1; }; done
-              grep -E '(config|mdmonitor|erc)\.c:[0-9]+:[0-9]+: (warning|error)' log-$t-$cc.txt > raw-$t-$cc.txt || true
+              grep -E '(config|mdmonitor|mdstat|udev|erc)\.c:[0-9]+:[0-9]+: (warning|error)' log-$t-$cc.txt > raw-$t-$cc.txt || true
               sed -E 's/:[0-9]+:[0-9]+:/:/' raw-$t-$cc.txt | LC_ALL=C sort > w-$t-$cc.txt
               echo "$t $cc: $(wc -l < w-$t-$cc.txt) warnings in the touched files"
             done
