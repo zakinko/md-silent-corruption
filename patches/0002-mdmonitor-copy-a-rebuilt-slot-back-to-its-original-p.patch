@@ -1,6 +1,6 @@
-From 75b33ff82c49ace2d64e901e58bd0a00fe892e86 Mon Sep 17 00:00:00 2001
+From 651ffa6f28cf7ae0ecc78e192ce26bb5debe251d Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 15:38:23 +0900
+Date: Tue, 22 Dec 2026 15:44:30 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
  position
 
@@ -29,14 +29,14 @@ with a bounded number of tries.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  config.c                |   7 +-
- man/mdadm.8.in          |  45 ++++-
+ man/mdadm.8.in          |  45 +++-
  man/mdadm.conf.5.in     |  57 +++++-
  mdadm.h                 |  10 +-
  mdmonitor.c             |  23 ++-
  policy.c                |  27 +++
- replace.c               | 438 +++++++++++++++++++++++++++++++++++++++-
+ replace.c               | 439 +++++++++++++++++++++++++++++++++++++++-
  tests/07monitor-replace | 131 +++++++++++-
- 8 files changed, 719 insertions(+), 19 deletions(-)
+ 8 files changed, 720 insertions(+), 19 deletions(-)
 
 diff --git a/config.c b/config.c
 index 10e5a67d..57dd938a 100644
@@ -360,7 +360,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index 84c99c1f..3f2af371 100644
+index c6ee993e..3f2af371 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -512,7 +512,7 @@ index 84c99c1f..3f2af371 100644
  /* a device with no slot that md could rebuild or replace a member onto */
  static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  {
-@@ -677,6 +769,253 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
+@@ -677,6 +769,254 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  		dev->component_size >= sra->component_size);
  }
  
@@ -763,10 +763,11 @@ index 84c99c1f..3f2af371 100644
 +	}
 +	arr->cb_next = now + RPL_ADD_GAP;
 +}
- 
++
  /* the drive under @dev predicts failure */
  static const char *dev_failing(struct mdinfo *dev, const struct replace_conf *rc)
-@@ -702,13 +1041,95 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
+ {
+@@ -701,13 +1041,95 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
  	event(REPLACE_PREDICTED, why, disc);
  }
  
@@ -863,7 +864,7 @@ index 84c99c1f..3f2af371 100644
  {
  	const struct replace_conf *rc = conf_get_replace();
  	struct mdinfo *sra, *dev;
-@@ -719,8 +1140,9 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -718,8 +1140,9 @@ void replace_check(char *devnm, rpl_event_fn event)
  	int uuid[4];
  	int free_spares = 0;
  	int members = 0;
@@ -874,7 +875,7 @@ index 84c99c1f..3f2af371 100644
  		return;
  
  	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
-@@ -740,6 +1162,8 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -739,6 +1162,8 @@ void replace_check(char *devnm, rpl_event_fn event)
  	arr = rpl_array(devnm, uuid);
  	prune_list(sra, arr->marked, &arr->nr_marked);
  	prune_list(sra, arr->reported, &arr->nr_reported);
@@ -883,7 +884,7 @@ index 84c99c1f..3f2af371 100644
  
  	/*
  	 * A spare whose own drive predicts failure is not counted, and
-@@ -750,6 +1174,7 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -749,6 +1174,7 @@ void replace_check(char *devnm, rpl_event_fn event)
  
  		if (!is_spare(sra, dev))
  			continue;
@@ -891,7 +892,7 @@ index 84c99c1f..3f2af371 100644
  		why = dev_failing(dev, rc);
  		if (why) {
  			spare_bad = true;
-@@ -790,7 +1215,7 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -789,7 +1215,7 @@ void replace_check(char *devnm, rpl_event_fn event)
  	if (spare_bad)
  		free_spares = 0;
  
@@ -900,7 +901,7 @@ index 84c99c1f..3f2af371 100644
  		const char *why;
  
  		if (dev->disk.raid_disk < 0 ||
-@@ -812,6 +1237,11 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -811,6 +1237,11 @@ void replace_check(char *devnm, rpl_event_fn event)
  		}
  	}
  
