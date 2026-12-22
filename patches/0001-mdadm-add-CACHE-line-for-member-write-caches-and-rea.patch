@@ -1,4 +1,4 @@
-From ff968056592846d467178f8d8194701f3e588c1c Mon Sep 17 00:00:00 2001
+From 564c362958f3af9bbdd2ecdf1ebab70e335c1eb3 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 00:19:22 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -29,9 +29,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.c             |   10 +-
  mdadm.h             |   16 +
  mdmonitor.c         |   41 +-
- sysfs.c             | 2267 +++++++++++++++++++++++++++++++++++++++++++
+ sysfs.c             | 2269 +++++++++++++++++++++++++++++++++++++++++++
  tests/06cache       |  252 +++++
- 10 files changed, 2872 insertions(+), 6 deletions(-)
+ 10 files changed, 2874 insertions(+), 6 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -628,7 +628,7 @@ index 4a709862..ee0e8750 100644
  		       int increments, char *prefer)
  {
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..c1ff1c59 100644
+index eaf956ee..882f7851 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,9 +27,13 @@
@@ -645,7 +645,7 @@ index eaf956ee..c1ff1c59 100644
  #include <limits.h>
  
  #define MAX_SYSFS_PATH_LEN	120
-@@ -1427,3 +1431,2266 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
+@@ -1427,3 +1431,2268 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
  		return true;
  	return false;
  }
@@ -1583,7 +1583,7 @@ index eaf956ee..c1ff1c59 100644
 +{
 +	struct supertype *st;
 +	struct mdinfo *sra, *d;
-+	char nm[32], *subarray = NULL, path[64], val[64], u[64];
++	char nm[32], *subarray = NULL, path[64], val[64];
 +	int fd;
 +
 +	snprintf(path, sizeof(path), "/sys/block/%s/md/metadata_version",
@@ -1591,6 +1591,8 @@ index eaf956ee..c1ff1c59 100644
 +	if (read_line(path, val, sizeof(val)) == 0 &&
 +	    (strncmp(val, "external:/", 10) == 0 ||
 +	     strncmp(val, "external:-", 10) == 0)) {
++		char u[64];
++
 +		cache_map_entry(devnm, NULL, 0, u, sizeof(u));
 +		if (u[0] && parse_uuid(u, id->uuid)) {
 +			id->swapuuid = 0;
