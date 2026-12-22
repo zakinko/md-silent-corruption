@@ -1,4 +1,4 @@
-From 82d2edad08e44564a1b8788f967a16a38e908167 Mon Sep 17 00:00:00 2001
+From 33d9db12302fe1e3a18b130124bade5b31dfdc31 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -40,12 +40,12 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Makefile                |    2 +-
  config.c                |   76 +-
  man/mdadm.8.in          |   50 +-
- man/mdadm.conf.5.in     |  148 ++++
+ man/mdadm.conf.5.in     |  151 ++++
  mdadm.h                 |   29 +
  mdmonitor.c             |   64 +-
- replace.c               | 1758 +++++++++++++++++++++++++++++++++++++++
+ replace.c               | 1839 +++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace |  167 ++++
- 8 files changed, 2289 insertions(+), 5 deletions(-)
+ 8 files changed, 2373 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -253,10 +253,10 @@ index 7b9b87c7..6044b47b 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..6ec0139c 100644
+index a5b3f323..f36137c3 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,152 @@ metadata.
+@@ -621,6 +621,155 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -303,8 +303,9 @@ index a5b3f323..6ec0139c 100644
 +any command either: some bridges hang or reset on one they do not
 +know.  None of these is reported.  An ATA drive that has spun down, as
 +spares often have, is asked with CHECK POWER MODE first and left
-+asleep, and a SCSI drive that answers NOT READY is taken to have spun
-+down too; either is asked again an interval later.  A SCSI drive is
++asleep, and a SCSI drive that answers NOT READY with a qualifier
++saying it waits to be started (04h/02h, 04h/11h or 04h/1Ch) is taken
++to have spun down too; either is asked again an interval later.  A SCSI drive is
 +read through its Informational Exceptions log page first, and one
 +that has no such page is asked through ATA PASS-THROUGH even when the
 +kernel does not list it as ATA.  The counters are only read when one
@@ -325,8 +326,8 @@ index a5b3f323..6ec0139c 100644
 +(at least a minute), then for twice as long each time, up to a day or
 +the interval, whichever is longer; the other way is used meanwhile,
 +and the wait is cleared only when the drive answers that way again.
-+The ATA way waits the same when the counters are too slow to read in
-+the pass.  A drive whose counters were not read because the pass had
++The counters wait the same way on their own when they are too slow to
++read in the pass, and are cleared only when they are read again.  A drive whose counters were not read because the pass had
 +no time left is read first in the next pass.  A drive that
 +answers but whose result cannot be read keeps its last result, and so
 +does an ATA drive whose own status, read before, cannot be read while
@@ -350,7 +351,9 @@ index a5b3f323..6ec0139c 100644
 +for NVMe), else by the serial number on its Unit Serial Number VPD
 +page, else only by the kernel's sequence number of the disk
 +.RI ( diskseq ),
-+which changes when a new device appears.  When it cannot be opened
++which changes when a new device appears.  On a kernel without
++.IR diskseq ,
++a drive with neither is taken to be a new drive on every pass.  When it cannot be opened
 +for a moment, the drive is taken to be the one it was, and so is a
 +drive whose wwid has turned into a serial number, or back, while the
 +other still matches.  When more than one disk reports the same wwid or
@@ -360,15 +363,15 @@ index a5b3f323..6ec0139c 100644
 +event is reported once for each on a disk of a monitored array; a
 +disk told apart by a wwid of its own is not reported for a shared
 +serial number.  The paths of a dm-multipath device and the hidden
-+paths of an NVMe multipath device are not counted.  A disk that could
-+not be read in one pass leaves what was found shared as it was for
-+that pass.
++paths of an NVMe multipath device are not counted.  A pass in which some
++disk's wwid or serial number could not be read reports nothing
++shared.
 +
 +With
 +.BR \-\-oneshot ,
 +nothing is marked: a drive that predicts failure is only reported with
 +.BR FailurePredicted ,
-+and a drive the single pass did not read with
++and a drive the single pass did not read, or found in standby, with
 +.BR SmartUnreadable .
 +
 +With a
@@ -409,7 +412,7 @@ index a5b3f323..6ec0139c 100644
  .TP
  .B PROBING
  The
-@@ -766,6 +912,8 @@ sync_speed_max=1000000
+@@ -766,6 +915,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -619,10 +622,10 @@ index 4a709862..68ac6e2e 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..0d205283
+index 00000000..f5e00ff3
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,1758 @@
+@@ -0,0 +1,1839 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -669,6 +672,16 @@ index 00000000..0d205283
 +#define SENSE_KEY_NOT_READY		(0x02)
 +#define SENSE_KEY_UNIT_ATTENTION	(0x06)
 +#define ASC_NOT_READY			(0x04)
++/*
++ * The NOT READY qualifiers of a drive that is spun down and waits to be
++ * started (T10 ASC/ASCQ list): 02h INITIALIZING COMMAND REQUIRED (a
++ * stopped logical unit), 11h NOTIFY (ENABLE SPINUP) REQUIRED, 1Ch
++ * ADDITIONAL POWER USE NOT YET GRANTED.  0Bh and 0Ch are the standby and
++ * unavailable states of an ALUA target port, not of the drive.
++ */
++#define ASCQ_NEEDS_START		(0x02)
++#define ASCQ_NOTIFY_SPINUP		(0x11)
++#define ASCQ_POWER_NOT_GRANTED		(0x1c)
 +/* room for the ATA Status Return descriptor after other descriptors */
 +#define RPL_SENSE_LEN		(64)
 +#define RPL_SECTOR		(512)
@@ -777,6 +790,8 @@ index 00000000..0d205283
 +enum rpl_path {
 +	RPL_PATH_ATA,
 +	RPL_PATH_IE,
++	/* SMART READ DATA: an ATA drive may answer the status but not this */
++	RPL_PATH_DATA,
 +	RPL_NR_PATHS
 +};
 +
@@ -833,6 +848,8 @@ index 00000000..0d205283
 +	bool ata_read;
 +	/* changes whenever another disk is found under the name */
 +	unsigned int gen;
++	/* the pass a drive with no identity at all was last taken afresh */
++	unsigned int fresh_pass;
 +	struct rpl_drive *next;
 +};
 +
@@ -850,6 +867,9 @@ index 00000000..0d205283
 +struct rpl_array {
 +	int uuid[4];
 +	char devnm[MD_NAME_MAX];
++	/* the pass it was last looked at, and last found to share its UUID */
++	unsigned int seen;
++	unsigned int dup_seen;
 +	struct rpl_mark marked[MAX_DISKS];
 +	int nr_marked;
 +	/* members and spares whose prediction has been reported */
@@ -906,6 +926,27 @@ index 00000000..0d205283
 +	if ((sense[0] & SENSE_FORMAT_MASK) == SENSE_DESC_FORMAT)
 +		return sense[2];
 +	return 0;
++}
++
++/* the additional sense code qualifier of either format */
++static unsigned char sense_ascq(const unsigned char *sense)
++{
++	if ((sense[0] & SENSE_FORMAT_MASK) == SENSE_FIXED_FORMAT)
++		return sense[SENSE_FIXED_ASCQ];
++	if ((sense[0] & SENSE_FORMAT_MASK) == SENSE_DESC_FORMAT)
++		return sense[3];
++	return 0;
++}
++
++/* NOT READY because the drive is spun down, not for any other cause */
++static bool sense_spun_down(const unsigned char *sense)
++{
++	unsigned char ascq = sense_ascq(sense);
++
++	return sense_key(sense) == SENSE_KEY_NOT_READY &&
++	       sense_asc(sense) == ASC_NOT_READY &&
++	       (ascq == ASCQ_NEEDS_START || ascq == ASCQ_NOTIFY_SPINUP ||
++		ascq == ASCQ_POWER_NOT_GRANTED);
 +}
 +
 +/*
@@ -1145,8 +1186,7 @@ index 00000000..0d205283
 +	if (rc < -1)
 +		return rc;
 +	/* a SAS drive that has spun down answers NOT READY */
-+	if (rc == 1 && sense_key(sense) == SENSE_KEY_NOT_READY &&
-+	    sense_asc(sense) == ASC_NOT_READY)
++	if (rc == 1 && sense_spun_down(sense))
 +		return RPL_STANDBY;
 +	/* the bytes that came must reach IE ASC and IE ASCQ */
 +	if (rc != 0 || resid < 0 || resid > LOG_BUF_LEN - (LOG_IE_ASC + 2))
@@ -1368,6 +1408,8 @@ index 00000000..0d205283
 +
 +static struct rpl_dup *rpl_dups;
 +static unsigned int rpl_dups_pass;
++/* a disk could not be read in this pass's scan: nothing is reported */
++static bool rpl_dups_unsure;
 +
 +static struct rpl_dup *find_dup(struct rpl_dup *list, const char *key)
 +{
@@ -1451,6 +1493,7 @@ index 00000000..0d205283
 +	free_dups(seen);
 +	free_dups(rpl_dups);
 +	rpl_dups = dups;
++	rpl_dups_unsure = missed;
 +}
 +
 +/*
@@ -1494,6 +1537,8 @@ index 00000000..0d205283
 +	int k;
 +
 +	scan_dups();
++	if (rpl_dups_unsure)
++		return;
 +	for (dev = sra->devs; rpl_dups && dev; dev = dev->next) {
 +		if (!whole_disk_name(makedev((unsigned int)dev->disk.major,
 +					     (unsigned int)dev->disk.minor),
@@ -1572,6 +1617,18 @@ index 00000000..0d205283
 +		if (ret == 0) {
 +			keep_known(d->ident, sizeof(d->ident), strong);
 +			keep_known(d->seq, sizeof(d->seq), seq);
++		}
++		/*
++		 * Neither an identity nor a diskseq (a kernel before 5.15):
++		 * nothing tells a disk swapped in under the name, so what was
++		 * read is not carried into a new pass.
++		 */
++		if (ret == 0 && !d->ident[0] && !d->seq[0] &&
++		    d->fresh_pass != rpl_pass) {
++			d->fresh_pass = rpl_pass;
++			d->why = NULL;
++			d->answered = false;
++			memset(d->have_base, 0, sizeof(d->have_base));
 +		}
 +		return d;
 +	}
@@ -1774,7 +1831,8 @@ index 00000000..0d205283
 +	 * the old disk's; such a drive gets no baseline.  A single
 +	 * --oneshot pass has no baseline to compare with.
 +	 */
-+	if (!ata || !drv->ident[0] || !limits || rpl_oneshot)
++	if (!ata || !drv->ident[0] || !limits || rpl_oneshot ||
++	    now < drv->path_next[RPL_PATH_DATA])
 +		goto read;
 +	ret = ata_smart_read_data(fd, data);
 +	if (ret == RPL_NOT_ASKED) {
@@ -1784,10 +1842,12 @@ index 00000000..0d205283
 +		goto out;
 +	}
 +	if (ret < -1) {
-+		/* a drive this slow is asked less often */
-+		path_slow(drv, RPL_PATH_ATA, now, interval);
++		/* asked less often, apart from the status it does answer */
++		path_slow(drv, RPL_PATH_DATA, now, interval);
 +		goto read;
 +	}
++	drv->backoff[RPL_PATH_DATA] = 0;
++	drv->path_next[RPL_PATH_DATA] = 0;
 +	if (ret == 0)
 +		found = NULL;
 +	for (i = 0; ret == 0 && i < RPL_NR_ATTRS; i++) {
@@ -1825,11 +1885,10 @@ index 00000000..0d205283
 +		if (!drv->standby_since)
 +			drv->standby_since = now;
 +		drv->next_try = now + pause;
-+		if (now - drv->standby_since >=
-+		    RPL_STANDBY_INTERVALS * pause) {
-+			drv->unread = "in standby";
-+			drv->unread_always = true;
-+		}
++		/* --oneshot reports it at once */
++		drv->unread = "in standby";
++		drv->unread_always = now - drv->standby_since >=
++				     RPL_STANDBY_INTERVALS * pause;
 +		goto out;
 +	}
 +	if (failing == RPL_NOT_ASKED) {
@@ -1890,6 +1949,7 @@ index 00000000..0d205283
 +	char nm[32];
 +	int fd, ret = -1;
 +
++	memset(&info, 0, sizeof(info));
 +	fd = open_dev(devnm);
 +	if (fd < 0)
 +		return -1;
@@ -1949,8 +2009,9 @@ index 00000000..0d205283
 +
 +/*
 + * UUIDs read from a superblock, by array name and the array device's
-+ * diskseq, until the array goes.  A kernel without diskseq keeps it by
-+ * name alone, until replace_forget() sees the array go.
++ * diskseq.  A line under another diskseq belongs to an array that has
++ * gone; a kernel without diskseq keeps it by name alone, until
++ * replace_forget() sees the array go.
 + */
 +struct rpl_uuid {
 +	char devnm[MD_NAME_MAX];
@@ -1962,40 +2023,45 @@ index 00000000..0d205283
 +static struct rpl_uuid *rpl_uuids;
 +
 +/*
-+ * The array's UUID.  The map file has it without touching a disk; an
-+ * array mdadm did not start is read from a member's superblock once.
++ * The array's UUID, from a member's superblock, once for each array
++ * device.  The map file is only used while no superblock can be read:
++ * it is written when mdadm starts the array, and an array stopped and
++ * made again under the same name by other means leaves it stale.
 + */
 +static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
 +{
-+	struct rpl_uuid *u;
++	struct rpl_uuid **up, *u;
 +	struct mdinfo *dev;
 +	char seq[32];
-+	bool found;
++	int found = 0;
 +
-+	if (map_uuid(devnm, uuid))
-+		return true;
-+	/* another array made under the same name has another diskseq */
 +	if (read_disk_file(devnm, "diskseq", seq, sizeof(seq)) < 0)
 +		return false;
-+	for (u = rpl_uuids; u; u = u->next)
-+		if (strcmp(u->devnm, devnm) == 0 && strcmp(u->seq, seq) == 0) {
++	for (up = &rpl_uuids; (u = *up) != NULL; ) {
++		if (strcmp(u->devnm, devnm) != 0) {
++			up = &u->next;
++			continue;
++		}
++		if (strcmp(u->seq, seq) == 0) {
 +			memcpy(uuid, u->uuid, sizeof(u->uuid));
 +			return true;
 +		}
-+	found = false;
-+	for (dev = sra->devs; dev && !found; dev = dev->next)
++		*up = u->next;
++		free(u);
++	}
++	for (dev = sra->devs; dev && found <= 0; dev = dev->next)
 +		if (!(dev->disk.state & (1 << MD_DISK_FAULTY)))
 +			found = member_super(devnm, member_devid(dev),
-+					     uuid, NULL) > 0;
-+	if (found) {
-+		u = xcalloc(1, sizeof(*u));
-+		snprintf(u->devnm, sizeof(u->devnm), "%s", devnm);
-+		snprintf(u->seq, sizeof(u->seq), "%s", seq);
-+		memcpy(u->uuid, uuid, sizeof(u->uuid));
-+		u->next = rpl_uuids;
-+		rpl_uuids = u;
-+	}
-+	return found;
++					     uuid, NULL);
++	if (found <= 0)
++		return map_uuid(devnm, uuid);
++	u = xcalloc(1, sizeof(*u));
++	snprintf(u->devnm, sizeof(u->devnm), "%s", devnm);
++	snprintf(u->seq, sizeof(u->seq), "%s", seq);
++	memcpy(u->uuid, uuid, sizeof(u->uuid));
++	u->next = rpl_uuids;
++	rpl_uuids = u;
++	return true;
 +}
 +
 +static void rpl_array_free(struct rpl_array *a)
@@ -2298,7 +2364,25 @@ index 00000000..0d205283
 +		sysfs_free(sra);
 +		return;
 +	}
++	/*
++	 * Two arrays with one UUID (a copy of the disks assembled as well)
++	 * cannot be told apart by it: neither is followed.
++	 */
++	for (arr = rpl_arrays; arr; arr = arr->next)
++		if (strcmp(arr->devnm, devnm) != 0 &&
++		    same_uuid(arr->uuid, uuid, 0) && arr->seen + 1 >= rpl_pass)
++			break;
++	if (arr) {
++		arr->dup_seen = rpl_pass;
++		sysfs_free(sra);
++		return;
++	}
 +	arr = rpl_array(devnm, uuid);
++	arr->seen = rpl_pass;
++	if (arr->dup_seen && arr->dup_seen + 1 >= rpl_pass) {
++		sysfs_free(sra);
++		return;
++	}
 +	prune_list(sra, arr->marked, &arr->nr_marked);
 +	prune_list(sra, arr->reported, &arr->nr_reported);
 +

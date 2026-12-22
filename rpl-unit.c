@@ -125,6 +125,24 @@ int main(void)
 		d[0] = 0x73;
 		expect("sense desc deferred", sense_key(d), 2);
 	}
+	{
+		unsigned char f[RPL_SENSE_LEN] = { 0x70, 0, 0x02 };
+		unsigned char d[RPL_SENSE_LEN] = { 0x72, 0x02, 0x04, 0x02 };
+
+		f[12] = 0x04; f[13] = 0x02;
+		expect("spun down fixed 04/02", sense_spun_down(f), 1);
+		expect("spun down desc 04/02", sense_spun_down(d), 1);
+		f[13] = 0x11;
+		expect("spun down 04/11", sense_spun_down(f), 1);
+		f[13] = 0x1c;
+		expect("spun down 04/1C", sense_spun_down(f), 1);
+		f[13] = 0x0b;
+		expect("ALUA standby 04/0B not spun down", sense_spun_down(f), 0);
+		f[13] = 0x01;
+		expect("becoming ready 04/01 not spun down", sense_spun_down(f), 0);
+		d[1] = 0x06;
+		expect("unit attention not spun down", sense_spun_down(d), 0);
+	}
 	expect("ident same kind differs", ident_differs("wwid:a", "wwid:b"), 1);
 	expect("ident other kind", ident_differs("wwid:a", "serial:61"), 0);
 	expect("ident same", ident_differs("serial:61", "serial:61"), 0);
