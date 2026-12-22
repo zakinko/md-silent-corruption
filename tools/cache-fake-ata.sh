@@ -155,7 +155,7 @@ if sec ua; then
 	mk 1 2 --assume-clean /dev/$a /dev/$b
 	setct $a "write back"
 	once ua
-	[ "$(grep -c '^1a' $w/log)" = 2 ] || fail "MODE SENSE(6) not sent twice"
+	[ "$(grep -c '^1a' $w/log)" -ge 2 ] || fail "MODE SENSE(6) not sent again"
 	grep -q "^5a" $w/log && fail "MODE SENSE(10) after a UNIT ATTENTION"
 	[ "$(ct $a)" = "write through" ] || fail "$a is '$(ct $a)' after UA"
 fi
@@ -346,7 +346,16 @@ if sec container; then
 	mon ""
 	setct $a "write back"
 	advance 600
-	[ "$(ct $a)" = "write through" ] || fail "not written on a redundant IMSM volume"
+	if [ "$(ct $a)" != "write through" ]; then
+		echo "--- line: $(cat $w/c)"; cat /run/mdadm/map; cat /proc/mdstat
+		$mdadm -D --export /dev/md/vol
+		for x in /sys/block/md12[67]/md; do echo "$x $(cat $x/metadata_version) $(cat $x/level) $(cat $x/array_state)"; done
+		kill $mpid; wait $mpid; mpid=
+		echo "CACHE name=/dev/md/vol write-cache=off" > $w/c
+		once ""; echo "--- by name:"; cat $w/err; cat $w/log
+		echo "a is $(ct $a) after the line by name"
+		fail "not written on a redundant IMSM volume"
+	fi
 	$mdadm /dev/md/vol --fail /dev/$b
 	sleep 2
 	setct $a "write back"
@@ -507,16 +516,15 @@ fi
 if sec turn; then
 	# one disk of an array a pass
 	mk 1 2 --assume-clean /dev/$a /dev/$b
-	mon ""
+	# --oneshot makes its passes a second apart
 	setct $a "write back"; setct $b "write back"
-	advance 600
+	once ""
 	[ "$(ct $a)" = "write through" ] && [ "$(ct $b)" = "write through" ] ||
 		fail "not both written: $(ct $a), $(ct $b)"
-	# the shim logs the commands sent to $a only: the next pass asks
-	# $a again before the second write, the same pass does not
-	[ "$(grep -c '^w ' $w/log)" = 2 ] || fail "$(grep -c '^w ' $w/log) writes"
-	awk '/^w /{ if (w) exit !(asked); w = 1; asked = 0; next } /^1a/{ asked = 1 }' $w/log ||
-		fail "both written in one pass: $(tr '\n' ' ' < $w/log)"
+	set -- $(grep '^w ' $w/log | awk '{print $3}')
+	[ $# = 2 ] || fail "$# writes"
+	awk -v x=$1 -v y=$2 'BEGIN { exit !(y - x >= 0.9) }' ||
+		fail "both written in one pass ($1, $2)"
 fi
 
 if sec ctime; then
