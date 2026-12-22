@@ -38,7 +38,7 @@ jobs:
               if [ $cc = gcc ]; then f="$X"; else f="$XC"; fi
               make -C $t clean >/dev/null 2>&1 || true
               objs="config.o Assemble.o Incremental.o Create.o Manage.o mdadm.o"; [ -f $t/sed.c ] && objs="$objs sed.o"
-              make -C $t -j4 CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|sed|Assemble|Incremental|Create|Manage|mdadm)\.c:[0-9]+:[0-9]+: (warning|error)' > raw-$t-$cc.txt || true
+              make -C $t CC=$cc CWFLAGS="$f" $objs 2>&1 | grep -E '(config|sed|Assemble|Incremental|Create|Manage|mdadm)\.c:[0-9]+:[0-9]+: (warning|error)' > raw-$t-$cc.txt || true
               sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' raw-$t-$cc.txt | sort > w-$t-$cc.txt
               wc -l w-$t-$cc.txt
             done

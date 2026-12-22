@@ -1,4 +1,4 @@
-From 54f5f052d2f678ff7b25ee46cbe1d710bdd5d2cf Mon Sep 17 00:00:00 2001
+From bdd6e9f08f5331e130371140dc159f1de6b4febf Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -2974,7 +2974,7 @@ index 00000000..9c8fad23
 +}
 diff --git a/tests/06sed b/tests/06sed
 new file mode 100644
-index 00000000..9ae6875c
+index 00000000..ecda421b
 --- /dev/null
 +++ b/tests/06sed
 @@ -0,0 +1,566 @@
@@ -3408,7 +3408,7 @@ index 00000000..9ae6875c
 +if SED_SHIM_OWNED=1 LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $dev3 $dev4; then
 +	die "took over a drive another tool owns"
 +fi
-+said "so another tool owns it"
++said "its SID PIN is not the factory one"
 +expect "^$dev3 take-ownership key=ok"
 +reject "activate-lsp\|lr-setup\|revert"
 +[ ! -s $refused ] || die "recorded a refusal of the MSID"
