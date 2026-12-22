@@ -1,4 +1,4 @@
-From 5e6f128a7eb818e86980849ddc001e6cb045b36e Mon Sep 17 00:00:00 2001
+From 42024317724cdcbef1ae9e425a411553afec58a0 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:45:02 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -401,7 +401,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index 135a86b0..dfd6ecd8 100644
+index 892152c2..7f7b6968 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -497,7 +497,7 @@ index 135a86b0..dfd6ecd8 100644
  	struct rpl_array *next;
  };
  
-@@ -618,6 +675,16 @@ static void report_dups(rpl_event_fn event)
+@@ -619,6 +676,16 @@ static void report_dups(rpl_event_fn event)
  	}
  }
  
@@ -514,7 +514,7 @@ index 135a86b0..dfd6ecd8 100644
  static struct rpl_drive *rpl_drive(const char *disk)
  {
  	char ident[RPL_IDENT_LEN];
-@@ -903,6 +970,11 @@ static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
+@@ -904,6 +971,11 @@ static bool array_uuid(char *devnm, struct mdinfo *sra, int uuid[4])
  
  static void rpl_array_free(struct rpl_array *a)
  {
@@ -526,7 +526,7 @@ index 135a86b0..dfd6ecd8 100644
  	free(a);
  }
  
-@@ -1006,6 +1078,61 @@ static void prune_list(struct mdinfo *sra, dev_t *list, int *nr)
+@@ -1007,6 +1079,61 @@ static void prune_list(struct mdinfo *sra, dev_t *list, int *nr)
  	}
  }
  
@@ -588,7 +588,7 @@ index 135a86b0..dfd6ecd8 100644
  /* a device with no slot that md could rebuild or replace a member onto */
  static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  {
-@@ -1016,6 +1143,336 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
+@@ -1017,6 +1144,336 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  		dev->component_size >= sra->component_size);
  }
  
@@ -925,7 +925,7 @@ index 135a86b0..dfd6ecd8 100644
  /* the drive under @dev predicts failure */
  static const char *dev_failing(struct mdinfo *dev, const struct replace_conf *rc)
  {
-@@ -1061,13 +1518,95 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
+@@ -1062,13 +1519,95 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
  	event(REPLACE_PREDICTED, why, disc);
  }
  
@@ -1022,7 +1022,7 @@ index 135a86b0..dfd6ecd8 100644
  {
  	const struct replace_conf *rc = conf_get_replace();
  	struct mdinfo *sra, *dev, **order;
-@@ -1079,8 +1618,9 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1080,8 +1619,9 @@ void replace_check(char *devnm, rpl_event_fn event)
  	int uuid[4];
  	int free_spares = 0;
  	int members = 0;
@@ -1033,7 +1033,7 @@ index 135a86b0..dfd6ecd8 100644
  		return;
  
  	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
-@@ -1100,12 +1640,15 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1101,12 +1641,15 @@ void replace_check(char *devnm, rpl_event_fn event)
  	arr = rpl_array(devnm, uuid);
  	prune_list(sra, arr->marked, &arr->nr_marked);
  	prune_list(sra, arr->reported, &arr->nr_reported);
@@ -1050,7 +1050,7 @@ index 135a86b0..dfd6ecd8 100644
  	order = rotated(sra, &nr);
  	for (i = 0; i < nr; i++) {
  		const char *why;
-@@ -1113,6 +1656,7 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1114,6 +1657,7 @@ void replace_check(char *devnm, rpl_event_fn event)
  		dev = order[i];
  		if (!is_spare(sra, dev))
  			continue;
@@ -1058,7 +1058,7 @@ index 135a86b0..dfd6ecd8 100644
  		why = dev_failing(dev, rc);
  		if (why) {
  			spare_bad = true;
-@@ -1153,7 +1697,7 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1154,7 +1698,7 @@ void replace_check(char *devnm, rpl_event_fn event)
  	if (spare_bad)
  		free_spares = 0;
  
@@ -1067,7 +1067,7 @@ index 135a86b0..dfd6ecd8 100644
  		const char *why;
  
  		dev = order[i];
-@@ -1171,6 +1715,7 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1172,6 +1716,7 @@ void replace_check(char *devnm, rpl_event_fn event)
  		    sysfs_set_str(sra, dev, "state", "want_replacement") == 0) {
  			arr->marked[arr->nr_marked++] = member_devid(dev);
  			free_spares--;
@@ -1075,7 +1075,7 @@ index 135a86b0..dfd6ecd8 100644
  			event(REPLACE_STARTED, why, disc);
  		} else {
  			report_once(arr, dev, why, event);
-@@ -1178,6 +1723,13 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1179,6 +1724,13 @@ void replace_check(char *devnm, rpl_event_fn event)
  	}
  
  	free(order);

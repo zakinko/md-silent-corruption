@@ -1,4 +1,4 @@
-From a34921f307f9164a0924570537cbb211546133e4 Mon Sep 17 00:00:00 2001
+From bcbeb63a6ec779d77e1f15423bbb444cb243074b Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -38,9 +38,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in     |  102 ++++
  mdadm.h                 |   26 +
  mdmonitor.c             |   38 +-
- replace.c               | 1183 +++++++++++++++++++++++++++++++++++++++
+ replace.c               | 1184 +++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace |  164 ++++++
- 8 files changed, 1623 insertions(+), 5 deletions(-)
+ 8 files changed, 1624 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -498,10 +498,10 @@ index 4a709862..0d1a1340 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..135a86b0
+index 00000000..892152c2
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,1183 @@
+@@ -0,0 +1,1184 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -1033,10 +1033,11 @@ index 00000000..135a86b0
 + */
 +struct rpl_dup {
 +	char ident[RPL_IDENT_LEN];
-+	char disk[NAME_MAX];
++	char disk[NAME_MAX + 1];
 +	bool reported;
 +	struct rpl_dup *next;
 +};
++
 +static struct rpl_dup *rpl_dups;
 +static unsigned int rpl_dups_pass;
 +
