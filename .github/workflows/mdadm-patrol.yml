@@ -22,7 +22,7 @@ jobs:
           git clone -q https://github.com/md-raid-utilities/mdadm.git base
           git -C base checkout -q 58489627
           cp -a base fix; cp -a base fixonly
-          git -C fixonly -c user.name=t -c user.email=t@t am -q ../ci/patches/0002-*.patch
+          (cd fixonly && git -c user.name=t -c user.email=t@t am -q ../ci/patches/0002-*.patch)
           cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/0002-*.patch ../ci/patches/0001-*.patch && git log --oneline -3
       - name: checkpatch
         run: |

@@ -1,4 +1,4 @@
-From 942a726c0ceb30b5a300a2b2970ad154758d4a5b Mon Sep 17 00:00:00 2001
+From 223e1b1db66094a2ca517d82262d5faa5b71c9c1 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 11:24:34 +0900
 Subject: [PATCH] mdcheck: leave the checks running when called without
@@ -21,8 +21,8 @@ Fixes: 303362bee868 ("mdcheck: reset sync_action to "idle" when stopped")
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  misc/mdcheck.in            |  3 ++
- tests/19mdcheck-noduration | 60 ++++++++++++++++++++++++++++++++++++++
- 2 files changed, 63 insertions(+)
+ tests/19mdcheck-noduration | 58 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+)
  create mode 100644 tests/19mdcheck-noduration
 
 diff --git a/misc/mdcheck.in b/misc/mdcheck.in
@@ -41,30 +41,30 @@ index b65b89aa..871ba5bf 100644
  
 diff --git a/tests/19mdcheck-noduration b/tests/19mdcheck-noduration
 new file mode 100644
-index 00000000..6c2e0309
+index 00000000..90ad998d
 --- /dev/null
 +++ b/tests/19mdcheck-noduration
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,58 @@
 +# mdcheck without --duration starts the checks and leaves them running;
 +# with --duration it stops them, back to idle, when the time is up.
 +
-+# Built in misc/ in the source tree; the installed test suite has it in
-+# $dir with the other helpers.
++# Built in misc/ in the source tree; an installed test suite has it in
++# $dir if it installs mdcheck with the other helpers.
 +mdcheck=./misc/mdcheck
 +[[ -x "$mdcheck" ]] || mdcheck=$dir/mdcheck
 +[[ -x "$mdcheck" ]] || skip "mdcheck is not in the source tree or in $dir"
 +
 +# mdcheck acts on every md array on the machine, so only run where the
 +# array below is the only one.
-+for a in /sys/block/md*/md; do
-+	[[ -e "$a" ]] && skip "another md array is present (${a%/md}), and mdcheck would check it too"
++for a in /sys/block/md*/md/sync_action; do
++	[[ -e "$a" ]] && skip "another md array is present (${a%/md/*}), and mdcheck would check it too"
 +done
 +
 +# Keep whatever mdcheck state the machine has.
 +state=/var/lib/mdcheck
 +saved=$targetdir/mdcheck-state.saved
 +log=$targetdir/mdcheck.log
-+rm -rf "$saved"
++[[ -e "$saved" ]] && skip "$saved is left from an earlier run; put it back in $state first"
 +[[ -e "$state" ]] && mv "$state" "$saved"
 +restore_state() {
 +	rm -rf "$state"
@@ -73,9 +73,8 @@ index 00000000..6c2e0309
 +}
 +trap restore_state EXIT
 +
-+# mdcheck must not hold the test suite's lock if it outlives the test.
 +run_mdcheck() {
-+	INVOCATION_ID=t "$mdcheck" "$@" 2>> "$log" {lockfd}>&-
++	INVOCATION_ID=t "$mdcheck" "$@" 2>> "$log"
 +}
 +
 +sys=/sys/block/${md0#/dev/}/md
@@ -85,8 +84,8 @@ index 00000000..6c2e0309
 +
 +mdadm -CR $md0 -l1 -n2 $dev0 $dev1
 +check wait
-+# Slow enough that the check outlasts every step below.
-+echo 1000 > $sys/sync_speed_max
++# The suite's system speed limit (500 KB/s) makes the check outlast
++# every step below.
 +
 +: > "$log"
 +run_mdcheck || die "mdcheck failed: $(cat $log)"
@@ -103,7 +102,6 @@ index 00000000..6c2e0309
 +	die "check still running after --duration ran out: $(action) $(cat $log)"
 +grep -q "pause checking $md0" "$log" || die "mdcheck did not pause: $(cat $log)"
 +
-+echo system > $sys/sync_speed_max
 +mdadm -S $md0
 -- 
 2.54.0 (Apple Git-157)

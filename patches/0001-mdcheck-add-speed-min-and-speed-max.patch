@@ -1,4 +1,4 @@
-From 205b8c69760837a2a860ff7f6b3a7b5f7594b7de Mon Sep 17 00:00:00 2001
+From e6b016437f7d5f3f7e2152b8a009abd465248ea6 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:24:32 +0900
 Subject: [PATCH] mdcheck: add --speed-min and --speed-max
@@ -350,7 +350,7 @@ index 310afdf7..9729ebb7 100644
 +ExecStart=@MISCDIR@/mdcheck --start --duration ${MDADM_CHECK_DURATION} $MDADM_CHECK_OPTIONS
 diff --git a/tests/19mdcheck-speed b/tests/19mdcheck-speed
 new file mode 100644
-index 00000000..01308d95
+index 00000000..e430f0c4
 --- /dev/null
 +++ b/tests/19mdcheck-speed
 @@ -0,0 +1,227 @@
@@ -367,14 +367,14 @@ index 00000000..01308d95
 +
 +# mdcheck acts on every md array on the machine, so only run where the
 +# arrays below are the only ones.
-+for a in /sys/block/md*/md; do
-+	[[ -e "$a" ]] && skip "another md array is present (${a%/md}), and mdcheck would check it too"
++for a in /sys/block/md*/md/sync_action; do
++	[[ -e "$a" ]] && skip "another md array is present (${a%/md/*}), and mdcheck would check it too"
 +done
 +
 +# Keep whatever mdcheck state the machine has.
 +state=/var/lib/mdcheck
 +saved=$targetdir/mdcheck-state.saved
-+rm -rf "$saved"
++[[ -e "$saved" ]] && skip "$saved is left from an earlier run; put it back in $state first"
 +[[ -e "$state" ]] && mv "$state" "$saved"
 +pid=
 +restore_state() {
