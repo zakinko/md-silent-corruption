@@ -1,4 +1,4 @@
-From e5f0ef690a23213788dc81a9a91badf29bc32f82 Mon Sep 17 00:00:00 2001
+From cfc1dc02fd79a8cf07fa0105886fa1097cdc09a3 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -70,7 +70,7 @@ the caches on for such an array without either gives a warning.
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Assemble.c          |    6 +
- Incremental.c       |   38 +-
+ Incremental.c       |   46 +-
  config.c            |    7 +-
  man/mdadm.8.in      |   22 +-
  man/mdadm.conf.5.in |  168 +++++
@@ -79,7 +79,7 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdmonitor.c         |   32 +-
  sysfs.c             | 1629 +++++++++++++++++++++++++++++++++++++++++++
  tests/06cache       |  252 +++++++
- 10 files changed, 2171 insertions(+), 6 deletions(-)
+ 10 files changed, 2179 insertions(+), 6 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -114,7 +114,7 @@ index 0b3e863f..a4b8141e 100644
  	}
  
 diff --git a/Incremental.c b/Incremental.c
-index 40611387..94063417 100644
+index 40611387..a05b9267 100644
 --- a/Incremental.c
 +++ b/Incremental.c
 @@ -95,6 +95,7 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
@@ -133,7 +133,27 @@ index 40611387..94063417 100644
  			return rv;
  		}
  
-@@ -476,8 +478,13 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
+@@ -455,6 +457,19 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
+ 		info.array.working_disks = 0;
+ 		for (d = sra->devs; d; d=d->next)
+ 			info.array.working_disks ++;
++		/*
++		 * A disk that joins a running array gets the setting, and
++		 * only it.  Counted as a spare it does not make the array
++		 * "enough" below, so this cannot wait for the branch that
++		 * finds the array already active.
++		 */
++		if (md_array_active(mdfd)) {
++			cname = fd2devnm(mdfd);
++			snprintf(cdevnm, sizeof(cdevnm), "%s",
++				 cname ? cname : "");
++			cache_rules_apply_disk(chosen_name, cdevnm, info.uuid,
++					       st, rdev, c->verbose);
++		}
+ 	}
+ 	if (strncmp(chosen_name, DEV_MD_DIR, DEV_MD_DIR_LEN) == 0)
+ 		md_devname = chosen_name + DEV_MD_DIR_LEN;
+@@ -476,8 +491,13 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
  			       chosen_name, info.array.working_disks,
  			       info.array.working_disks == 1?"":"s");
  		sysfs_rules_apply(chosen_name, &info, st);
@@ -149,7 +169,7 @@ index 40611387..94063417 100644
  		if (st->ss->load_container)
  			rv = st->ss->load_container(st, mdfd, NULL);
  		udev_ready(sra);
-@@ -486,6 +493,9 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
+@@ -486,6 +506,9 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
  		if (!rv)
  			rv = Incremental_container(st, chosen_name, c, NULL);
  		map_unlock(&map);
@@ -159,19 +179,7 @@ index 40611387..94063417 100644
  		/* after spare is added, ping monitor for external metadata
  		 * so that it can eg. try to rebuild degraded array */
  		if (st->ss->external)
-@@ -534,6 +544,11 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
- 		} else if (c->verbose >= 0)
- 			pr_err("%s attached to %s which is already active.\n",
- 			       devname, chosen_name);
-+		/* The disk joined a running array: give it the setting. */
-+		cname = fd2devnm(mdfd);
-+		snprintf(cdevnm, sizeof(cdevnm), "%s", cname ? cname : "");
-+		cache_rules_apply_disk(chosen_name, cdevnm, info.uuid, st,
-+				       rdev, c->verbose);
- 		rv = 0;
- 		goto out_unlock;
- 	}
-@@ -611,6 +626,10 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
+@@ -611,6 +634,10 @@ int Incremental(struct mddev_dev *devlist, struct context *c,
  				pr_err("%s attached to %s, which has been started.\n",
  				       devname, chosen_name);
  			array_started = true;
@@ -182,7 +190,7 @@ index 40611387..94063417 100644
  			/* We just started the array, so some devices
  			 * might have been evicted from the array
  			 * because their event counts were too old.
-@@ -657,6 +676,12 @@ out:
+@@ -657,6 +684,12 @@ out:
  	}
  	if (array_started)
  		wait_for(chosen_name, mdfd);
@@ -195,7 +203,7 @@ index 40611387..94063417 100644
  	if (mdfd >= 0)
  		close(mdfd);
  	return rv;
-@@ -1452,6 +1477,13 @@ restart:
+@@ -1452,6 +1485,13 @@ restart:
  				if (c->verbose >= 0)
  					pr_err("started array %s\n",
  					       me->path ?: me->devnm);
@@ -209,7 +217,7 @@ index 40611387..94063417 100644
  			} else {
  				pr_err("failed to start array %s: %s\n",
  				       me->path ?: me->devnm,
-@@ -1463,6 +1495,8 @@ restart:
+@@ -1463,6 +1503,8 @@ restart:
  		close_fd(&mdfd);
  	}
  	map_free(mapl);
