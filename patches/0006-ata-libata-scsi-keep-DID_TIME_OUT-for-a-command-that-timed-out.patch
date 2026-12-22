@@ -4,35 +4,46 @@ Date: Tue, 22 Dec 2026 12:00:00 +0900
 Subject: [PATCH] ata: libata-scsi: keep DID_TIME_OUT for a command that timed
  out
 
-ata_scsi_cmd_error_handler() gives a command that timed out the host
-byte DID_TIME_OUT and marks its qc with AC_ERR_TIMEOUT.  When EH then
-completes the qc, ata_scsi_qc_complete() builds sense data for it, and
+Since commit 8e59a2a5459f ("ata: libata: Set DID_TIME_OUT for commands
+that actually timed out"), ata_scsi_cmd_error_handler() gives a command
+that timed out the host byte DID_TIME_OUT.  When EH then completes the
+qc with an error, ata_scsi_qc_complete() builds sense data for it, and
 scsi_set_sense() sets the result to SAM_STAT_CHECK_CONDITION alone, so
-the host byte is lost and the SCSI midlayer cannot tell the command
-from one the drive failed.
+the host byte is lost again and the SCSI midlayer cannot tell the
+command from one the drive failed.
 
-Set DID_TIME_OUT again after the sense data, for a qc that carries
-AC_ERR_TIMEOUT.
+Note whether the command carried DID_TIME_OUT before building the sense
+data, and set it again afterwards.  AC_ERR_TIMEOUT is not used for
+this, as EH also sets it on commands that did not time out, such as
+those it drains before a scheduled reset.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/ata/libata-scsi.c | 7 +++++++
- 1 file changed, 7 insertions(+)
+ drivers/ata/libata-scsi.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
 
 diff --git a/drivers/ata/libata-scsi.c b/drivers/ata/libata-scsi.c
-index 87a57495d2e4..65265811dd4a 100644
+index 87a57495d2e4..a653e715abbf 100644
 --- a/drivers/ata/libata-scsi.c
 +++ b/drivers/ata/libata-scsi.c
-@@ -1912,6 +1912,13 @@ static void ata_scsi_qc_complete(struct ata_queued_cmd
+@@ -1892,6 +1892,7 @@ static void ata_scsi_qc_complete(struct ata_queued_cmd
+ 	bool is_ata_passthru = cdb[0] == ATA_16 || cdb[0] == ATA_12;
+ 	bool is_ck_cond_request = cdb[2] & 0x20;
+ 	bool is_error = qc->err_mask != 0;
++	bool timed_out = get_host_byte(cmd) == DID_TIME_OUT;
+ 
+ 	/* For ATA pass thru (SAT) commands, generate a sense block if
+ 	 * user mandated it or if there's an error.  Note that if we
+@@ -1912,6 +1913,13 @@ static void ata_scsi_qc_complete(struct ata_queued_cmd
  		if (!have_sense)
  			ata_gen_ata_sense(qc);
  		ata_scsi_set_sense_information(qc);
 +		/*
 +		 * Setting the sense data resets the result to a plain CHECK
-+		 * CONDITION, which drops the DID_TIME_OUT that
-+		 * ata_scsi_cmd_error_handler() gave a command that timed out.
++		 * CONDITION, which drops the DID_TIME_OUT that EH gave a
++		 * command that timed out.
 +		 */
-+		if (qc->err_mask & AC_ERR_TIMEOUT)
++		if (timed_out)
 +			set_host_byte(cmd, DID_TIME_OUT);
  	}
  
