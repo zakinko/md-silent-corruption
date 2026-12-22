@@ -1,4 +1,4 @@
-From 1851c810083471d5b0ddcea961e2843c5e489a90 Mon Sep 17 00:00:00 2001
+From 0262475b6112b0bc8fe9ed0a961654b1eb765f86 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 18:35:38 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -45,9 +45,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h                 |  10 +-
  mdmonitor.c             |  22 +-
  policy.c                |  27 ++
- replace.c               | 912 +++++++++++++++++++++++++++++++++++++++-
+ replace.c               | 913 +++++++++++++++++++++++++++++++++++++++-
  tests/07monitor-replace | 179 +++++++-
- 8 files changed, 1274 insertions(+), 29 deletions(-)
+ 8 files changed, 1275 insertions(+), 29 deletions(-)
 
 diff --git a/config.c b/config.c
 index 2687cc46..8f2ac08f 100644
@@ -432,7 +432,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index f5e00ff3..a61279ba 100644
+index f5e00ff3..ab1c8e0b 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -747,7 +747,7 @@ index f5e00ff3..a61279ba 100644
  /* a device with no slot that md could rebuild or replace a member onto */
  static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  {
-@@ -1579,6 +1809,499 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
+@@ -1579,6 +1809,500 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  		dev->component_size >= sra->component_size);
  }
  
@@ -1162,9 +1162,10 @@ index f5e00ff3..a61279ba 100644
 +	 */
 +	if (sysfs_get_ll(sra, dev, "errors", &errors) < 0)
 +		errors = ULLONG_MAX;
++	bad = has_bad_blocks(sra, dev);
 +	if (errors != arr->cb_errors)
 +		kept = "read errors during copyback";
-+	else if ((bad = has_bad_blocks(sra, dev)) != 0)
++	else if (bad != 0)
 +		kept = bad > 0 ? "bad blocks recorded" :
 +				 "bad blocks could not be read";
 +	else if (member_state(sra, dev, "write_error"))
@@ -1247,7 +1248,7 @@ index f5e00ff3..a61279ba 100644
  /* the drive under @dev predicts failure */
  static const char *dev_failing(struct mdinfo *dev, const struct replace_conf *rc)
  {
-@@ -1701,14 +2424,150 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
+@@ -1701,14 +2425,150 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
  	event(REPLACE_PREDICTED, why, disc);
  }
  
@@ -1399,7 +1400,7 @@ index f5e00ff3..a61279ba 100644
  	const struct replace_conf *rc = conf_get_replace();
  	struct mdinfo *sra, *dev;
  	struct rpl_array *arr;
-@@ -1718,8 +2577,9 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1718,8 +2578,9 @@ void replace_check(char *devnm, rpl_event_fn event)
  	int uuid[4];
  	int free_spares = 0;
  	int members = 0;
@@ -1410,7 +1411,7 @@ index f5e00ff3..a61279ba 100644
  		return;
  
  	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
-@@ -1749,7 +2609,22 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1749,7 +2610,22 @@ void replace_check(char *devnm, rpl_event_fn event)
  		sysfs_free(sra);
  		return;
  	}
@@ -1433,7 +1434,7 @@ index f5e00ff3..a61279ba 100644
  	arr->seen = rpl_pass;
  	if (arr->dup_seen && arr->dup_seen + 1 >= rpl_pass) {
  		sysfs_free(sra);
-@@ -1757,19 +2632,24 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1757,19 +2633,24 @@ void replace_check(char *devnm, rpl_event_fn event)
  	}
  	prune_list(sra, arr->marked, &arr->nr_marked);
  	prune_list(sra, arr->reported, &arr->nr_reported);
@@ -1461,7 +1462,7 @@ index f5e00ff3..a61279ba 100644
  		why = dev_failing(dev, rc);
  		if (why) {
  			spare_bad = true;
-@@ -1810,7 +2690,7 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1810,7 +2691,7 @@ void replace_check(char *devnm, rpl_event_fn event)
  	if (spare_bad)
  		free_spares = 0;
  
@@ -1470,7 +1471,7 @@ index f5e00ff3..a61279ba 100644
  		const char *why;
  
  		if (dev->disk.raid_disk < 0 ||
-@@ -1828,12 +2708,20 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1828,12 +2709,20 @@ void replace_check(char *devnm, rpl_event_fn event)
  			add_list(arr->marked, &arr->nr_marked,
  				 member_devid(dev));
  			free_spares--;
