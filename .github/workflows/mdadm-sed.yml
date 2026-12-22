@@ -153,4 +153,11 @@ jobs:
           m move-without-asking 06sed-monitor "was taken out of its array"
           m records-lr-setup 06sed-create "recorded a refusal: of lr-setup"
           m no-disk-lock 06sed-create "about to revert"
+          m moves-partition 06sed-monitor "was taken out of its array"
+          m adds-partition 06sed-create "added a partition with a range"
+          m raid10-late 06sed-create "component_size went from"
+          m forgets-msid 06sed-create "the refused MSID was not recorded"
+          m drops-readable 06sed-assemble "a readable member was left out"
+          m forgets-unknown 06sed-assemble "no refusal kept for a drive that reads"
+          m no-unlock-lock 06sed-assemble "was sent twice"
           exit $bad

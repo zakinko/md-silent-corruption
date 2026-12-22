@@ -1,6 +1,6 @@
-From d8f2791cf2beb6ebb0f76ea15ecb28647c27c04f Mon Sep 17 00:00:00 2001
+From fbdcc2af417be803fb166ec5293518a77e647de5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 21:50:09 +0900
+Date: Tue, 22 Dec 2026 22:43:24 +0900
 Subject: [PATCH 5/5] mdadm.conf.5: say what SED leaves readable and what it
  needs
 
@@ -15,10 +15,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  1 file changed, 29 insertions(+)
 
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index 1dcc93a3..b1cc9d0f 100644
+index 166ddce4..1ec9e280 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -888,6 +888,35 @@ therefore costs one try at every boot, and a warm reboot does not give
+@@ -917,6 +917,35 @@ partitions of a drive send it once), and a warm reboot does not give
  tries back.  The file holds a one\-way hash of each refused PIN, not the
  PIN.  A drive that answers Authority Locked Out has run out of tries,
  which says nothing of the PIN; it is not recorded, and needs a power cycle.
@@ -39,7 +39,8 @@ index 1dcc93a3..b1cc9d0f 100644
 +but a hibernation image holds them, as it holds the PIN the kernel keeps
 +for resume; encrypt the image or the swap it is written to.
 +.IP
-+Unlocking needs Linux 4.11, which brought the sed\-opal ioctls, and setting
++Unlocking needs Linux 4.11 for NVMe drives and 4.13 for SCSI, SAS and SATA
++drives, which brought the sed\-opal ioctls to each, and setting
 +a drive up needs 6.4, which brought the ones that report a range and the
 +drive's geometry.  Putting back a drive that was taken over needs 6.6; on
 +6.4 and 6.5 a create or add that fails leaves it set up, and says so.
@@ -47,8 +48,7 @@ index 1dcc93a3..b1cc9d0f 100644
 +sets up drives only when it was built with the headers of 6.6 or later.
 +Before 6.1 the kernel cannot report whether Locking is on, so a member is
 +unlocked all the same; if the drive turns that down but its data area
-+reads, it is taken to have Locking off, and if it does not read, the drive
-+was locked and refused the PIN.  SATA drives need the libata
++reads, the member is used as it is.  SATA drives need the libata
 +.B allow_tpm=1
 +module parameter.  Containers (IMSM, DDF) are not affected.
  

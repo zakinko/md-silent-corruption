@@ -1,6 +1,6 @@
-From cac4096188fd10c857cb35bbcdee94d207460846 Mon Sep 17 00:00:00 2001
+From 08123d61a87e12940d2953d6e46d7a590624ff30 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 21:50:09 +0900
+Date: Tue, 22 Dec 2026 22:43:24 +0900
 Subject: [PATCH 2/5] mdadm: read SED lines and derive a drive's Opal PIN
 
 A SED line in mdadm.conf names an array whose members are to be locked by
@@ -17,20 +17,23 @@ carried in sed.c, as mdadm links no crypto library.
 The key is never put in an argument, the environment or a message, and
 memory that held it is locked and cleared.
 
+tests/sed-shim.c stands in for an Opal drive, which loop devices are not,
+in the tests of this patch and of the next two.
+
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile            |    5 +-
  ReadMe.c            |    2 +
  config.c            |    6 +-
  man/mdadm.8.in      |   17 +
- man/mdadm.conf.5.in |  118 +++++
+ man/mdadm.conf.5.in |  120 +++++
  mdadm.c             |   14 +-
- mdadm.h             |    5 +
- sed.c               | 1175 +++++++++++++++++++++++++++++++++++++++++++
+ mdadm.h             |    4 +
+ sed.c               | 1163 +++++++++++++++++++++++++++++++++++++++++++
  tests/06sed-key     |  172 +++++++
  tests/env-sed       |  116 +++++
- tests/sed-shim.c    |  524 +++++++++++++++++++
- 11 files changed, 2149 insertions(+), 5 deletions(-)
+ tests/sed-shim.c    |  572 +++++++++++++++++++++
+ 11 files changed, 2186 insertions(+), 5 deletions(-)
  create mode 100644 sed.c
  create mode 100644 tests/06sed-key
  create mode 100644 tests/env-sed
@@ -146,10 +149,10 @@ index 4da1bf18..be7551b7 100644
  .BI \-\-dump= directory
  .TP
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..f4c61f83 100644
+index a5b3f323..61048759 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,122 @@ metadata.
+@@ -621,6 +621,124 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -204,7 +207,8 @@ index a5b3f323..f4c61f83 100644
 +.IR mdadm ,
 +its environment holds only
 +.BR PATH ,
-+and it is given no other open file.  It prints the key on standard output
++and it is given no other open file, but for a descriptor of the command
++itself, from which a script is read.  It prints the key on standard output
 +and exits 0 within 30 seconds, or its process group is killed and the key
 +is not used.
 +.IP
@@ -229,7 +233,8 @@ index a5b3f323..f4c61f83 100644
 +.I ids
 +has, for each EUI\-64 (type 2) and NAA (type 3) designator of the logical
 +unit (association 0) in the order of VPD page 0x83, one byte of type, one
-+byte of length and the designator.  For NVMe
++byte of length and the designator.  Of each page only the first 1024 bytes
++are read.  For NVMe
 +.I kind
 +is
 +.BR nvme ,
@@ -272,7 +277,7 @@ index a5b3f323..f4c61f83 100644
  .TP
  .B PROBING
  The
-@@ -766,6 +882,8 @@ sync_speed_max=1000000
+@@ -766,6 +884,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -335,7 +340,7 @@ index e556637a..c4632ec6 100644
  		case WaitOpt:
  			rv |= Wait(dv->devname);
 diff --git a/mdadm.h b/mdadm.h
-index baffb2bf..a26ab5c4 100644
+index baffb2bf..21fa3117 100644
 --- a/mdadm.h
 +++ b/mdadm.h
 @@ -481,6 +481,7 @@ enum special_options {
@@ -346,17 +351,16 @@ index baffb2bf..a26ab5c4 100644
  	Dump,
  	Restore,
  	Action,
-@@ -1427,6 +1428,9 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
+@@ -1427,6 +1428,8 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
  
  extern void sysfs_rules_apply(char *devnm, struct mdinfo *dev, const struct supertype *st);
  extern void sysfsline(char *line);
 +extern void sedline(char *line);
 +extern int sed_print_pin(char *devname, struct mddev_ident *ident);
-+extern void sed_forget_keys(void);
  
  #if __GNUC__ < 3
  struct stat64;
-@@ -1577,6 +1581,7 @@ extern int conf_test_dev(char *devname);
+@@ -1577,6 +1580,7 @@ extern int conf_test_dev(char *devname);
  extern int conf_test_metadata(const char *version, struct dev_policy *pol, int is_homehost);
  extern struct createinfo *conf_get_create_info(void);
  extern void set_conffile(char *file);
@@ -366,10 +370,10 @@ index baffb2bf..a26ab5c4 100644
  extern char *conf_get_program(void);
 diff --git a/sed.c b/sed.c
 new file mode 100644
-index 00000000..b7faf896
+index 00000000..19a61b38
 --- /dev/null
 +++ b/sed.c
-@@ -0,0 +1,1175 @@
+@@ -0,0 +1,1163 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Self-encrypting drive (TCG Opal) locking for md members.
@@ -401,7 +405,6 @@ index 00000000..b7faf896
 +#include <poll.h>
 +#include <signal.h>
 +#include <time.h>
-+#include <sys/file.h>
 +#include <sys/mman.h>
 +#include <sys/prctl.h>
 +#include <sys/syscall.h>
@@ -431,7 +434,7 @@ index 00000000..b7faf896
 +	char *keycommand;
 +	/*
 +	 * What the key command gave, kept so that it is run once for an
-+	 * array and not for each member.  sed_end() forgets it.
++	 * array and not for each member.
 +	 */
 +	bool cached;
 +	/* the command failed for cache_uuid; it is not run again */
@@ -449,6 +452,8 @@ index 00000000..b7faf896
 +static int sed_dumpable = -1;
 +static bool sed_keep_keys;
 +static bool sed_mem_locked;
++
++static void sed_forget_keys(void);
 +
 +static void sed_hold_keys(void)
 +{
@@ -494,7 +499,6 @@ index 00000000..b7faf896
 +	if (sed_dumpable > 0)
 +		prctl(PR_SET_DUMPABLE, sed_dumpable, 0, 0, 0);
 +	sed_dumpable = -1;
-+	/* --monitor goes on for as long as the machine is up */
 +	munlockall();
 +	sed_mem_locked = false;
 +}
@@ -1103,15 +1107,8 @@ index 00000000..b7faf896
 +	return 0;
 +}
 +
-+/**
-+ * sed_forget_keys() - clear every key and PIN this process holds.
-+ *
-+ * At exit, and for a child that goes on without exec, such as the one
-+ * zeroing a new member or a reshape running in the background: it never
-+ * needs them.  The parent keeps its own copy for undoing, and its lock on
-+ * the disks, which a child would otherwise hold for as long as it runs.
-+ */
-+void sed_forget_keys(void)
++/* At exit: clear the keys the SED lines keep. */
++static void sed_forget_keys(void)
 +{
 +	struct sed_rule *r;
 +
@@ -1398,11 +1395,6 @@ index 00000000..b7faf896
 +	return 0;
 +}
 +
-+#if defined(IOC_OPAL_GET_STATUS) && defined(IOC_OPAL_GET_GEOMETRY) && \
-+	defined(IOC_OPAL_GET_LR_STATUS) && defined(IOC_OPAL_REVERT_LSP)
-+#define SED_CAN_PROVISION 1
-+#endif
-+
 +/*
 + * The PIN of the member's drive in @key: from the array's SED line and
 + * what the drive reports.
@@ -1477,7 +1469,7 @@ index 00000000..b7faf896
 + * sed_print_pin() - print the PIN mdadm derives for a member's drive.
 + * @devname: the member device.
 + * @ident: the array, when given on the command line: for a drive whose
-+ * superblock is gone, as after a create or add was undone.
++ * superblock is gone.
 + *
 + * For recovery tools that take a drive's SID or Admin1 PIN.  Printed on
 + * stdout only, and only when asked for.
@@ -1847,10 +1839,10 @@ index 00000000..628c4ba8
 +}
 diff --git a/tests/sed-shim.c b/tests/sed-shim.c
 new file mode 100644
-index 00000000..28738f30
+index 00000000..c48fd339
 --- /dev/null
 +++ b/tests/sed-shim.c
-@@ -0,0 +1,524 @@
+@@ -0,0 +1,572 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * LD_PRELOAD stand-in for a TCG Opal drive, for the 06sed tests.
@@ -1881,7 +1873,8 @@ index 00000000..28738f30
 + *
 + * State.  A disk starts in its factory state, with Locking off, or with
 + * the OPAL_FL_* in $SED_SHIM_FLAGS.  Within one mdadm, activate-lsp turns
-+ * Locking on for the disk and all its partitions, and revert-lsp off.
++ * Locking on for the disk and all its partitions, and revert-lsp off; with
++ * $SED_SHIM_STATE, a directory, that is kept there and shared by all.
 + * $SED_SHIM_LR ("<start> <len>") is the range IOC_OPAL_GET_LR_STATUS
 + * reports, $SED_SHIM_LBS, $SED_SHIM_GRAN and $SED_SHIM_LOWEST the logical
 + * block size, alignment granularity and lowest aligned LBA.
@@ -1900,6 +1893,9 @@ index 00000000..28738f30
 + * no flags, as the kernel does when it cannot ask the drive.  The op
 + * "add-new-disk" is md's ADD_NEW_DISK, which fails with EINVAL, and
 + * "run-array" its RUN_ARRAY, which does so after 8 seconds.
++ *
++ * $SED_SHIM_SLOW is how many seconds a take-ownership and a lock-unlock take,
++ * for two mdadm to meet.
 + *
 + * Kernels.  $SED_SHIM_NOOPAL makes every sed-opal ioctl fail with
 + * EOPNOTSUPP, as for a disk without Opal or SATA with libata.allow_tpm=0,
@@ -2107,12 +2103,36 @@ index 00000000..28738f30
 +	int owned;
 +};
 +
++/* The file in $SED_SHIM_STATE for a disk, or NULL. */
++static FILE *statefile(const struct disk *d, const char *mode)
++{
++	const char *dir = getenv("SED_SHIM_STATE");
++	const char *name = strrchr(d->dir, '/');
++	char path[600];
++
++	if (!dir || !name)
++		return NULL;
++	snprintf(path, sizeof(path), "%s%.60s", dir, name);
++	return fopen(path, mode);
++}
++
++static void save(const struct disk *d)
++{
++	FILE *f = statefile(d, "w");
++
++	if (!f)
++		return;
++	fprintf(f, "%d %d\n", d->locking, d->owned);
++	fclose(f);
++}
++
 +static struct disk *diskof(int fd)
 +{
 +	static struct disk disks[32];
 +	char path[600], dir[512];
 +	struct stat st;
 +	unsigned int i;
++	FILE *f;
 +
 +	if (fstat(fd, &st))
 +		return &disks[0];
@@ -2125,6 +2145,12 @@ index 00000000..28738f30
 +	for (i = 1; i < 31 && disks[i].dir[0] && strcmp(disks[i].dir, dir); i++)
 +		;
 +	snprintf(disks[i].dir, sizeof(disks[i].dir), "%s", dir);
++	f = statefile(&disks[i], "r");
++	if (f) {
++		if (fscanf(f, "%d %d", &disks[i].locking, &disks[i].owned) != 2)
++			disks[i].locking = disks[i].owned = 0;
++		fclose(f);
++	}
 +	return &disks[i];
 +}
 +
@@ -2189,11 +2215,19 @@ index 00000000..28738f30
 +	fclose(f);
 +}
 +
++static void slow(void)
++{
++	const char *e = getenv("SED_SHIM_SLOW");
++
++	if (e)
++		sleep((unsigned int)atoi(e));
++}
++
 +int ioctl(int fd, unsigned long req, ...)
 +{
 +	static int (*real)(int, unsigned long, ...);
 +	struct disk *disk;
-+	int rv = 0, late = 0, fail;
++	int rv = 0, late = 0, fail, err;
 +	va_list ap;
 +	void *arg;
 +
@@ -2258,6 +2292,7 @@ index 00000000..28738f30
 +		logline(fd, "get-geometry");
 +	} else if (req == IOC_OPAL_TAKE_OWNERSHIP) {
 +		logline(fd, "take-ownership key=%s", keyok(arg));
++		slow();
 +		if (getenv("SED_SHIM_OWNED"))
 +			return 1;
 +		fail = failing(fd, "take-ownership", &rv, &late);
@@ -2304,6 +2339,8 @@ index 00000000..28738f30
 +
 +		logline(fd, "%s lr=%u state=%u key=%s", op,
 +			l->session.opal_key.lr, l->l_state, keyok(&l->session.opal_key));
++		if (req == IOC_OPAL_LOCK_UNLOCK)
++			slow();
 +		failing(fd, op, &rv, &late);
 +	} else if (req == IOC_OPAL_REVERT_TPR) {
 +		logline(fd, "revert-tper key=%s", keyok(arg));
@@ -2322,6 +2359,9 @@ index 00000000..28738f30
 +		errno = ENOTTY;
 +		return -1;
 +	}
++	err = errno;
++	save(disk);
++	errno = err;
 +	return rv;
 +}
 +
