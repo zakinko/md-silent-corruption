@@ -1,4 +1,4 @@
-From 3a208f6d7e52312ddc4b5f5246f938c2138e4cb2 Mon Sep 17 00:00:00 2001
+From 0062d74f6c51749df6bc204fe342f86dc2d147bc Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -55,10 +55,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdmonitor.c         | 494 ++++++++++++++++++++++++++++-
  mdstat.c            |  19 +-
  mdstat.h            |   1 +
- tests/07monitor-erc | 194 ++++++++++++
+ tests/07monitor-erc | 199 ++++++++++++
  udev.c              |   8 +-
  udev.h              |   2 +-
- 11 files changed, 1670 insertions(+), 14 deletions(-)
+ 11 files changed, 1675 insertions(+), 14 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -1753,10 +1753,10 @@ index 227a68b..fa4e56a 100644
  bool is_mdstat_ent_external(struct mdstat_ent *ent);
 diff --git a/tests/07monitor-erc b/tests/07monitor-erc
 new file mode 100644
-index 0000000..88b06dc
+index 0000000..207afb6
 --- /dev/null
 +++ b/tests/07monitor-erc
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,199 @@
 +# The ERC line: the monitor sets the member drives' command timer, and
 +# their recovery limit where the drive has one, according to whether the
 +# array still has redundancy.  scsi_debug gives SCSI disks whose timer can
@@ -1810,6 +1810,11 @@ index 0000000..88b06dc
 +# The ERC line is followed only by a running monitor: start one, give it
 +# time for a pass, and stop it again, which leaves the degraded setting.
 +start_monitor() {
++	# A monitor leaves its pid behind in autorebuild.pid, and udev's
++	# mdadm -I for new partitions may by now have that pid, which a
++	# --scan monitor takes for another one running.
++	ps -o pid,args -C mdadm >&2
++	rm -f /run/mdadm/autorebuild.pid
 +	$mdadm --monitor --scan --delay=1 --config=$conf 2> $targetdir/monitor.err &
 +	mpid=$!
 +	sleep 3
