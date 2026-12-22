@@ -1,4 +1,4 @@
-From 5abab458fe8e2198e21bb140c1b3c5d6ac18c471 Mon Sep 17 00:00:00 2001
+From cc277d35927973f6f0aa3a9fec807391dc4947a6 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 18:35:38 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -458,7 +458,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index 12a23e62..a94040af 100644
+index 12a23e62..54f1ad73 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -1144,7 +1144,7 @@ index 12a23e62..a94040af 100644
 +			return;
 +		}
 +		copyback_drop(arr, sra, dev,
-+			      !dev ? "device gone from the array (removed, or its disk went offline)" :
++			      !dev ? "device gone (removed, or disk offline)" :
 +				     "copy target removed", event);
 +		return;
 +	}
