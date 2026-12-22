@@ -1,4 +1,4 @@
-From 6f7fa06f3c5caefb0974a11781407a15e84b0091 Mon Sep 17 00:00:00 2001
+From f656cc236be0de47456a5b7815eef775c6c18804 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
@@ -66,10 +66,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdmonitor.c         | 1006 ++++++++++++++++++++++++++++++++++++++++-
  mdstat.c            |   19 +-
  mdstat.h            |    1 +
- tests/07monitor-erc |  314 +++++++++++++
+ tests/07monitor-erc |  318 +++++++++++++
  udev.c              |    8 +-
  udev.h              |    2 +-
- 12 files changed, 2824 insertions(+), 19 deletions(-)
+ 12 files changed, 2828 insertions(+), 19 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -2884,10 +2884,10 @@ index 227a68b..fa4e56a 100644
  bool is_mdstat_ent_external(struct mdstat_ent *ent);
 diff --git a/tests/07monitor-erc b/tests/07monitor-erc
 new file mode 100644
-index 0000000..5d25a02
+index 0000000..e60e8d2
 --- /dev/null
 +++ b/tests/07monitor-erc
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,318 @@
 +# The ERC line: the monitor sets the member drives' command timer, and
 +# their recovery limit where the drive has one, according to whether the
 +# array still has redundancy.  scsi_debug gives SCSI disks whose timer can
@@ -2994,14 +2994,18 @@ index 0000000..5d25a02
 +# arrays given, and stop it again, which leaves the degraded setting.
 +# --no-sharing keeps it out of autorebuild.pid, which would turn the next
 +# one away.  Its events are written to $targetdir/events.
-+# The alert program also notes whether SIGPIPE, which the monitor ignores,
-+# is ignored in it too.
++# The alert program also notes which signals are ignored in it: SIGPIPE,
++# which the monitor ignores, has to be as it was when the monitor started.
 +cat > $targetdir/alert << EOF
 +#!/bin/sh
 +grep SigIgn /proc/self/status > $targetdir/sigign
 +echo "\$1 \$2 \$3" >> $targetdir/events
 +EOF
 +chmod +x $targetdir/alert
++sigpipe_ignored() {
++	local ign=$(sed -n 's/^SigIgn:[^0-9a-f]*//p' $1)
++	echo $((0x$ign >> 12 & 1))
++}
 +start_monitor() {
 +	rm -f $targetdir/events
 +	$mdadm --monitor --no-sharing --delay=1 --config=$conf \
@@ -3026,8 +3030,8 @@ index 0000000..5d25a02
 +wait_timers 40 $1 $2 $3 $4
 +# scsi_debug does not let the limit be changed, which is reported
 +wait_event ErcWarning
-+ign=$(sed 's/.*[^0-9a-f]//' $targetdir/sigign)
-+[ $((0x$ign >> 12 & 1)) = 0 ] || die "SIGPIPE is ignored in the alert program"
++[ $(sigpipe_ignored $targetdir/sigign) = $(sigpipe_ignored /proc/self/status) ] ||
++	die "SIGPIPE is not as it was in the alert program"
 +
 +# A member that fails leaves the array; its drive is let go without
 +# being sent anything, as it may not answer, while the others go long.
@@ -3172,8 +3176,8 @@ index 0000000..5d25a02
 +rm -f $targetdir/sigign
 +(trap '' PIPE; exec $mdadm --monitor --oneshot --test --config=$conf \
 +	--program=$targetdir/alert $md0)
-+ign=$(sed 's/.*[^0-9a-f]//' $targetdir/sigign)
-+[ $((0x$ign >> 12 & 1)) = 1 ] || die "SIGPIPE is no longer ignored in the alert program"
++[ $(sigpipe_ignored $targetdir/sigign) = 1 ] ||
++	die "SIGPIPE is no longer ignored in the alert program"
 +
 +# A drive with a faulty member in one array and a working one in another
 +# is still in use, and a monitor that stops puts it back too.
