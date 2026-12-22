@@ -1,4 +1,4 @@
-From c601196c283014da47a9bc0b0e1f4f908cc315fb Mon Sep 17 00:00:00 2001
+From e5f0ef690a23213788dc81a9a91badf29bc32f82 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -77,9 +77,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.c             |    8 +-
  mdadm.h             |   15 +
  mdmonitor.c         |   32 +-
- sysfs.c             | 1626 +++++++++++++++++++++++++++++++++++++++++++
+ sysfs.c             | 1629 +++++++++++++++++++++++++++++++++++++++++++
  tests/06cache       |  252 +++++++
- 10 files changed, 2168 insertions(+), 6 deletions(-)
+ 10 files changed, 2171 insertions(+), 6 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -606,7 +606,7 @@ index 4a709862..e3d228a0 100644
  		       int increments, char *prefer)
  {
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..2888b35f 100644
+index eaf956ee..fd36f352 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,9 +27,13 @@
@@ -623,7 +623,7 @@ index eaf956ee..2888b35f 100644
  #include <limits.h>
  
  #define MAX_SYSFS_PATH_LEN	120
-@@ -1427,3 +1431,1625 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
+@@ -1427,3 +1431,1628 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
  		return true;
  	return false;
  }
@@ -1583,6 +1583,7 @@ index eaf956ee..2888b35f 100644
 +static int disk_usb_driver(const char *dev, char *drv, size_t size)
 +{
 +	char dir[PATH_MAX], path[PATH_MAX + 32], link[PATH_MAX];
++	const char *name;
 +	char *slash;
 +	ssize_t n;
 +
@@ -1597,8 +1598,10 @@ index eaf956ee..2888b35f 100644
 +		if (n <= 0)
 +			return -1;
 +		link[n] = 0;
-+		snprintf(drv, size, "%s",
-+			 strrchr(link, '/') ? strrchr(link, '/') + 1 : link);
++		name = strrchr(link, '/') ? strrchr(link, '/') + 1 : link;
++		if (strlen(name) >= size)
++			return -1;
++		strcpy(drv, name);
 +		return 0;
 +	}
 +	return -1;
