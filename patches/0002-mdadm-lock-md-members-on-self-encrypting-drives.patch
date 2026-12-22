@@ -1,4 +1,4 @@
-From 4c03e7ea2852e9833e311c5c203e65de353937bf Mon Sep 17 00:00:00 2001
+From 8c245d89598a92bbd355fb75e5410643aa29f51e Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 04:15:09 +0900
 Subject: [PATCH 2/2] mdadm: lock md members on self-encrypting drives
@@ -2381,7 +2381,7 @@ index 00000000..cd518379
 +}
 diff --git a/tests/06sed b/tests/06sed
 new file mode 100644
-index 00000000..a659a443
+index 00000000..fa838912
 --- /dev/null
 +++ b/tests/06sed
 @@ -0,0 +1,469 @@
@@ -2833,15 +2833,15 @@ index 00000000..a659a443
 +fi
 +said "now covers part of $(basename $p1)"
 +reject "^$p2 lr-setup"
-+# a drive that refused the PIN is not given it again in the same run
++# a drive that refused the PIN is not given it again in the same run:
++# assembly goes on past a member left out, to the other partition
 +rm -f $log
-+if SED_SHIM_FLAGS=7 SED_SHIM_LR="0 0" SED_SHIM_FAIL=lock-unlock@$p1 \
-+   LD_PRELOAD=$shim mdadm -CR /dev/md/sedt2 -e1.2 -l1 -n2 --config=$conf $p1 $p2; then
-+	die "create went on after the drive refused the PIN"
-+fi
++SED_SHIM_FLAGS=7 SED_SHIM_FAIL=lock-unlock@$p1 \
++   LD_PRELOAD=$shim mdadm -A /dev/md/sedt2 --config=$conf $p1 $p2 || true
 +said "uses up one of the drive's tries"
 +said "already refused the PIN in this run"
 +reject "^$p2 lock-unlock"
++mdadm -S /dev/md/sedt2 2>/dev/null || true
 +mdadm --zero-superblock $p1 $p2
 +losetup -d $part
 +rm -f $img
