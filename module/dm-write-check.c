@@ -79,6 +79,9 @@
 /* slots scanned by the background check under one hold of a shard lock */
 #define WC_SCAN_CHUNK		512
 
+/* discards in flight that a write is compared with */
+#define WC_WILD_SCAN		16
+
 /* blocks read back at a time */
 #define WC_BATCH		256
 
@@ -88,6 +91,7 @@
 enum wc_state {
 	WC_FREE,	/* slot holds no block */
 	WC_STALE,	/* being, or been, overwritten; checksum is void */
+	WC_MENDING,	/* was bad, and is being overwritten */
 	WC_DIRTY,	/* not compared with the disk yet */
 	WC_CLEAN,	/* the disk returned what was written */
 	WC_BAD,		/* the disk does not return what was written */
@@ -167,6 +171,7 @@ struct write_check {
 
 	struct ratelimit_state event_rs;
 	atomic64_t nr_transient;
+	atomic64_t nr_unsure;
 	atomic64_t nr_mismatch;
 	atomic64_t nr_rewritten;
 	atomic64_t nr_raced;
@@ -196,7 +201,6 @@ struct wc_io {
 			struct rb_node node;
 			u64 subtree_last;
 			bool unknown;
-			unsigned int nr_bad;
 			u32 *crcs;
 			u32 inline_crcs[WC_INLINE_CRCS];
 			struct bio_vec *orig_vec;
@@ -330,6 +334,7 @@ static struct wc_entry *wc_get_slot(struct write_check *wc, struct wc_shard *s)
 				victim = e;
 			break;
 		case WC_BAD:
+		case WC_MENDING:
 			break;
 		}
 	}
@@ -362,16 +367,6 @@ static bool wc_remember(struct write_check *wc, struct wc_shard *s, u64 block,
 	e->written = (u32)jiffies;
 	wc_set_state(s, e, WC_DIRTY);
 	return true;
-}
-
-/* Returns true if the block was known to be bad. */
-static bool wc_make_stale(struct write_check *wc, struct wc_shard *s,
-			  struct wc_entry *e)
-{
-	bool bad = wc_state(e) == WC_BAD;
-
-	wc_set_state(s, e, WC_STALE);
-	return bad;
 }
 
 static bool wc_holds_crc(const struct wc_entry *e)
@@ -431,7 +426,8 @@ enum wc_verdict {
  * blaming the disk.  The last data read is left in @page.
  */
 static enum wc_verdict wc_recheck(struct write_check *wc, u64 block, u32 seq,
-				  void *page, blk_status_t *status)
+				  bool buffer_may_change, void *page,
+				  blk_status_t *status)
 {
 	struct wc_shard *s = wc_shard_of(wc, block);
 	struct wc_entry *e;
@@ -469,6 +465,10 @@ static enum wc_verdict wc_recheck(struct write_check *wc, u64 block, u32 seq,
 			wc_set_state(s, e, WC_DIRTY);
 			s->rest = false;
 			spin_unlock_irq(&s->lock);
+			if (buffer_may_change) {
+				atomic64_inc(&wc->nr_unsure);
+				return WC_GOOD;
+			}
 			atomic64_inc(&wc->nr_transient);
 			DMWARN_LIMIT("%pg: block at sector %llu read wrong once, then right",
 				     wc->dev->bdev,
@@ -532,6 +532,20 @@ static void wc_copy_to_bio(struct bio *bio, struct bvec_iter iter,
  *----------------------------------------------------------------
  */
 
+/*
+ * Can someone else have changed the page a read went into?  Used only to tell
+ * what a mismatch that went away is worth, see wc_copy_bio() for why it is not
+ * used for more.
+ */
+static bool wc_page_may_change(struct page *page)
+{
+	struct folio *folio = page_folio(page);
+
+	if (folio_test_slab(folio))
+		return false;
+	return folio->mapping || folio_maybe_dma_pinned(folio);
+}
+
 static struct bio *wc_io_bio(struct wc_io *io)
 {
 	return dm_bio_from_per_bio_data(io, sizeof(struct wc_io));
@@ -547,7 +561,8 @@ struct wc_want {
  * What is known of the blocks of a read that has completed.  A checksum counts
  * only if its write had completed before the read was sent, since otherwise the
  * read may rightly have returned what was there before.  A write sent since
- * then has taken the checksum away already.
+ * then has taken the checksum away already.  A block known to be bad is looked
+ * at in any case, so that no wrap of the counter ever lets it through.
  */
 static bool wc_lookup(struct wc_io *io, u64 block, unsigned int nr,
 		      struct wc_want *want)
@@ -564,7 +579,9 @@ static bool wc_lookup(struct wc_io *io, u64 block, unsigned int nr,
 
 		if (want)
 			want[i].state = WC_FREE;
-		if (!e || !wc_holds_crc(e) || (s32)(e->seq - io->seq) > 0)
+		if (!e || !wc_holds_crc(e))
+			continue;
+		if (wc_state(e) != WC_BAD && (s32)(e->seq - io->seq) > 0)
 			continue;
 		any = true;
 		if (!want)
@@ -659,6 +676,7 @@ static bool wc_check_read(struct wc_io *io, struct bio *bio, bool can_sleep)
 			if (!page)
 				page = mempool_alloc(&wc->page_pool, GFP_NOIO);
 			switch (wc_recheck(wc, block + i, want[i].seq,
+					   wc_page_may_change(bio_iter_page(bio, here)),
 					   page_address(page), &status)) {
 			case WC_GOOD:
 			case WC_RACED:
@@ -744,34 +762,6 @@ static void wc_map_read(struct write_check *wc, struct wc_io *io,
  *----------------------------------------------------------------
  */
 
-/*
- * Can somebody change this page while it is being written?  User memory can be
- * changed at any time.  Page cache is only stable if whoever owns it looked at
- * the queue limits after this target was in place, and not even then for
- * metadata of some file systems.  What is left is memory the kernel allocated
- * for the purpose: the stripe cache of raid5, the receive buffers of DRBD, the
- * output of dm-crypt.
- */
-static bool wc_page_may_change(struct page *page)
-{
-	struct folio *folio = page_folio(page);
-
-	if (folio_test_slab(folio))
-		return false;
-	return folio->mapping || folio_maybe_dma_pinned(folio);
-}
-
-static bool wc_bio_may_change(struct bio *bio)
-{
-	struct bvec_iter iter;
-	struct bio_vec bv;
-
-	bio_for_each_segment(bv, bio, iter)
-		if (wc_page_may_change(bv.bv_page))
-			return true;
-	return false;
-}
-
 static void wc_free_copy(struct wc_io *io)
 {
 	unsigned int i;
@@ -788,6 +778,15 @@ static void wc_free_copy(struct wc_io *io)
 /*
  * Write a copy, so that the checksum and the disk see the same data whatever
  * happens to the pages of the submitter.
+ *
+ * There is no telling which pages would not need it.  User memory can change
+ * at any time.  Page cache is only stable if whoever owns it looked at the
+ * queue limits after this target was in place, and not even then for the
+ * metadata of some file systems.  The kernel's own pages change as well: md
+ * sets bits in a page of its bitmap while that page is being written.
+ *
+ * Comparing the checksum again when the write completes would not do.  A page
+ * that changed and changed back looks the same.
  */
 static bool wc_copy_bio(struct wc_io *io, struct bio *bio, gfp_t gfp)
 {
@@ -842,9 +841,8 @@ static bool wc_copy_bio(struct wc_io *io, struct bio *bio, gfp_t gfp)
 /* Returns false if the checksums cannot be had. */
 static bool wc_sum_write(struct wc_io *io, struct bio *bio)
 {
-	gfp_t gfp = __GFP_NOWARN | __GFP_NOMEMALLOC |
-		((bio->bi_opf & REQ_NOWAIT) ? GFP_NOWAIT :
-					      GFP_NOIO | __GFP_NORETRY);
+	/* no write waits for memory; it goes unchecked instead */
+	const gfp_t gfp = GFP_NOWAIT | __GFP_NOWARN | __GFP_NOMEMALLOC;
 	struct bvec_iter iter;
 	unsigned int i;
 
@@ -854,7 +852,7 @@ static bool wc_sum_write(struct wc_io *io, struct bio *bio)
 		if (!io->crcs)
 			return false;
 	}
-	if (wc_bio_may_change(bio) && !wc_copy_bio(io, bio, gfp))
+	if (!wc_copy_bio(io, bio, gfp))
 		return false;
 
 	iter = bio->bi_iter;
@@ -870,6 +868,10 @@ static bool wc_wild_overlaps(struct write_check *wc, const struct wc_io *io)
 {
 	const struct wc_io *w;
 	bool ret = false;
+
+	/* too many to look through on the way of a write */
+	if (atomic_read(&wc->nr_wild) > WC_WILD_SCAN)
+		return true;
 
 	spin_lock(&wc->wild_lock);
 	list_for_each_entry(w, &wc->wild, wild)
@@ -890,7 +892,6 @@ static void wc_map_write(struct write_check *wc, struct wc_io *io,
 	u64 block;
 
 	io->kind = WC_IO_WRITE;
-	io->nr_bad = 0;
 	io->crcs = NULL;
 	io->copy_vec = NULL;
 	io->nr_copy_vecs = 0;
@@ -913,8 +914,9 @@ static void wc_map_write(struct write_check *wc, struct wc_io *io,
 	for (block = io->start; block <= io->last; block++) {
 		struct wc_entry *e = wc_find(wc, s, block);
 
-		if (e && wc_make_stale(wc, s, e))
-			io->nr_bad++;
+		if (e && wc_holds_crc(e))
+			wc_set_state(s, e, wc_state(e) == WC_BAD ? WC_MENDING :
+								   WC_STALE);
 	}
 	/* pairs with wc_map_wild(), which takes our lock after joining */
 	if (atomic_read(&wc->nr_wild) && wc_wild_overlaps(wc, io))
@@ -926,11 +928,28 @@ static void wc_end_write(struct write_check *wc, struct wc_io *io,
 			 struct bio *bio, blk_status_t error)
 {
 	struct wc_shard *s = wc_shard_of(wc, io->start);
+	unsigned int rewritten = 0, i;
 	unsigned long flags;
-	unsigned int i;
+	u64 block;
 
 	spin_lock_irqsave(&s->lock, flags);
 	wc_inflight_remove(io, &s->inflight);
+	/*
+	 * A block known to be bad stays so unless all of it was written, and
+	 * without an error.
+	 */
+	for (block = io->start; block <= io->last; block++) {
+		struct wc_entry *e = wc_find(wc, s, block);
+
+		if (!e || (wc_state(e) != WC_MENDING && wc_state(e) != WC_BAD))
+			continue;
+		if (error || block < io->first || block >= io->first + io->nr) {
+			wc_set_state(s, e, WC_BAD);
+		} else {
+			wc_set_state(s, e, WC_STALE);
+			rewritten++;
+		}
+	}
 	if (error || io->unknown) {
 		s->nr_untracked += io->last - io->start + 1;
 	} else {
@@ -945,8 +964,8 @@ static void wc_end_write(struct write_check *wc, struct wc_io *io,
 	}
 	spin_unlock_irqrestore(&s->lock, flags);
 
-	if (io->nr_bad && !error)
-		atomic64_add(io->nr_bad, &wc->nr_rewritten);
+	if (rewritten)
+		atomic64_add(rewritten, &wc->nr_rewritten);
 	if (io->orig_vec)
 		bio->bi_io_vec = io->orig_vec;
 	if (io->copy_vec)
@@ -985,7 +1004,7 @@ static void wc_forget_shard(struct write_check *wc, struct wc_shard *s,
 			if (wc_state(e) != WC_FREE &&
 			    wc_entry_block(e) >= start &&
 			    wc_entry_block(e) <= last)
-				wc_make_stale(wc, s, e);
+				wc_set_state(s, e, WC_STALE);
 		}
 		spin_unlock_irq(&s->lock);
 		cond_resched();
@@ -1017,7 +1036,7 @@ static void wc_forget(struct write_check *wc, u64 start, u64 last)
 				struct wc_entry *e = wc_find(wc, s, block);
 
 				if (e)
-					wc_make_stale(wc, s, e);
+					wc_set_state(s, e, WC_STALE);
 			}
 		}
 		spin_unlock_irq(&s->lock);
@@ -1221,7 +1240,7 @@ static void wc_check_item(struct write_check *wc, struct wc_item *item,
 	}
 	spin_unlock_irq(&s->lock);
 	if (recheck)
-		wc_recheck(wc, item->block, item->seq, data, &status);
+		wc_recheck(wc, item->block, item->seq, false, data, &status);
 }
 
 /* Returns the number of blocks read back. */
@@ -1276,7 +1295,7 @@ static void wc_background(struct work_struct *work)
 		next = msecs_to_jiffies(wc->idle_ms);
 	else if (!nr)
 		/* nothing old enough */
-		next = clamp_t(unsigned long, wc->delay / 4, 1, HZ);
+		next = clamp_t(unsigned long, wc->delay / 4, HZ / 50 + 1, HZ);
 	else if (pressure)
 		/* leave half of the time to those who are waiting */
 		next = jiffies - begin;
@@ -1628,8 +1647,9 @@ static void write_check_status(struct dm_target *ti, status_type_t type,
 		DMEMIT("%u/%u unverified %u tracked %llu untracked %llu verified %llu dropped %llu",
 		       used, wc->max_blocks, dirty, tracked, untracked,
 		       verified, dropped);
-		DMEMIT(" transient %lld mismatch %lld bad %u rewritten %lld",
+		DMEMIT(" transient %lld unsure %lld mismatch %lld bad %u rewritten %lld",
 		       (long long)atomic64_read(&wc->nr_transient),
+		       (long long)atomic64_read(&wc->nr_unsure),
 		       (long long)atomic64_read(&wc->nr_mismatch), bad,
 		       (long long)atomic64_read(&wc->nr_rewritten));
 		DMEMIT(" raced %lld read_errors %lld",

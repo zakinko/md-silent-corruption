@@ -123,17 +123,28 @@ i=0; while [ $i -lt 20 ]; do
 done
 fk a good
 echo "status: $(dms status wca)"
-is "transient errors are counted as such" "$(stat wca transient)" -gt 0
+is "into memory that could have changed: counted apart" "$(stat wca unsure)" -gt 0
+ddw /t/p1 $d bs=1M seek=8; fk a rrandom; verify wca; fk a good
+echo "status: $(dms status wca)"
+is "read back into our own memory: transient" "$(stat wca transient)" -gt 0
 is "and the medium is not blamed" "$(stat wca mismatch)" -eq 64
 
 echo "--- failed writes, discard, write zeroes, forget, writes behind our back"
 fk a werror; ddw /t/p2 $d bs=4k; fk a good
 ddr $d /dev/null bs=1M count=8; expect "after failed writes, reads pass" $?
+fk a corrupt; ddw /t/p3 $d bs=4k count=8; fk a good; verify wca
+fk a werror; dd if=/t/p2 of=$d bs=4k count=8 oflag=direct conv=notrunc,noerror 2>/dev/null; fk a good
+ddw /t/p2 $d bs=512 count=1 seek=9
+is "bad blocks stay bad when writing them again fails or is partial" "$(stat wca bad)" -eq 8
+ddr $d /dev/null bs=512 count=1 skip=12; expect "part of a block is not checked" $?
+ddr $d /dev/null bs=4k count=1; r=$?
+is "and cannot be read whole" $r -ne 0
+ddw /t/p2 $d bs=4k count=8; is "until written whole" "$(stat wca bad)" -eq 0
 ddw /t/p2 $d bs=1M; blkdiscard $d 2>/dev/null || echo "note: no discard"
 ddr $d /dev/null bs=1M count=8; expect "after discard, reads pass" $?
 ddw /t/p2 $d bs=1M; blkdiscard -z -l 4M $d; expect "write zeroes" $?
 ddr $d /dev/null bs=1M count=8; expect "after write zeroes, reads pass" $?
-verify wca; is "no false alarm from any of these" "$(stat wca mismatch)" -eq 64
+verify wca; is "no false alarm from any of these" "$(stat wca mismatch)" -eq 72
 ddw /t/p2 $d bs=1M
 ddw /t/p1 $(node fka) bs=1M
 dms message wca 0 forget 0 16384
@@ -160,6 +171,18 @@ fioq() {	# name args...
 	[ $r = 0 ] || tail -20 /t/fio.$x
 	expect "fio $x" $r
 }
+# md changes a page of its bitmap while it is being written; sets $f4
+bitmap() {
+	wc_opts="6 max_blocks 65536 verify_delay_ms 0 idle_ms 0"
+	wipe a b; stack with a b
+	mdc /dev/md0 -l1 -n2 --bitmap=internal --bitmap-chunk=4K
+	echo 1 > /sys/block/md0/md/bitmap/time_base
+	fioq bitmap --filename=/dev/md0 --rw=randwrite --bs=4k --iodepth=8 \
+		--numjobs=8 --runtime=30
+	verify wca; verify wcb; echo "bitmap: $(dms status wca)"
+	f4=$(($(stat wca mismatch) + $(stat wcb mismatch)))
+	mds /dev/md0; unstack a b; wc_opts=$wc_save
+}
 clean() {	# module directory
 	wc_opts="6 max_blocks 65536 verify_delay_ms 0 idle_ms 0"
 	wipe a; stack with a; d=$(node wca)
@@ -170,11 +193,11 @@ clean() {	# module directory
 	echo "flipr: $(dms status wca)"; f2=$(($(stat wca mismatch) - f1))
 	[ $1 = good ] && expect "reads with a changing buffer" $r
 	dms message wca 0 forget
-	f3=$(($(stat wca mismatch) + $(stat wca transient)))
+	f3=$(($(stat wca mismatch) + $(stat wca transient) + $(stat wca unsure)))
 	wct overlap $d 20; r=$?
 	verify wca; echo "overlap: $(dms status wca)"
 	# nobody touches the buffers here: not even a first look may differ
-	f3=$(($(stat wca mismatch) + $(stat wca transient) - f3))
+	f3=$(($(stat wca mismatch) + $(stat wca transient) + $(stat wca unsure) - f3))
 	[ $1 = good ] || { unstack a; wc_opts=$wc_save; return; }
 	expect "overlapping I/O" $r
 	is "false alarms, buffer changed during write" $f1 -eq 0
@@ -225,6 +248,7 @@ clean() {	# module directory
 	wc_opts=$wc_save
 }
 clean good
+bitmap; is "false alarms, bitmap of md" $f4 -eq 0
 
 echo "--- the same with a safeguard taken out: the test must notice"
 for x in no-copy no-overlap no-seq; do
@@ -233,6 +257,8 @@ for x in no-copy no-overlap no-seq; do
 	echo "RESULT mutant $x: flipw $f1 flipr $f2 overlap $f3"
 	is "without its safeguard ($x) false alarms appear" "$((f1 + f2 + f3))" -gt 0
 done
+rmmod dm_write_check; insmod /mod/no-kernel-copy/dm-write-check.ko
+bitmap; echo "RESULT mutant no-kernel-copy: bitmap $f4"
 rmmod dm_write_check; insmod /mod/good/dm-write-check.ko
 
 . /guest-drbd.sh

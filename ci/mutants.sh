@@ -10,6 +10,8 @@ mk() {	# name sed-expression
 		{ echo "mutant $1 is no different"; exit 1; }
 }
 mkdir -p "$out/good"; cp "$src/Makefile" "$src/dm-write-check.c" "$out/good/"
-mk no-copy 's/if (wc_bio_may_change(bio) && /if (wc_bio_may_change(NULL) \&\& /; s/^static bool wc_bio_may_change(struct bio \*bio)$/&\n{ return false; }\nstatic bool __maybe_unused wc_unused(struct bio *bio)/'
+mk no-copy 's/^	if (!wc_copy_bio(io, bio, gfp))$/	if (0 \&\& !wc_copy_bio(io, bio, gfp))/'
+# what the first version did: trust the pages the kernel allocated itself
+mk no-kernel-copy 's/^	if (!wc_copy_bio(io, bio, gfp))$/	if (wc_page_may_change(bio_page(bio)) \&\& !wc_copy_bio(io, bio, gfp))/'
 mk no-overlap 's/^		other->unknown = true;$/		continue;/'
-mk no-seq 's/ || (s32)(e->seq - io->seq) > 0)/)/'
+mk no-seq 's/^		if (wc_state(e) != WC_BAD && (s32)(e->seq - io->seq) > 0)$/		if (0)/'
