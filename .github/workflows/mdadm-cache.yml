@@ -33,14 +33,51 @@ jobs:
         run: sh ci/ci/mdadm-strict-warnings.sh base fix config.c mdmonitor.c sysfs.c Assemble.c Incremental.c
       - name: sparse-cppcheck
         run: |
-          cd fix
-          for f in sysfs.c mdmonitor.c config.c; do
-            sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | grep -E "^$f" || echo "sparse: $f clean"
+          # Every .c the patch touches, in the base and after it.  Full
+          # output is logged, headers included; a finding is keyed by file
+          # and message without line numbers, and one that is not in the
+          # base fails the step.
+          files="sysfs.c config.c mdmonitor.c mdadm.c Assemble.c Incremental.c"
+          for t in base fix; do
+            cd $GITHUB_WORKSPACE/$t
+            for f in $files; do
+              [ -f $f ] || continue
+              echo "== sparse $t $f"
+              sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DNO_COROSYNC -DNO_DLM -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | tee -a $GITHUB_WORKSPACE/s-$t.raw || true
+              echo "== cppcheck $t $f"
+              cppcheck --enable=warning,style,portability --inline-suppr -q $f 2>&1 | tee -a $GITHUB_WORKSPACE/c-$t.raw || true
+            done
+            cd $GITHUB_WORKSPACE
+            touch s-$t.raw c-$t.raw
+            grep -E ':[0-9]+:[0-9]+: (warning|error):' s-$t.raw | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > s-$t.txt || true
+            grep -E ':[0-9]+:[0-9]+: (error|warning|style|portability|performance):' c-$t.raw | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > c-$t.txt || true
           done
-          cppcheck --enable=warning,style,portability --inline-suppr -q sysfs.c 2>&1 || true
+          cd $GITHUB_WORKSPACE
+          # a header sparse cannot open stops it before the file: nothing measured
+          if grep -h 'unable to open' s-*.raw; then echo "sparse did not read the sources"; exit 1; fi
+          echo "== findings (distinct, by file and message): tree sparse cppcheck"
+          for t in base fix; do echo "$t $(wc -l < s-$t.txt) $(wc -l < c-$t.txt)"; done
+          bad=0
+          for k in s c; do
+            n=$(comm -13 $k-base.txt $k-fix.txt | tee /dev/stderr | wc -l)
+            echo "new $k in fix: $n"
+            [ "$n" -eq 0 ] || bad=1
+          done
+          exit $bad
       - name: build
         run: |
           for t in base fix; do make -C $t clean >/dev/null; make -C $t -j4 BINDIR=/usr/sbin all; done
+      - name: static
+        run: |
+          mkdir -p out
+          cp -a fix st && make -C st clean >/dev/null
+          make -C st -j4 CXFLAGS=-DNO_LIBUDEV LDFLAGS=-static-pie mdadm
+          cp st/mdadm out/mdadm-cache
+          file out/*; sha1sum out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mdadm-cache-static
+          path: out/
       - name: test-06cache
         run: |
           sudo modprobe raid456; modinfo scsi_debug | head -3
@@ -56,3 +93,8 @@ jobs:
           echo "--- 06cache read cache step"; grep -E "no read|read_ahead|rmmod" /mnt/t/logs/06cache.log | tail -20
           grep -q SKIPPING /mnt/t/logs/06cache.log && { echo "test was skipped"; exit 1; }
           exit $rc
+      - name: test-cache-fake-ata
+        if: always()
+        run: |
+          gcc -Wall -Werror -shared -fPIC -o cache-fake-ata.so ci/tools/cache-fake-ata.c -ldl
+          sudo bash ci/tools/cache-fake-ata.sh $PWD/fix/mdadm $PWD/cache-fake-ata.so
