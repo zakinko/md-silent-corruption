@@ -1,4 +1,4 @@
-From 4d3944fd3bbd0ec6df529f9e0a7ce8b274d281bd Mon Sep 17 00:00:00 2001
+From c8e5365deb0bd893151287b97846e7989bcb0c74 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:44:57 +0900
 Subject: [PATCH 1/2] mdmonitor: start a replacement when a member's drive
@@ -42,9 +42,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in     |  123 ++++
  mdadm.h                 |   29 +
  mdmonitor.c             |   63 +-
- replace.c               | 1459 +++++++++++++++++++++++++++++++++++++++
+ replace.c               | 1461 +++++++++++++++++++++++++++++++++++++++
  tests/07monitor-replace |  167 +++++
- 8 files changed, 1961 insertions(+), 5 deletions(-)
+ 8 files changed, 1963 insertions(+), 5 deletions(-)
  create mode 100644 replace.c
  create mode 100644 tests/07monitor-replace
 
@@ -589,10 +589,10 @@ index 4a709862..1740dda8 100644
  }
 diff --git a/replace.c b/replace.c
 new file mode 100644
-index 00000000..8a35ed6b
+index 00000000..92eedba5
 --- /dev/null
 +++ b/replace.c
-@@ -0,0 +1,1459 @@
+@@ -0,0 +1,1461 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Start a replacement before a member fails.
@@ -1168,7 +1168,7 @@ index 00000000..8a35ed6b
 +static bool is_dm_path(const char *disk)
 +{
 +	char path[PATH_MAX];
-+	struct dirent *de;
++	const struct dirent *de;
 +	bool dm = false;
 +	DIR *dir;
 +
@@ -1279,6 +1279,7 @@ index 00000000..8a35ed6b
 +static enum rpl_ident disk_ident(const char *disk, char *ident, size_t len)
 +{
 +	unsigned char buf[RPL_IDENT_LEN];
++	char seq[32];
 +	int n;
 +
 +	n = read_wwid(disk, ident, len);
@@ -1297,10 +1298,10 @@ index 00000000..8a35ed6b
 +		hex_ident("serial:", buf, n, ident, len);
 +		return RPL_IDENT_STRONG;
 +	}
-+	n = read_disk_file(disk, "diskseq", (char *)buf, sizeof(buf));
++	n = read_disk_file(disk, "diskseq", seq, sizeof(seq));
 +	if (n < 0)
 +		return RPL_IDENT_UNREAD;
-+	snprintf(ident, len, "diskseq:%s", n > 0 ? (char *)buf : "");
++	snprintf(ident, len, "diskseq:%s", seq);
 +	return RPL_IDENT_WEAK;
 +}
 +
@@ -1910,10 +1911,11 @@ index 00000000..8a35ed6b
 +void replace_read(void)
 +{
 +	const struct replace_conf *rc = conf_get_replace();
-+	int i, start;
 +
 +	if (rpl_queued) {
-+		start = (int)(rpl_pass % (unsigned int)rpl_queued);
++		int start = (int)(rpl_pass % (unsigned int)rpl_queued);
++		int i;
++
 +		for (i = 0; i < rpl_queued; i++)
 +			predict_failure(rpl_drive(rpl_queue[(start + i) %
 +						  rpl_queued]), rc);
