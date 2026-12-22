@@ -2,15 +2,15 @@
 # Static checks of the patch series, run from the top of a kernel tree
 # that has the patches applied as commits on top of the base.
 #
-# For each step of the series (the base, then each patch in turn) the md
-# objects are built with W=123 by gcc and by clang, and with sparse; the
+# For each step of the series (the base, then each patch in turn) the
+# objects the patches touch are built with W=123 by gcc and by clang, and with sparse; the
 # warnings are counted, and those that are new against the step before
 # are printed with line numbers stripped, so that a warning which only
 # moved is not reported as new.  checkpatch --strict --codespell runs on
 # every patch.
 set -u
 n=${1:?number of patches}
-objs="drivers/md/md.o drivers/md/raid1.o drivers/md/raid10.o drivers/md/raid5.o drivers/scsi/scsi_lib.o drivers/nvme/host/core.o drivers/nvme/host/pci.o drivers/nvme/host/tcp.o drivers/nvme/host/rdma.o drivers/nvme/host/fc.o drivers/nvme/host/apple.o fs/btrfs/bio.o fs/nilfs2/file.o fs/nilfs2/super.o drivers/ata/libata-scsi.o"
+objs="drivers/scsi/scsi_lib.o drivers/nvme/host/core.o drivers/nvme/host/pci.o drivers/nvme/host/tcp.o drivers/nvme/host/rdma.o drivers/nvme/host/fc.o drivers/nvme/host/apple.o fs/btrfs/bio.o fs/nilfs2/file.o fs/nilfs2/super.o drivers/ata/libata-scsi.o drivers/ata/libata-eh.o drivers/ata/libata-core.o"
 out=$PWD/../static
 mkdir -p "$out"
 rc=0
@@ -22,7 +22,9 @@ while [ $i -ge 1 ]; do
 	echo "== checkpatch $(git log -1 --format=%s $c)"
 	git format-patch -1 --stdout $c |
 		perl scripts/checkpatch.pl --strict --codespell --codespellfile "$dict" - |
-		grep -E '^(ERROR|WARNING|CHECK)|^total:' || true
+		grep -E '^(ERROR|WARNING|CHECK)|^total:' >"$out/checkpatch.$i"
+	cat "$out/checkpatch.$i"
+	grep -q '^total: 0 errors, 0 warnings, 0 checks' "$out/checkpatch.$i" || rc=1
 	i=$((i - 1))
 done
 
@@ -75,8 +77,7 @@ for cc in gcc clang; do
 				build $cc-$kind-$step $cfg C=2
 			fi
 			cnt=$(wc -l <"$out/$cc-$kind-$step.norm")
-			md=$(grep -c '^drivers/md/' "$out/$cc-$kind-$step.norm")
-			echo "== $cc $kind step $step ($(git log -1 --format=%s)): $cnt, in drivers/md $md"
+			echo "== $cc $kind step $step ($(git log -1 --format=%s)): $cnt"
 			if [ -n "$prev" ]; then
 				new=$(comm -13 "$out/$cc-$kind-$prev.norm" "$out/$cc-$kind-$step.norm")
 				if [ -n "$new" ]; then
@@ -100,9 +101,10 @@ if command -v smatch >/dev/null; then
 	for s in 0 $n; do
 		git checkout -q $head~$((n - s))
 		build smatch-$s C=2 CHECK="smatch -p=kernel"
-		echo "== smatch step $s: $(wc -l <"$out/smatch-$s.norm"), in drivers/md $(grep -c '^drivers/md/' "$out/smatch-$s.norm")"
+		echo "== smatch step $s: $(wc -l <"$out/smatch-$s.norm")"
 	done
-	comm -13 "$out/smatch-0.norm" "$out/smatch-$n.norm" | sed 's/^/NEW smatch: /'
+	new=$(comm -13 "$out/smatch-0.norm" "$out/smatch-$n.norm")
+	[ -z "$new" ] || { echo "$new" | sed 's/^/NEW smatch: /'; rc=1; }
 	git checkout -q $head
 fi
 exit $rc

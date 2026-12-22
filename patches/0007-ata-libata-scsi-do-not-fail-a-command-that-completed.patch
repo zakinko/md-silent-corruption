@@ -1,0 +1,54 @@
+From 29af0cb0047f1600c8694fffb67b2e1a7d3aa2b4 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Tue, 22 Dec 2026 22:10:51 +0900
+Subject: [PATCH] ata: libata-scsi: do not fail a command that completed before
+ EH ran
+
+When a command times out and the drive then completes it before EH
+looks at it, ata_scsi_cmd_error_handler() finds no active qc for it and
+hands it to scsi_eh_finish_cmd() with its result 0 and its retries
+used up, meaning to complete it successfully.  scsi_eh_flush_done_q()
+however takes a result of 0 on a command it does not retry for one
+that never completed, and sets DID_TIME_OUT, so the command fails with
+an I/O error even though the drive completed it.
+
+ata_scsi_cmd_error_handler() cannot tell such a command from one that
+timed out while its qc was still deferred: that one has no active qc
+and a result of 0 as well, but was never sent to the drive and has to
+fail.  So mark the command where it completes.  Set
+SCMD_FORCE_EH_SUCCESS, which tells SCSI EH to leave the result alone,
+in ata_scsi_qc_complete() when the qc is not owned by EH.  The flag is
+cleared when the command is queued again, and has no effect on one
+that does not reach EH.
+
+ATAPI commands are left as they are.  atapi_qc_complete() skips its
+fixup of INQUIRY data when the timeout has already set the result.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/ata/libata-scsi.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/ata/libata-scsi.c b/drivers/ata/libata-scsi.c
+index 5e8b45d69372..0d017fad3d0d 100644
+--- a/drivers/ata/libata-scsi.c
++++ b/drivers/ata/libata-scsi.c
+@@ -1929,6 +1929,15 @@ static void ata_scsi_qc_complete(struct ata_queued_cmd *qc)
+ 		ata_scsi_set_sense_information(qc);
+ 	}
+ 
++	/*
++	 * If the command timed out and completed before EH got to it, only
++	 * its result of 0 is left, which scsi_eh_flush_done_q() would turn
++	 * into DID_TIME_OUT.  A qc owned by EH also completes with a result
++	 * of 0 when it is to be retried; that one did not succeed.
++	 */
++	if (!(qc->flags & ATA_QCFLAG_EH))
++		cmd->flags |= SCMD_FORCE_EH_SUCCESS;
++
+ 	ata_scsi_qc_done(qc, false, 0);
+ 
+ 	ata_scsi_schedule_deferred_qc(link);
+-- 
+2.54.0 (Apple Git-157)
+

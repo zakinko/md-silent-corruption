@@ -336,6 +336,20 @@ nilfs_timeout_case() {
 # A write that outlives its command timeout on an AHCI disk: libata EH
 # takes the command over, and the block layer has to report the error
 # as a timeout, not as a plain I/O error.
+# the disk on the AHCI controller
+find_sata() {
+	sd=
+	for d in /sys/block/sd*; do
+		grep -q "QEMU HARDDISK" $d/device/model 2>/dev/null && sd=${d##*/}
+	done
+	[ -n "$sd" ] || expect "$1: AHCI disk present" 1
+	[ -n "$sd" ]
+}
+
+iotmo() {	# sd or sr
+	echo $(($(cat /sys/block/$1/device/iotmo_cnt)))
+}
+
 sata_race_case() {
 	echo "=== libata-race"
 	knob=/sys/module/libata/parameters/eh_test_delay_ms
@@ -364,6 +378,116 @@ sata_race_case() {
 	expect "libata-race-control: EH found nothing to recover" \
 		$(dmesg | grep -qE "ata[0-9.]+: .*(frozen|exception)"; [ $? -ne 0 ]; echo $?)
 	expect "libata-race: a write the drive completed succeeds" $rc
+}
+
+# checksum of 64 KiB at $1 MiB, read past the page cache
+region() {
+	dd if=/dev/$sd bs=64k count=1 skip=$(($1 * 16)) iflag=direct 2>/dev/null | md5sum | cut -d' ' -f1
+}
+
+# A command that cannot be queued next to NCQ commands waits in libata
+# until they are done.  When it times out there it was never sent to the
+# drive, so whatever it was to change is unchanged, and it has to fail.
+# "%" in the command stands for the MiB it is to work on: 16 with the
+# drive idle, to see that the command does change the data, and 32 while
+# a write holds the drive.
+sata_deferred_case() {	# name write-bytes-per-second command
+	echo "=== libata-deferred-$1"
+	name=$1 bps=$2 cmd=$3
+	echo 120 > /sys/block/$sd/device/timeout
+	for m in 16 32; do
+		tr '\0' '\245' < /dev/zero |
+			dd of=/dev/$sd bs=64k count=16 seek=$((m * 16)) iflag=fullblock oflag=direct 2>/dev/null
+	done
+	idle0=$(region 16) held0=$(region 32)
+	sh -c "$(echo "$cmd" | sed 's/%/16/g')" 2>&1 | tail -5
+	idle1=$(region 16)
+	echo "idle: $idle0 -> $idle1"
+	expect "libata-deferred-$name-control: the command works on an idle drive" \
+		$([ "$idle0" != "$idle1" ]; echo $?)
+	tmo=$(iotmo $sd)
+	dmesg -c >/dev/null
+	echo "QMP-THROTTLE sata0dev $bps"
+	sleep 5
+	# the first 64 KiB goes at once, the second is the one that holds
+	dd if=/dev/zero of=/dev/$sd bs=64k count=2 oflag=direct 2>/dev/null &
+	holder=$!
+	sleep 2
+	echo "in flight: $(cat /sys/block/$sd/inflight)"
+	t0=$(cut -d. -f1 /proc/uptime)
+	sh -c "$(echo "$cmd" | sed 's/%/32/g')" > /out 2>&1
+	rc=$?
+	t1=$(cut -d. -f1 /proc/uptime)
+	wait $holder
+	hrc=$?
+	echo "QMP-THROTTLE sata0dev 0"
+	sleep 5
+	held1=$(region 32)
+	head -20 /out
+	echo "held: rc=$rc after $((t1 - t0)) s, holder rc=$hrc, iotmo_cnt $tmo -> $(iotmo $sd), $held0 -> $held1"
+	dmesg | grep -E "ata[0-9]|$sd" | tail -20
+	expect "libata-deferred-$name-control: only the deferred command timed out" \
+		$([ $(iotmo $sd) -eq $((tmo + 1)) ] && [ $hrc -eq 0 ]; echo $?)
+	expect "libata-deferred-$name-control: the drive never got it" \
+		$([ "$held0" = "$held1" ]; echo $?)
+	expect "libata-deferred-$name: a command that was never sent fails" \
+		$([ $rc -ne 0 ]; echo $?)
+}
+
+deferred_case() {
+	find_sata libata-deferred || return
+	dd if=/dev/zero of=/zero bs=512 count=1 2>/dev/null
+	# ATA_16, WRITE DMA of one sector at 16 or 32 MiB, 2 s timeout; the
+	# drive is held for 16 s
+	sata_deferred_case write 4096 \
+		'case % in 16) h=00 m=80;; 32) h=01 m=00;; esac; sg_raw -t 2 -s 512 -i /zero /dev/'$sd' 85 0c 06 00 00 00 01 00 00 00 $m 00 $h 40 ca 00'
+	# a discard, for which sd sets 30 s; the drive is held for 51 s
+	echo "discard_max_bytes $(cat /sys/block/$sd/queue/discard_max_bytes)"
+	sata_deferred_case discard 1280 \
+		'blkdiscard -f -o $((% * 1048576)) -l 1048576 /dev/'$sd
+}
+
+# SG_IO commands the drive completes after the timeout, before EH runs:
+# the second read is charged four seconds, and EH held back eight.
+sg_race_case() {	# name device throttle-id prefill-size length cdb...
+	echo "=== passthru-race-$1"
+	name=$1 dev=$2 id=$3 fill=$4 len=$5
+	shift 5
+	echo "QMP-THROTTLE $id 0 $((${fill%k} * 256))"
+	sleep 5
+	dd if=$dev of=/dev/null bs=$fill count=1 iflag=direct 2>/dev/null
+	tmo=$(iotmo ${dev#/dev/})
+	dmesg -c >/dev/null
+	echo 8000 > $knob
+	out=$(sg_raw -v -t 1 -r $len $dev "$@" 2>&1)
+	rc=$?
+	echo 0 > $knob
+	echo "sg_raw rc=$rc"
+	echo "$out" | head -20
+	echo "QMP-THROTTLE $id 0 0"
+	expect "passthru-race-$name-control: the command timed out" \
+		$([ $(iotmo ${dev#/dev/}) -gt $tmo ]; echo $?)
+	expect "passthru-race-$name-control: EH found nothing to recover" \
+		$(dmesg | grep -qE "ata[0-9.]+: .*(frozen|exception|resetting)"; [ $? -ne 0 ]; echo $?)
+	sleep 5
+}
+
+passthru_race_case() {
+	knob=/sys/module/libata/parameters/eh_test_delay_ms
+	[ -f $knob ] || { echo "passthru-race: skipped, no EH delay knob"; return; }
+	find_sata passthru-race || return
+	sg_race_case ata /dev/$sd sata0dev 64k 512 \
+		85 0c 0e 00 00 00 01 00 00 00 00 00 00 40 c8 00
+	expect "passthru-race-ata: a read the drive completed succeeds" $rc
+	# the same with CK_COND: CHECK CONDITION with the registers, as ever
+	sg_race_case ckcond /dev/$sd sata0dev 64k 512 \
+		85 0c 2e 00 00 00 01 00 00 00 00 00 00 40 c8 00
+	expect "passthru-race-ckcond: the registers come back" \
+		$(echo "$out" | grep -qi "recovered error" && ! echo "$out" | grep -q DID_TIME_OUT; echo $?)
+	[ -b /dev/sr0 ] || { expect "passthru-race: ATAPI drive present" 1; return; }
+	sg_race_case atapi /dev/sr0 cd0dev 32k 2048 \
+		28 00 00 00 00 00 00 00 01 00
+	expect "passthru-race-atapi: fails, as it always did" $([ $rc -ne 0 ]; echo $?)
 }
 
 # A command sent through SG_IO that times out: the host_status user space
@@ -451,6 +575,8 @@ if [ -d $CFS ]; then
 	scsi_timeout_case
 	# after everything: EH may leave the AHCI link reset or the disk disabled
 	sata_race_case
+	deferred_case
+	passthru_race_case
 	passthru_timeout_case
 	sata_timeout_case
 else

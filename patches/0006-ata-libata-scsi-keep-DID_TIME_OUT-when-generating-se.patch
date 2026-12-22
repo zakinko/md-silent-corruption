@@ -1,7 +1,7 @@
-From 070e5ab21af996ddaabca0d2cc50270410cd5dcc Mon Sep 17 00:00:00 2001
+From a96c23b0029909f63986604cbe9c44f3f83272cf Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 18:00:00 +0900
-Subject: [PATCH 6/8] ata: libata-scsi: keep DID_TIME_OUT when generating sense
+Subject: [PATCH] ata: libata-scsi: keep DID_TIME_OUT when generating sense
  data
 
 Since commit 8e59a2a5459f ("ata: libata: Set DID_TIME_OUT for commands
@@ -16,12 +16,19 @@ Build the sense buffer with scsi_set_sense_buffer(), as
 ata_eh_request_sense() and ata_eh_get_ncq_success_sense() do, and set
 only the status byte, so that the host byte EH chose is kept.
 
-On its own this does not change whether the SCSI midlayer retries the
-command or the block status it completes with.  What changes is the
-result printed in the kernel log, and the host_status an SG_IO caller
-sees, for ATA, ATA pass-through and ATAPI commands alike.  For ATAPI,
+On its own this does not change the block status a command completes
+with, nor whether SCSI EH retries it.  What changes is the result
+printed in the kernel log, and the host_status an SG_IO caller sees,
+for ATA, ATA pass-through and ATAPI commands alike.  For ATAPI,
 atapi_qc_complete() now leaves the status byte alone because the host
 byte is set, and the CHECK CONDITION set here stays.
+
+Two callers in the SCSI midlayer and sd look at the host byte of a
+command they sent, and notice this for ATAPI devices only, as libata
+answers INQUIRY and TEST UNIT READY for a disk itself.
+scsi_probe_lun() now sends an INQUIRY that timed out once more, and
+sd_check_events(), which sd_open() calls for a removable device, takes
+the medium as not present when TEST UNIT READY timed out.
 
 A command that libsas hands to EH through sas_ata_task_abort() is also
 still outstanding when EH runs, so EH marks it DID_TIME_OUT too, and it

@@ -14,7 +14,7 @@ for a in $("$root/bin/busybox" --list); do
 done
 
 # mdadm, dmsetup and mkfs.btrfs are dynamically linked; bring their libraries along
-for b in "$(command -v mdadm)" "$(command -v dmsetup)" "$(command -v mkfs.btrfs)" "$(command -v mkfs.nilfs2)" "$(command -v sg_raw)"; do
+for b in "$(command -v mdadm)" "$(command -v dmsetup)" "$(command -v mkfs.btrfs)" "$(command -v mkfs.nilfs2)" "$(command -v sg_raw)" "$(PATH=$PATH:/usr/sbin:/sbin command -v blkdiscard)"; do
 	cp "$b" "$root/sbin/"
 	ldd "$b" | awk '/=>/ {print $3} /ld-linux/ {print $1}' | while read -r lib; do
 		[ -f "$lib" ] || continue

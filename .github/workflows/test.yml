@@ -26,7 +26,7 @@ jobs:
   qemu:
     if: github.event_name != 'workflow_dispatch' || inputs.jobs != 'static'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +50,7 @@ jobs:
               passthru-timeout-ata: SG_IO host_status says timeout
               passthru-timeout-atapi: SG_IO host_status says timeout
               libata-race: a write the drive completed succeeds
+              passthru-race-ata: a read the drive completed succeeds
           # SCSI and NVMe each left out: their mark has to go missing
           - name: without-scsi-timeout
             patches: '000[1345678]-*'
@@ -82,6 +83,16 @@ jobs:
             patches: '000[1234568]-*'
             expect_fail: |
               libata-race: a write the drive completed succeeds
+              passthru-race-ata: a read the drive completed succeeds
+          # the first form of the libata fix, which passed every command
+          # that had no active qc: one that was never sent succeeds
+          - name: with-first-libata-race
+            patches: '000[1234568]-*'
+            extra: ../ci/controls/libata-eh-every-command-without-a-qc.patch
+            expect_fail: |
+              libata-deferred-write: a command that was never sent fails
+              libata-deferred-discard: a command that was never sent fails
+              passthru-race-atapi: fails, as it always did
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -118,6 +129,7 @@ jobs:
           cd linux
           [ -n "${{ matrix.patches }}" ] || exit 0
           set -- ../patches/${{ matrix.patches }}.patch
+          set -- "$@" ${{ matrix.extra }}
           git -c user.name=ci -c user.email=ci@localhost am -q "$@"
           git log --oneline -n $#
 
@@ -153,8 +165,8 @@ jobs:
 
   static:
     # W=123 with gcc and clang, sparse, smatch and checkpatch over each
-    # step of the series; only on request, as it builds the md objects
-    # many times over
+    # patch that is to be sent; only on request, as it builds the
+    # objects many times over
     if: github.event_name == 'workflow_dispatch' && inputs.jobs != 'qemu'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -196,12 +208,17 @@ jobs:
       - name: Apply patches
         run: |
           cd linux
-          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
+          # only what is to be sent
+          set -- $(ls ../patches/*.patch | grep -v -- -TEST-ONLY-)
+          git -c user.name=ci -c user.email=ci@localhost am -q "$@"
+          echo "sent=$#" >> "$GITHUB_ENV"
+          # the commit a message refers to, which checkpatch looks up
+          git fetch -q --depth 1 https://github.com/torvalds/linux.git 8e59a2a5459fd9840dbe2cbde85fe154b11e1727
 
       - name: Static checks
         run: |
           cd linux
-          sh ../ci/static-check.sh "$(ls ../patches/*.patch | wc -l)"
+          sh ../ci/static-check.sh "$sent"
 
       - uses: actions/upload-artifact@v4
         if: always()
