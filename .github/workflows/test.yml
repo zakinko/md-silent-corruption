@@ -39,7 +39,7 @@ jobs:
           git fetch -q --depth 1 origin "$(cat ../ci/BASE)"
           git checkout -q FETCH_HEAD
 
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         if: matrix.what != 'compile'
         with:
           path: ~/.cache/ccache
@@ -89,6 +89,14 @@ jobs:
             make -s CC="ccache gcc" M="$(realpath $d)" W=1
             find $d -type f ! -name '*.ko' -delete
           done
+
+      # saved here, as a failing test would lose it
+      - uses: actions/cache/save@v4
+        if: matrix.what != 'compile'
+        continue-on-error: true
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.what }}-${{ hashFiles('ci/BASE', 'ci/*.config') }}
 
       - name: Run in QEMU
         if: matrix.what != 'compile'
