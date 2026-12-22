@@ -21,8 +21,9 @@ jobs:
         run: |
           git clone -q https://github.com/md-raid-utilities/mdadm.git base
           git -C base checkout -q 58489627
-          cp -a base fix
-          cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch && git log --oneline -2
+          cp -a base fix; cp -a base fixonly
+          git -C fixonly -c user.name=t -c user.email=t@t am -q ../ci/patches/0002-*.patch
+          cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/0002-*.patch ../ci/patches/0001-*.patch && git log --oneline -3
       - name: checkpatch
         run: |
           u=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts
@@ -35,10 +36,10 @@ jobs:
             wc -l sc-$t.txt
           done
           echo "== new"; comm -13 sc-base.txt sc-fix.txt
-          echo "== tests/19mdcheck-speed"; shellcheck -s bash -S warning -e SC2154,SC2034 fix/tests/19mdcheck-speed || true
+          echo "== tests"; shellcheck -s bash -S warning -e SC2154,SC2034 fix/tests/19mdcheck-speed fix/tests/19mdcheck-noduration || true
       - name: build
         run: |
-          for t in base fix; do make -C $t -j4 BINDIR=/usr/sbin MISCDIR=/usr/libexec/mdadm all all-misc all-systemd; done
+          for t in base fix fixonly; do make -C $t -j4 BINDIR=/usr/sbin MISCDIR=/usr/libexec/mdadm all all-misc all-systemd; done
           grep -n MDADM_CHECK fix/systemd/mdcheck_continue.service
           systemd-analyze verify fix/systemd/mdcheck_continue.service 2>&1 || true
       - name: test-19mdcheck-speed
@@ -50,9 +51,9 @@ jobs:
           sudo mkdir -p /mnt/t
           cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
           set +e
-          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=19mdcheck-speed --save-logs --logdir=/mnt/t/logs; rc=$?
+          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=19mdcheck-speed,19mdcheck-noduration --save-logs --logdir=/mnt/t/logs; rc=$?
           sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -60 "$1"' _ {} \; 2>/dev/null
-          grep -q SKIPPING /mnt/t/logs/19mdcheck-speed.log 2>/dev/null && { echo skipped; exit 1; }
+          grep -q SKIPPING /mnt/t/logs/19mdcheck-*.log 2>/dev/null && { echo skipped; exit 1; }
           exit $rc
       - name: test-19mdcheck-speed (installed suite)
         if: always()
@@ -61,9 +62,9 @@ jobs:
           ls -l /usr/lib*/mdadm/testsuite/mdcheck /usr/libexec/mdadm/testsuite/mdcheck 2>/dev/null || true
           sudo mkdir -p /var/lib/mdcheck && echo keep | sudo tee /var/lib/mdcheck/sentinel
           set +e
-          sudo mdadm-testsuite --first-free-loop --tests=19mdcheck-speed --save-logs --logdir=/mnt/t/logs2; rc=$?
+          sudo mdadm-testsuite --first-free-loop --tests=19mdcheck-speed,19mdcheck-noduration --save-logs --logdir=/mnt/t/logs2; rc=$?
           sudo find /mnt/t/logs2 -type f -exec sh -c 'echo "--- $1"; tail -60 "$1"' _ {} \; 2>/dev/null
-          grep -q SKIPPING /mnt/t/logs2/19mdcheck-speed.log 2>/dev/null && { echo skipped; exit 1; }
+          grep -q SKIPPING /mnt/t/logs2/19mdcheck-*.log 2>/dev/null && { echo skipped; exit 1; }
           sudo ls -la /var/lib/mdcheck
           [ "$(sudo cat /var/lib/mdcheck/sentinel)" = keep ] || { echo "state dir not restored"; exit 1; }
           exit $rc
@@ -75,7 +76,7 @@ jobs:
           l0=$(sudo losetup -f --show /mnt/t/d0); l1=$(sudo losetup -f --show /mnt/t/d1)
           sudo mdadm -CR /dev/md9 -l1 -n2 --assume-clean -e1.2 $l0 $l1
           echo 1000 | sudo tee /sys/block/md9/md/sync_speed_max >/dev/null
-          for t in base fix; do
+          for t in base fixonly fix; do
             sudo rm -rf /var/lib/mdcheck
             sudo env INVOCATION_ID=t $t/misc/mdcheck; echo "$t rc=$?"
             echo "$t: sync_action after mdcheck returned: $(cat /sys/block/md9/md/sync_action)"
@@ -83,3 +84,19 @@ jobs:
             echo idle | sudo tee /sys/block/md9/md/sync_action >/dev/null
           done
           sudo mdadm -S /dev/md9
+      - name: 19mdcheck-noduration with only the fix
+        if: always()
+        run: |
+          cd fixonly && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
+          set +e
+          sudo env PATH=$PWD/../inst/usr/sbin:$PATH ./test --first-free-loop --tests=19mdcheck-noduration --save-logs --logdir=/mnt/t/logs3; rc=$?
+          sudo find /mnt/t/logs3 -type f -exec sh -c 'echo "--- $1"; tail -40 "$1"' _ {} \; 2>/dev/null
+          grep -q SKIPPING /mnt/t/logs3/*.log 2>/dev/null && { echo skipped; exit 1; }
+          exit $rc
+      - name: 19mdcheck-noduration against the unfixed mdcheck (expected to fail)
+        if: always()
+        run: |
+          cp fixonly/tests/19mdcheck-noduration base/tests/
+          cd base && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
+          sudo env PATH=$PWD/../inst/usr/sbin:$PATH ./test --first-free-loop --tests=19mdcheck-noduration --save-logs --logdir=/mnt/t/logs4 && { echo "passed on the unfixed tree"; exit 1; }
+          sudo grep -h "ERROR" /mnt/t/logs4/*.log | head -3

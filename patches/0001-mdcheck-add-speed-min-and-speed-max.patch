@@ -1,4 +1,4 @@
-From 8945c1c0d5ce68fb0b109eb92b6a4c5dc397824c Mon Sep 17 00:00:00 2001
+From 205b8c69760837a2a860ff7f6b3a7b5f7594b7de Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:24:32 +0900
 Subject: [PATCH] mdcheck: add --speed-min and --speed-max
@@ -55,7 +55,7 @@ index df6ca60b..93d97060 100644
  
  uninstall: uninstall-udev
 diff --git a/misc/mdcheck.in b/misc/mdcheck.in
-index b65b89aa..6fbc0d67 100644
+index b65b89aa..b8480703 100644
 --- a/misc/mdcheck.in
 +++ b/misc/mdcheck.in
 @@ -63,6 +63,18 @@ Options:
@@ -71,9 +71,9 @@ index b65b89aa..6fbc0d67 100644
 +			no effect.  The limits also apply to a resync or
 +			recovery that starts on the array before mdcheck
 +			next looks (at most 220 seconds), after which they
-+			are put back.  Without --duration, mdcheck pauses
-+			the checks as soon as it has started them, so the
-+			limits are put back straight away.
++			are put back.  If mdcheck exits leaving checks
++			running, their limits stay until the next mdcheck
++			run puts them back.
  
  Arrays are identified by UUID, and the 'sync_completed' value is stored
  in /var/lib/mdcheck/MD_UUID_<UUID>. When mdcheck has finished checking an
