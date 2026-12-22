@@ -1,4 +1,4 @@
-From 325dda4aaf82872aa5c2d8794f7ec5fe46c77428 Mon Sep 17 00:00:00 2001
+From 432e944f91c148576f16c839da4341499fad219d Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 00:19:22 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -25,13 +25,13 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Incremental.c       |   50 +-
  config.c            |    7 +-
  man/mdadm.8.in      |   22 +-
- man/mdadm.conf.5.in |  205 ++++
+ man/mdadm.conf.5.in |  207 ++++
  mdadm.c             |   10 +-
- mdadm.h             |   15 +
- mdmonitor.c         |   32 +-
- sysfs.c             | 2240 +++++++++++++++++++++++++++++++++++++++++++
+ mdadm.h             |   16 +
+ mdmonitor.c         |   41 +-
+ sysfs.c             | 2253 +++++++++++++++++++++++++++++++++++++++++++
  tests/06cache       |  252 +++++
- 10 files changed, 2833 insertions(+), 6 deletions(-)
+ 10 files changed, 2858 insertions(+), 6 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -254,10 +254,10 @@ index 7b9b87c7..3d4938ac 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..d4a79a69 100644
+index a5b3f323..b8a374ae 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -589,6 +589,211 @@ when the array was created. It will be ignored if
+@@ -589,6 +589,213 @@ when the array was created. It will be ignored if
  is not empty.
  .RE
  
@@ -360,15 +360,17 @@ index a5b3f323..d4a79a69 100644
 +.I cache_type
 +disagree, and writes the value of the line to a disk where either
 +differs from it, one disk of an array a pass, so that a disk that drops
-+out of the revalidation is seen before the next is written.  While the
++out of the revalidation is seen before the next is written;
++.B \-\-oneshot
++makes passes a second apart until every disk has had its turn.  While the
 +array, or another array on the same disk, has no redundancy left, the
 +monitor does not write to the members it already had, as a write that
 +makes a disk drop out would then stop the array; it measures that again
 +just before each write, and reports a disk it leaves with the wrong
 +setting at most once a day.  A member that joins, such as a spare taking
 +a failed disk's place, is set all the same, unless the disk was already
-+in another array on it that has none.  A RAID1 has redundancy while two members are in sync, however
-+many slots it has; a RAID4 or RAID5 has none once a member is missing,
++in another array on it that has none.  A RAID1 has redundancy while two
++members are in sync, however many slots it has; a RAID4 or RAID5 has none once a member is missing,
 +a RAID6 once two are, and a RAID10 once a member is missing or when it
 +keeps one copy.  An array also has none while it resyncs, recovers or
 +reshapes, and from an unclean shutdown until its resync is done, also
@@ -491,10 +493,10 @@ index 749dd9b9..a95dfa74 100644
  	case BUILD:
  		if (c.delay == 0)
 diff --git a/mdadm.h b/mdadm.h
-index baffb2bf..16b32b3b 100644
+index baffb2bf..056168e8 100644
 --- a/mdadm.h
 +++ b/mdadm.h
-@@ -1427,6 +1427,21 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
+@@ -1427,6 +1427,22 @@ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
  
  extern void sysfs_rules_apply(char *devnm, struct mdinfo *dev, const struct supertype *st);
  extern void sysfsline(char *line);
@@ -512,12 +514,13 @@ index baffb2bf..16b32b3b 100644
 +				const char *msg);
 +extern void cache_rules_report(cache_report_fn fn, int oneshot);
 +extern void cache_rules_monitor_pass(void);
++extern int cache_rules_waiting(void);
 +extern void cache_rules_monitor(const char *devname, char *devnm);
  
  #if __GNUC__ < 3
  struct stat64;
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a709862..e3d228a0 100644
+index 4a709862..ee0e8750 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -85,6 +85,8 @@ enum event {
@@ -582,7 +585,23 @@ index 4a709862..e3d228a0 100644
  		/* now check if there are any new devices found in mdstat */
  		if (c->scan)
  			new_found = add_new_arrays(mdstat, &statelist);
-@@ -612,6 +630,7 @@ static bool is_email_event(const enum event event_enum)
+@@ -331,6 +349,15 @@ int Monitor(struct mddev_dev *devlist,
+ 		if (share && anydegraded)
+ 			try_spare_migration(statelist);
+ 		if (!new_found) {
++			/*
++			 * A disk held for its turn gets another pass, after
++			 * the one written has had a moment to revalidate.
++			 */
++			if (oneshot && cache_rules_waiting()) {
++				sleep(1);
++				info.test = 0;
++				continue;
++			}
+ 			if (oneshot)
+ 				break;
+ 			if (!anyredundant) {
+@@ -612,6 +639,7 @@ static bool is_email_event(const enum event event_enum)
  	EVENT_FAIL_SPARE,
  	EVENT_DEGRADED_ARRAY,
  	EVENT_SPARES_MISSING,
@@ -590,7 +609,7 @@ index 4a709862..e3d228a0 100644
  	EVENT_TEST_MESSAGE
  	};
  	unsigned int i;
-@@ -749,6 +768,17 @@ static void alert(const enum event event_enum, const char *description, const ui
+@@ -749,6 +777,17 @@ static void alert(const enum event event_enum, const char *description, const ui
  		log_event_to_syslog(&data);
  }
  
@@ -609,7 +628,7 @@ index 4a709862..e3d228a0 100644
  		       int increments, char *prefer)
  {
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..4855df31 100644
+index eaf956ee..60591e93 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,9 +27,13 @@
@@ -626,7 +645,7 @@ index eaf956ee..4855df31 100644
  #include <limits.h>
  
  #define MAX_SYSFS_PATH_LEN	120
-@@ -1427,3 +1431,2239 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
+@@ -1427,3 +1431,2252 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
  		return true;
  	return false;
  }
@@ -2729,6 +2748,8 @@ index eaf956ee..4855df31 100644
 + * of what is gone, and take the time.  Nothing is sent for
 + * CACHE_RESUME_SECS after a resume.
 + */
++static int cache_waiting;
++
 +void cache_rules_monitor_pass(void)
 +{
 +	if (!cache_rules)
@@ -2739,6 +2760,16 @@ index eaf956ee..4855df31 100644
 +	cache_notes_prune();
 +	cache_pass_resuming = cache_resuming();
 +	cache_disks_seen();
++	cache_waiting = 0;
++}
++
++/*
++ * Whether a disk was held for its turn in this pass, so that --oneshot
++ * makes another pass rather than leave it for the next run.
++ */
++int cache_rules_waiting(void)
++{
++	return cache_waiting;
 +}
 +
 +/*
@@ -2856,6 +2887,7 @@ index eaf956ee..4855df31 100644
 +	if (any_on)
 +		cache_hole(sra, &own);
 +	/* A disk that waited for its turn keeps the check going. */
++	cache_waiting |= waiting;
 +	if (check && !waiting) {
 +		/* Looked up again: notes may have come and gone above. */
 +		full = cache_note(key);

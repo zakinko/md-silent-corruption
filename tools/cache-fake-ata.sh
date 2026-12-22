@@ -16,8 +16,8 @@ cleanup() {
 	mpid=
 	echo $speed > /proc/sys/dev/raid/speed_limit_max
 	echo 0 > /sys/module/scsi_debug/parameters/wp 2>/dev/null
-	for m in /dev/md/vol /dev/md/imsm /dev/md10 /dev/md9 /dev/md127 /dev/md126; do
-		$mdadm -S $m 2>/dev/null
+	for md in /dev/md/vol /dev/md/imsm /dev/md10 /dev/md9 /dev/md127 /dev/md126; do
+		$mdadm -S $md 2>/dev/null
 	done
 	udevadm settle
 }
@@ -251,7 +251,7 @@ if sec held; then
 	# the warning for a disk left for want of redundancy, once a day
 	lost 5 3 /dev/$a /dev/$b /dev/$c -- $c
 	advance 600
-	[ "$(grep -c 'no redundancy left' $w/err)" = 1 ] ||
+	[ "$(grep -c "of $a is not set.*no redundancy left" $w/err)" = 1 ] ||
 		fail "the warning is not once a day"
 fi
 
@@ -336,8 +336,10 @@ if sec container; then
 	for x in $a $b; do $mdadm --zero-superblock /dev/$x 2>/dev/null; wipefs -qa /dev/$x; done
 	$mdadm -CR /dev/md/imsm -e imsm -n2 /dev/$a /dev/$b ||
 		fail "imsm container"
+	# mdadm starts mdmon from BINDIR, where this build is not installed
+	$(dirname $mdadm)/mdmon /dev/md/imsm || fail "mdmon"
 	$mdadm -CR /dev/md/vol -l1 -n2 --assume-clean /dev/$a /dev/$b ||
-		fail "imsm volume"
+		[ -e /dev/md/vol ] || fail "imsm volume"
 	udevadm settle
 	uuid=$($mdadm -D --export /dev/md/vol | sed -n 's/^MD_UUID=//p')
 	echo "CACHE uuid=$uuid write-cache=off" > $w/c
@@ -510,11 +512,11 @@ if sec turn; then
 	advance 600
 	[ "$(ct $a)" = "write through" ] && [ "$(ct $b)" = "write through" ] ||
 		fail "not both written: $(ct $a), $(ct $b)"
-	t=$(grep '^w ' $w/log | awk '{print $3}' | sort -n)
-	set -- $t
-	[ $# = 2 ] || fail "$# writes"
-	awk -v x=$1 -v y=$2 'BEGIN { exit !(y - x >= 0.8) }' ||
-		fail "both written in one pass ($1, $2)"
+	# the shim logs the commands sent to $a only: the next pass asks
+	# $a again before the second write, the same pass does not
+	[ "$(grep -c '^w ' $w/log)" = 2 ] || fail "$(grep -c '^w ' $w/log) writes"
+	awk '/^w /{ if (w) exit !(asked); w = 1; asked = 0; next } /^1a/{ asked = 1 }' $w/log ||
+		fail "both written in one pass: $(tr '\n' ' ' < $w/log)"
 fi
 
 if sec ctime; then

@@ -125,7 +125,7 @@ jobs:
             fi
             sudo rmmod scsi_debug 2>/dev/null || true
           }
-          m faulty badblock 's/return strstr(state, "faulty") && !strstr(state, "in_sync");/return strstr(state, "faulty") != NULL;/' 's/ \&\& known \&\& !insync;/ \&\& known;/'
+          m faulty badblock 's/return strstr(state, "faulty") && !strstr(state, "in_sync");/return strstr(state, "faulty") != NULL;/' 's/ \&\& known \&\& !insync;/ \&\& known \&\& (!insync || 1);/'
           m turn turn 's/turn ? CACHE_HOLD_TURN ://'
           m held raid5lost 's/cache_note_daily("held", d->sys_name, \&own))/0)/'
           m probe probe 's/if (cn->tries >= CACHE_TRIES \&\& now < cn->next_try) {/if (0) {/'
