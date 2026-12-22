@@ -72,5 +72,14 @@ int main(void)
 		expect("smart_raw attr 5", (int)smart_raw(d, SMART_ID_REALLOCATED), 37);
 		expect("smart_raw absent 197", smart_raw(d, SMART_ID_PENDING) == ULLONG_MAX, 1);
 	}
+	{
+		unsigned char f[RPL_SENSE_LEN] = { 0x70, 0, 0x06 };
+		unsigned char d[RPL_SENSE_LEN] = { 0x72, 0x06 };
+		unsigned char n[RPL_SENSE_LEN] = { 0 };
+
+		expect("sense key fixed unit attention", sense_key(f), 6);
+		expect("sense key desc unit attention", sense_key(d), 6);
+		expect("sense key without sense", sense_key(n), 0);
+	}
 	return fails != 0;
 }
