@@ -1,4 +1,4 @@
-From 10560e7372edc9cbf64bdce963c33c886070826a Mon Sep 17 00:00:00 2001
+From 65be676c8e105cf33a09e02f49894c2f616b0949 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 05:19:06 +0900
 Subject: [PATCH] md: fix NULL pointer dereference in md_check_no_bitmap()
@@ -26,22 +26,14 @@ Fixes: 36d091f4759d ("md: protect ->pers changes with mddev->lock")
 Cc: stable@vger.kernel.org
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- drivers/md/md.c | 4 +++-
- 1 file changed, 3 insertions(+), 1 deletion(-)
+ drivers/md/md.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/drivers/md/md.c b/drivers/md/md.c
-index 05d0890fc1f4..d9db39f24040 100644
+index 05d0890fc1f4..8f782603dc50 100644
 --- a/drivers/md/md.c
 +++ b/drivers/md/md.c
-@@ -1358,13 +1358,15 @@ struct super_type  {
-  * support bitmaps. It prints an error message and returns non-zero if mddev
-  * has a bitmap. Otherwise, it returns 0.
-  *
-+ * While an array is being assembled, mddev->pers is only set after the run
-+ * method has succeeded, so the name has to come from mddev->clevel.
-  */
- int md_check_no_bitmap(struct mddev *mddev)
- {
+@@ -1364,7 +1364,7 @@ int md_check_no_bitmap(struct mddev *mddev)
  	if (!mddev->bitmap_info.file && !mddev->bitmap_info.offset)
  		return 0;
  	pr_warn("%s: bitmaps are not supported for %s\n",
@@ -50,6 +42,3 @@ index 05d0890fc1f4..d9db39f24040 100644
  	return 1;
  }
  EXPORT_SYMBOL(md_check_no_bitmap);
--- 
-2.54.0 (Apple Git-157)
-

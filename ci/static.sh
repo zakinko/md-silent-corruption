@@ -4,7 +4,8 @@
 set -u
 objs="drivers/md/md.o drivers/md/raid0.o drivers/md/md-linear.o"
 rc=0; t=$(mktemp -d); new=$(git rev-parse HEAD)
-git format-patch -1 --stdout | perl scripts/checkpatch.pl --strict - || rc=1
+# the clone is shallow and does not have the commit of the Fixes tag
+git format-patch -1 --stdout | perl scripts/checkpatch.pl --strict --ignore UNKNOWN_COMMIT_ID - || rc=1
 for cc in gcc clang; do
 	L=; [ $cc = clang ] && L=LLVM=1
 	make -s mrproper; make -s $L defconfig
