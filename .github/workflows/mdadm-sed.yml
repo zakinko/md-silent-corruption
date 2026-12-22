@@ -78,7 +78,8 @@ jobs:
             cd ..
             ! grep -nE 'unable to open|undefined identifier' s-$t.raw || { echo "$t: sparse could not read all of it"; bad=1; }
             for k in s c; do
-              grep -E '^[^ ]+\.[ch]:[0-9]+:[0-9]+:' $k-$t.raw | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > $k-$t.txt || true
+              # what sparse makes of the C library's own headers is not ours
+              grep -E '^[^ ]+\.[ch]:[0-9]+:[0-9]+:' $k-$t.raw | grep -v '^/usr/include/' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > $k-$t.txt || true
               echo "$k $t: $(wc -l < $k-$t.txt) distinct"
               comm -13 $k-base.txt $k-$t.txt > new.txt
               [ ! -s new.txt ] || { echo "$k $t: not in base:"; cat new.txt; bad=1; }
@@ -130,6 +131,7 @@ jobs:
               sudo grep -q SKIPPING logs/$1/$l.log && { echo "$1 $l was skipped"; bad=1; }
               sudo grep -q 'ERROR:' logs/$1/$l.log && { echo "--- $1 $l"; sudo tail -120 logs/$1/$l.log; bad=1; }
             done
+            return 0
           }
           t t1 00confnames,02r1add
           t t2 06sed-key,00confnames

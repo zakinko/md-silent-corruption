@@ -1,6 +1,6 @@
-From bc2785c51dcd8caaecccc54f666d002dfa7f7f90 Mon Sep 17 00:00:00 2001
+From 6ac9cf6473d4e3d3696f0ffd1106146203d07fb4 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 21:19:14 +0900
+Date: Tue, 22 Dec 2026 21:30:54 +0900
 Subject: [PATCH 4/5] mdadm: set up self-encrypting members in create and add
 
 Give each member of an array with a SED line a locking range from its data
@@ -26,8 +26,8 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h             |   7 +
  sed.c               | 715 +++++++++++++++++++++++++++++++++++++++++++-
  tests/06sed-create  | 353 ++++++++++++++++++++++
- tests/06sed-monitor | 139 +++++++++
- 8 files changed, 1374 insertions(+), 6 deletions(-)
+ tests/06sed-monitor | 138 +++++++++
+ 8 files changed, 1373 insertions(+), 6 deletions(-)
  create mode 100644 tests/06sed-create
  create mode 100644 tests/06sed-monitor
 
@@ -341,7 +341,7 @@ index 17178f7f..09f79c1f 100644
  #if __GNUC__ < 3
  struct stat64;
 diff --git a/sed.c b/sed.c
-index a0f61c52..4c6ce6ae 100644
+index 614ad64b..36af6fc0 100644
 --- a/sed.c
 +++ b/sed.c
 @@ -70,9 +70,37 @@ struct sed_rule {
@@ -414,7 +414,7 @@ index a0f61c52..4c6ce6ae 100644
  	sed_keep_keys = false;
  }
  
-@@ -1253,6 +1290,357 @@ out:
+@@ -1254,6 +1291,357 @@ out:
  #define SED_CAN_PROVISION 1
  #endif
  
@@ -772,7 +772,7 @@ index a0f61c52..4c6ce6ae 100644
  enum sed_state { SED_ST_ON, SED_ST_OFF, SED_ST_NO_OPAL, SED_ST_UNKNOWN };
  
  /*
-@@ -1393,6 +1781,61 @@ static int sed_pass_no_opal(const struct mdinfo *info, char *devname)
+@@ -1394,6 +1782,61 @@ static int sed_pass_no_opal(const struct mdinfo *info, char *devname)
  	return -1;
  }
  
@@ -834,7 +834,7 @@ index a0f61c52..4c6ce6ae 100644
  /*
   * The PIN of the member's drive in @key: from the array's SED line and
   * what the drive reports.
-@@ -1525,6 +1968,265 @@ out:
+@@ -1526,6 +1969,265 @@ out:
  	return rv;
  }
  
@@ -1100,7 +1100,7 @@ index a0f61c52..4c6ce6ae 100644
  /**
   * sed_readd_member() - unlock a member returning to its array.
   * @devname: the member device.
-@@ -1743,7 +2445,16 @@ void sed_end(void)
+@@ -1744,7 +2446,16 @@ void sed_end(void)
  {
  	struct sed_refused *f;
  	struct sed_rule *r;
@@ -1119,7 +1119,7 @@ index a0f61c52..4c6ce6ae 100644
  		r->cached = false;
 diff --git a/tests/06sed-create b/tests/06sed-create
 new file mode 100644
-index 00000000..ea6d4368
+index 00000000..0fed84ac
 --- /dev/null
 +++ b/tests/06sed-create
 @@ -0,0 +1,353 @@
@@ -1154,7 +1154,7 @@ index 00000000..ea6d4368
 +}
 +# the ops sent to a drive, in order, from the first that sets it up
 +ops() {
-+	sed -n "s|^$1 \([a-z-]*\).*|\1|p" $log | grep -v 'get-' | tr '\n' ' '
++	sed -n "s|^$1 \([a-z-]*\).*|\1|p" $log | grep -v 'get-\|enotty' | tr '\n' ' '
 +}
 +did() {
 +	[ "$(ops $1)" = "$2" ] || { cat $log; die "$1 was sent '$(ops $1)', not '$2'"; }
@@ -1478,10 +1478,10 @@ index 00000000..ea6d4368
 +exit 0
 diff --git a/tests/06sed-monitor b/tests/06sed-monitor
 new file mode 100644
-index 00000000..afb9297b
+index 00000000..1de329e7
 --- /dev/null
 +++ b/tests/06sed-monitor
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,138 @@
 +# SED line: spares --monitor moves between the arrays of a spare-group.
 +
 +. tests/env-sed
@@ -1507,9 +1507,22 @@ index 00000000..afb9297b
 +where() {
 +	ls -di /sys/block/md*/md/dev-$(basename $dev2)
 +}
-+once() {
-+	LD_PRELOAD=$shim $mdadm --monitor --oneshot --config=$conf \
-+		/dev/md/seda /dev/md/sedb 2>&1 | tee $targetdir/stderr
++# run a monitor for a few times round; --oneshot moves no spares
++start() {
++	LD_PRELOAD=$shim $mdadm --monitor --delay=1 --config=$conf \
++		"${@:-/dev/md/seda}" /dev/md/sedb 2> $targetdir/stderr &
++	pid=$!
++	sleep 5
++	kill -0 $pid || { cat $targetdir/stderr; die "the monitor ended"; }
++}
++finish() {
++	kill $pid
++	wait $pid || true
++	cat $targetdir/stderr
++}
++watch() {
++	start "$@"
++	finish
 +}
 +# the spare is where it was, and was not taken out in between
 +stayed() {
@@ -1525,66 +1538,53 @@ index 00000000..afb9297b
 +
 +# 1. without a SED line nothing is asked of the drive
 +setup ""
-+SED_SHIM_FLAGS=$on once
++SED_SHIM_FLAGS=$on watch
 +moved
 +[ ! -s $log ] || { cat $log; die "a sed-opal ioctl without a SED line"; }
 +# Locking off, and no SED line for either array
 +setup "SED name=/dev/md/other keyfile=$key"
-+once
++watch
 +moved
 +reject "key="
 +
 +# 2. Locking on: to an array without a SED line, or with another key, not
 +setup "$a"
-+SED_SHIM_FLAGS=$on once
++SED_SHIM_FLAGS=$on watch
 +stayed
 +said "stays in its array and is not moved to .*no SED line names that array"
 +reject "key="
 +setup "$a" "SED name=/dev/md/sedb keyfile=$key2"
-+SED_SHIM_FLAGS=$on once
++SED_SHIM_FLAGS=$on watch
 +stayed
 +said "stays in its array and is not moved to .*the two arrays have different keys"
 +reject "key="
 +# ... nor from an array whose key is not known
 +setup "$b"
-+SED_SHIM_FLAGS=$on once
++SED_SHIM_FLAGS=$on watch
 +stayed
 +said "stays in its array and is not moved to .*no SED line names the array it is in"
 +# a disk without Opal to an array with a SED line
 +setup "$b"
-+SED_SHIM_NOOPAL=1 once
++SED_SHIM_NOOPAL=1 watch
 +stayed
 +said "stays in its array and is not moved to .*it has no Opal locking"
 +
 +# 3. the same key: moved, and its range set where the new array has its data
 +setup "$a" "$b"
-+SED_SHIM_FLAGS=$on once
++SED_SHIM_FLAGS=$on watch
 +moved
 +grep -q " lr-setup lr=1 .* key=$(pin_of $dev2)" $log || { cat $log; die "range not set up"; }
 +reject "take-ownership"
 +# Locking off to an array with a SED line: set up like a new device
 +setup "$b"
-+once
++watch
 +moved
 +grep -q " take-ownership key=$(pin_of $dev2)" $log || { cat $log; die "drive not taken over"; }
 +
 +# 4. a monitor that goes on running does not take the spare out over and
 +#    over, and says why once
-+watch() {
-+	LD_PRELOAD=$shim $mdadm --monitor --delay=1 --config=$conf \
-+		/dev/md/seda /dev/md/sedb 2> $targetdir/stderr &
-+	pid=$!
-+	sleep 8
-+	kill -0 $pid || die "the monitor ended"
-+}
-+endwatch() {
-+	kill $pid
-+	wait $pid || true
-+	cat $targetdir/stderr
-+}
 +setup "$a"
 +SED_SHIM_FLAGS=$on watch
-+endwatch
 +stayed
 +[ "$(grep -c 'stays in its array' $targetdir/stderr)" = 1 ] || die "not said once"
 +[ "$(grep -c get-status $log)" = 1 ] || { cat $log; die "asked the drive again"; }
@@ -1592,10 +1592,10 @@ index 00000000..afb9297b
 +# one operation held is not held after it: the lock, and that the key
 +# command failed
 +setup "$a" "$b"
-+SED_SHIM_FLAGS=$on SED_SHIM_FAIL=lr-setup watch
++SED_SHIM_FLAGS=$on SED_SHIM_FAIL=lr-setup start
 +flock -n /run/mdadm/sed-$(cat $(diskdir $dev2)/dev).lock true ||
 +	die "the monitor still holds the lock on $dev2"
-+endwatch
++finish
 +said "set up locking range failed on"
 +[ "$(where | grep -c "/$seda/")" = 1 ] || { where; die "$dev2 did not go back"; }
 +# once for the array it was to join and once for its own
@@ -1611,8 +1611,7 @@ index 00000000..afb9297b
 +mdadm -CR /dev/md/sedc -e1.2 -l1 -n2 -x1 --assume-clean --config=$none $dev4 $dev5 $dev6
 +echo "ARRAY /dev/md/sedc spare-group=sed UUID=$($mdadm --detail /dev/md/sedc |
 +	sed -n 's/^ *UUID : //p')" >> $conf
-+LD_PRELOAD=$shim $mdadm --monitor --oneshot --config=$conf \
-+	/dev/md/sedc /dev/md/seda /dev/md/sedb 2>&1 | tee $targetdir/stderr
++watch /dev/md/sedc /dev/md/seda
 +said "exited with status 3"
 +said "its PIN cannot be worked out"
 +grep "^$sedb " /proc/mdstat | grep -q "$(basename $dev2)\[\|$(basename $dev6)\[" ||

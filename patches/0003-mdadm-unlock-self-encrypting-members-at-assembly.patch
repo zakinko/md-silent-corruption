@@ -1,6 +1,6 @@
-From c71e87f09dc3b6c35bd9124771f6a2005ffc54cc Mon Sep 17 00:00:00 2001
+From 7b92a37c04a071a342289a8ba6b3de5050782c38 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Tue, 22 Dec 2026 21:19:14 +0900
+Date: Tue, 22 Dec 2026 21:30:54 +0900
 Subject: [PATCH 3/5] mdadm: unlock self-encrypting members at assembly
 
 Unlock the locking range of a member whose array has a SED line when it is
@@ -25,9 +25,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Manage.c             |  59 +++++
  man/mdadm.conf.5.in  |  71 ++++++
  mdadm.h              |   7 +
- sed.c                | 584 +++++++++++++++++++++++++++++++++++++++++++
+ sed.c                | 585 +++++++++++++++++++++++++++++++++++++++++++
  tests/06sed-assemble | 283 +++++++++++++++++++++
- 7 files changed, 1038 insertions(+)
+ 7 files changed, 1039 insertions(+)
  create mode 100644 tests/06sed-assemble
 
 diff --git a/Assemble.c b/Assemble.c
@@ -292,7 +292,7 @@ index a26ab5c4..17178f7f 100644
  #if __GNUC__ < 3
  struct stat64;
 diff --git a/sed.c b/sed.c
-index b7faf896..a0f61c52 100644
+index b7faf896..614ad64b 100644
 --- a/sed.c
 +++ b/sed.c
 @@ -751,6 +751,160 @@ void sed_forget_keys(void)
@@ -456,7 +456,7 @@ index b7faf896..a0f61c52 100644
  struct sed_where {
  	char disk[64];			/* sysfs directory of the whole disk */
  	unsigned int lr;
-@@ -1026,11 +1180,219 @@ static int sed_derive_pin(const struct sed_where *w, const char *devname,
+@@ -1026,11 +1180,220 @@ static int sed_derive_pin(const struct sed_where *w, const char *devname,
  	return 0;
  }
  
@@ -501,9 +501,10 @@ index b7faf896..a0f61c52 100644
 +static int sed_unlock(int fd, const struct opal_key *key, const char *devname,
 +		      bool assembling, bool record, int *status)
 +{
-+	struct opal_lock_unlock lk = {0};
++	struct opal_lock_unlock lk;
 +	int rv = 0, ret;
 +
++	memset(&lk, 0, sizeof(lk));
 +	*status = 0;
 +	lk.session.who = OPAL_ADMIN1;
 +	lk.session.opal_key = *key;
@@ -676,7 +677,7 @@ index b7faf896..a0f61c52 100644
  /*
   * The PIN of the member's drive in @key: from the array's SED line and
   * what the drive reports.
-@@ -1051,6 +1413,22 @@ static int sed_key_for(struct sed_rule *r, const struct supertype *st, struct md
+@@ -1051,6 +1414,22 @@ static int sed_key_for(struct sed_rule *r, const struct supertype *st, struct md
  	return 0;
  }
  
@@ -699,7 +700,7 @@ index b7faf896..a0f61c52 100644
  /*
   * Load the superblock of the member open on @fd.  @type is the metadata
   * type the caller settled on, or NULL to guess it.
-@@ -1078,6 +1456,166 @@ static int sed_load_member(int fd, struct supertype *type, struct supertype **st
+@@ -1078,6 +1457,166 @@ static int sed_load_member(int fd, struct supertype *type, struct supertype **st
  	return rv;
  }
  
@@ -866,7 +867,7 @@ index b7faf896..a0f61c52 100644
  /* The array --sed-pin was given on the command line, as @info. */
  static int sed_named_array(struct mddev_ident *ident, const struct supertype *st,
  			   struct mdinfo *info)
-@@ -1173,3 +1711,49 @@ out:
+@@ -1173,3 +1712,49 @@ out:
  	close(fd);
  	return rv;
  }
