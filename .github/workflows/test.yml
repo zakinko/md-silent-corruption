@@ -1,93 +1,84 @@
 name: test
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'patches/**'
-      - 'ci/**'
-      - '.github/workflows/test.yml'
-  pull_request:
-    paths:
-      - 'patches/**'
-      - 'ci/**'
-      - '.github/workflows/test.yml'
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: 'all, qemu or static'
+        default: all
 
 concurrency:
-  group: test-${{ github.ref }}
+  group: test-${{ github.ref }}-${{ inputs.jobs }}
   cancel-in-progress: true
 
 jobs:
   qemu:
+    if: inputs.jobs != 'static'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: all-patches
-            patches: '*'
-            expect_fail: ''
-          # without the repair patch, repair copies from the bad first
-          # member; the test has to catch that
-          - name: without-repair-fix
-            patches: '0001-*'
-            expect_fail: four-way-first-bad-repair three-way-first-bad-repair
-    name: ${{ matrix.name }}
+        kind: [plain, debug]
+    name: ${{ matrix.kind }}
     steps:
       - uses: actions/checkout@v4
-
       - name: Install tools
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
             build-essential bc bison flex libelf-dev libssl-dev cpio \
-            busybox-static mdadm dmsetup qemu-system-x86 ccache
-          sudo chmod 666 /dev/kvm || true
-
-      - name: Fetch upstream at the pinned base
+            busybox-static mdadm dmsetup qemu-system-x86
+          sudo chmod 666 /dev/kvm
+      - name: Fetch the base
+        run: sh ci/fetch.sh
+      - name: Build without and with the patch
         run: |
-          base=$(cat ci/BASE)
-          git init -q linux
-          cd linux
-          git remote add origin https://github.com/torvalds/linux.git
-          git fetch -q --depth 1 origin "$base"
-          git checkout -q FETCH_HEAD
-
-      - name: Apply patches
-        run: |
-          cd linux
-          set -- ../patches/${{ matrix.patches }}.patch
-          git -c user.name=ci -c user.email=ci@localhost am -q "$@"
-          git log --oneline -n $#
-
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/ccache
-          key: ccache-${{ matrix.name }}-${{ hashFiles('ci/BASE', 'ci/kernel.config') }}-${{ github.sha }}
-          restore-keys: ccache-${{ matrix.name }}-${{ hashFiles('ci/BASE', 'ci/kernel.config') }}-
-
-      - name: Build kernel
-        run: |
+          sh ci/build-initramfs.sh initramfs.cpio.gz
           cd linux
           make -s defconfig
           make -s kvm_guest.config
-          scripts/kconfig/merge_config.sh -m .config ../ci/kernel.config >/dev/null
+          extra=; [ ${{ matrix.kind }} = plain ] || extra=../ci/debug.config
+          scripts/kconfig/merge_config.sh -m .config ../ci/kernel.config $extra >/dev/null
           make -s olddefconfig
-          make -s -j"$(nproc)" CC="ccache gcc" bzImage
-          ls -l arch/x86/boot/bzImage
-
-      - name: Build initramfs
-        run: sh ci/build-initramfs.sh initramfs.cpio.gz
-
-      - name: Run tests in QEMU
-        env:
-          EXPECT_FAIL: ${{ matrix.expect_fail }}
-        run: sh ci/run-guest.sh linux/arch/x86/boot/bzImage initramfs.cpio.gz guest.log
-
+          for c in $(grep -h '^CONFIG' ../ci/kernel.config $extra); do grep -qx "$c" .config || { echo "not set: $c"; exit 1; }; done
+          make -s -j"$(nproc)" bzImage
+          cp arch/x86/boot/bzImage ../without
+          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
+          make -s -j"$(nproc)" bzImage
+          cp arch/x86/boot/bzImage ../with
+      - name: Without the patch
+        if: matrix.kind == 'plain'
+        run: sh ci/run-guest.sh without initramfs.cpio.gz logs/without without
+      - name: With the patch
+        if: always()
+        run: sh ci/run-guest.sh with initramfs.cpio.gz logs/with with
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: guest-log-${{ matrix.name }}
-          path: guest.log
+          name: logs-${{ matrix.kind }}
+          path: logs/
+
+  static:
+    if: inputs.jobs != 'qemu'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev clang lld llvm
+          # the packaged sparse is too old for this kernel
+          git clone -q https://git.kernel.org/pub/scm/devel/sparse/sparse.git $RUNNER_TEMP/sparse
+          git -C $RUNNER_TEMP/sparse checkout -q 56b9aef7e92602dceb11a8d9e4f17026405edb79
+          make -s -C $RUNNER_TEMP/sparse -j"$(nproc)" sparse >/dev/null
+          echo "$RUNNER_TEMP/sparse" >> "$GITHUB_PATH"
+      - name: Fetch the base
+        run: sh ci/fetch.sh
+      - name: Static checks
+        run: |
+          cd linux
+          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
+          sh ../ci/static.sh
