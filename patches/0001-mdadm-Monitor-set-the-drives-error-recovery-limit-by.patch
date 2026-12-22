@@ -1,75 +1,38 @@
-From f656cc236be0de47456a5b7815eef775c6c18804 Mon Sep 17 00:00:00 2001
+From daa7e33848f11685fa5531bacc41095c9a05b545 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 02:23:55 +0900
 Subject: [PATCH] mdadm: Monitor: set the drives' error recovery limit by array
  state
 
-A drive with a sector it cannot read may retry for a minute or more
-before it reports the error.  While the array has redundancy that is
-wasted time: md would read the sector from another member and write it
-back, but the array stalls in the meantime, and the kernel's 30 second
-command timer usually expires first and resets the link.  The usual
-advice is to set a short limit (smartctl -l scterc,70,70) and keep it.
-Once the array is degraded the same short limit works against the
-user, because there is nothing left to rebuild the sector from and the
-drive's own retries are the last chance to read it.
+A drive may retry an unreadable sector for a minute or more, stalling an
+array that could have read it from another member.  The usual cure is a
+short SCT ERC limit, set once and left.  Once the array is degraded that
+limit is harmful: the drive's own retries are then the last chance to
+read the sector.
 
-Add an ERC line to mdadm.conf.  The monitor sets the "optimal" limit on
-a drive while every array on it has redundancy, and the "degraded" one,
-by default the drive's own, once any of them has none, together with
-the command timer for each state.  The decision is made per drive
-because the limit belongs to the drive, and a drive commonly holds
-members of several arrays through partitions; arrays in /proc/mdstat
-that the monitor does not watch count too, RAID0 or linear never has
-redundancy, and neither has an array whose sync_action is resync,
-recover or reshape, since md cannot trust the parity past the resync
-point.  resync_start says whether a resync is left to do when the array
-is frozen or read-only and sync_action does not.  A mirror with an empty
-slot but two working copies still has redundancy.
+Add an ERC line to mdadm.conf, which makes the monitor set a short limit
+while there is redundancy, and a long one with a longer command timer
+once there is none.  The limit belongs to the drive, which may hold
+members of several arrays, so it is decided per drive over all of them.
 
-ATA drives take the limit from SCT Error Recovery Control, SCSI drives
-from the RECOVERY TIME LIMIT of the Read-Write Error Recovery mode
-page.  The command timer is raised whatever the drive answers but
-lowered only once the drive reads the shorter limit back, and a degraded
-limit left to the drive gets a 180 second timer unless one is given.
-The limit does not survive a power cycle, so a drive is set again every
-ten minutes as well as when its state changes, skipping ATA drives in
-Standby; one that failed is retried after an interval growing to an
-hour.  Each drive is sent one command per pass, waiting as long as its
-command timer, so a drive that is slow to answer delays the others by
-one command at a time.  A monitor that is stopped puts the drives back
-to the degraded setting, and so does one that sees a drive leave every
-array, unless the drive left because it failed.  A drive at the
-degraded setting is read back every ten minutes rather than set again.
---oneshot sets nothing, since it leaves no monitor behind to follow the
-arrays.  A line in error is reported by the monitor and ignored without
-stopping it.  Drives behind USB are left alone.  What the drives refuse
-or fail to take goes out as ErcFailed and ErcWarning events.
-
-The monitor no longer refuses to run with --scan when the config has an
-ERC line but no mail address or program, since setting the limits is
-then the reason it runs.
-
-Setting a drive takes several commands over as many passes.  A drive
-that has been sent one of them is remembered until the job is done, so
-that it is put back when the array changes, the drive leaves it or the
-monitor stops in between.
+Let --scan run with an ERC line but no mail address or program, since
+setting the limits is then the reason the monitor runs.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile            |    2 +-
  config.c            |  173 +++++++-
- erc.c               | 1033 +++++++++++++++++++++++++++++++++++++++++++
+ erc.c               | 1034 +++++++++++++++++++++++++++++++++++++++++++
  man/mdadm.8.in      |   42 +-
- man/mdadm.conf.5.in |  168 +++++++
+ man/mdadm.conf.5.in |  169 +++++++
  mdadm.h             |   75 ++++
- mdmonitor.c         | 1006 ++++++++++++++++++++++++++++++++++++++++-
+ mdmonitor.c         | 1012 +++++++++++++++++++++++++++++++++++++++++-
  mdstat.c            |   19 +-
  mdstat.h            |    1 +
- tests/07monitor-erc |  318 +++++++++++++
+ tests/07monitor-erc |  319 +++++++++++++
  udev.c              |    8 +-
  udev.h              |    2 +-
- 12 files changed, 2828 insertions(+), 19 deletions(-)
+ 12 files changed, 2837 insertions(+), 19 deletions(-)
  create mode 100644 erc.c
  create mode 100644 tests/07monitor-erc
 
@@ -87,7 +50,7 @@ index df6ca60..e149a93 100644
  CHECK_OBJS = restripe.o uuid.o sysfs.o maps.o lib.o xmalloc.o dlink.o
  
 diff --git a/config.c b/config.c
-index 2556ce5..c19bff5 100644
+index 2556ce5..25f23f2 100644
 --- a/config.c
 +++ b/config.c
 @@ -85,7 +85,7 @@ char DefaultAltConfDir[] = CONFFILE2 ".d";
@@ -158,7 +121,7 @@ index 2556ce5..c19bff5 100644
 +	};
 +	bool given[ARRAY_SIZE(words)] = { false };
 +	unsigned int kept;
-+	char *ep;
++	const char *ep;
 +	unsigned int i;
 +	int k;
 +	long v;
@@ -300,10 +263,10 @@ index 2556ce5..c19bff5 100644
  	load_conffile();
 diff --git a/erc.c b/erc.c
 new file mode 100644
-index 0000000..75cd16e
+index 0000000..b0bbd3d
 --- /dev/null
 +++ b/erc.c
-@@ -0,0 +1,1033 @@
+@@ -0,0 +1,1034 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Switch the drive's error recovery time limit with the array's redundancy.
@@ -470,10 +433,11 @@ index 0000000..75cd16e
 +	unsigned char *sense = sensebuf ? sensebuf : own;
 +	struct timespec t0, t1;
 +	sg_io_hdr_t sg;
-+	bool clocked;
 +	int tries;
 +
 +	for (tries = 0; ; tries++) {
++		bool clocked;
++
 +		memset(&sg, 0, sizeof(sg));
 +		sg.interface_id = 'S';
 +		sg.cmd_len = cdb_len;
@@ -1419,10 +1383,10 @@ index 7b9b87c..6b0967a 100644
  the second device is the array that the spare was moved from.
  
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f32..7d4c1a1 100644
+index a5b3f32..2e6e034 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,172 @@ metadata.
+@@ -621,6 +621,173 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -1587,7 +1551,8 @@ index a5b3f32..7d4c1a1 100644
 +.BI optimal\-timeout= seconds
 +The command timer while the array has redundancy.  Defaults to 30 when
 +.B degraded\-timeout
-+is given or is the 180 above, so that the timer is put back.
++is above 0, given or as the 180 above, so that the timer is put back, and
++to 0 otherwise.
 +0 given here leaves the timer alone, at what the degraded state raised it
 +to if it did.
 +.RE
@@ -1595,7 +1560,7 @@ index a5b3f32..7d4c1a1 100644
  .TP
  .B PROBING
  The
-@@ -766,6 +932,8 @@ sync_speed_max=1000000
+@@ -766,6 +933,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -1691,7 +1656,7 @@ index baffb2b..23c2b83 100644
  extern bool conf_get_probing_ddf_extended(void);
  extern bool conf_get_imsm_disable_orom(void);
 diff --git a/mdmonitor.c b/mdmonitor.c
-index 4a70986..adc4584 100644
+index 4a70986..6300972 100644
 --- a/mdmonitor.c
 +++ b/mdmonitor.c
 @@ -28,6 +28,7 @@
@@ -1732,7 +1697,7 @@ index 4a70986..adc4584 100644
  static void wait_for_events(int *delay_for_event, int c_delay);
  static void wait_for_events_mdstat(int *delay_for_event, int c_delay);
  static int write_autorebuild_pid(void);
-+static bool update_erc(struct state *statelist);
++static bool update_erc(const struct state *statelist);
 +static void erc_release(void);
 +static void erc_flush_notes(void);
 +static void erc_stop_handler(int sig);
@@ -1890,7 +1855,7 @@ index 4a70986..adc4584 100644
  		execl(info.alert_cmd, info.alert_cmd, data->event_name, data->dev, data->disc, NULL);
  		exit(2);
  	}
-@@ -749,6 +824,919 @@ static void alert(const enum event event_enum, const char *description, const ui
+@@ -749,6 +824,925 @@ static void alert(const enum event event_enum, const char *description, const ui
  		log_event_to_syslog(&data);
  }
  
@@ -2413,6 +2378,11 @@ index 4a70986..adc4584 100644
 +		if (want == 1 && h > 0 && h < 10 * p->optimal_timeout)
 +			erc_lower_timer(d->disk, p->optimal_timeout);
 +		d->set_ds = d->job.ds;
++	} else if (rv == 1 && want == 2 && d->touched) {
++		/* the array is degraded, and the short limit may still be there */
++		if (!d->refuse_told)
++			erc_note(d, true, "no longer has error recovery control to set; it may still hold a short limit");
++		d->refuse_told = true;
 +	} else if (rv == 1 && !d->unsup_told) {
 +		erc_note(d, false, "has no error recovery control to set");
 +		d->unsup_told = true;
@@ -2485,11 +2455,12 @@ index 4a70986..adc4584 100644
 +			       int rv)
 +{
 +	bool off = rv == 0 && d->zero && erc_job_holds(&d->job, 0) == 1;
-+	char msg[160];
 +
 +	if (erc_try_zero(d, p, rv))
 +		return;
 +	if ((rv == 3 || rv == 4 || off) && !d->refuse_told) {
++		char msg[160];
++
 +		if (off)
 +			snprintf(msg, sizeof(msg),
 +				 "left its arrays and refused an error recovery limit of %u deciseconds; error recovery control is turned off instead",
@@ -2525,11 +2496,11 @@ index 4a70986..adc4584 100644
 + * Return: true if drives are left with commands to send, for a next pass
 + * that does not wait for the delay.
 + */
-+static bool update_erc(struct state *statelist)
++static bool update_erc(const struct state *statelist)
 +{
 +	const struct erc_policy *p = conf_get_erc_policy();
 +	struct mdstat_ent *mdstat, *ent;
-+	struct state *st;
++	const struct state *st;
 +	time_t now = erc_now(), start = now;
 +	bool more = false;
 +	int j, tier;
@@ -2810,7 +2781,7 @@ index 4a70986..adc4584 100644
  static int check_array(struct state *st, struct mdstat_ent *mdstat,
  		       int increments, char *prefer)
  {
-@@ -947,6 +1935,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -947,6 +1941,7 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	st->failed = array.failed_disks;
  	st->utime = array.utime;
  	st->raid = array.raid_disks;
@@ -2818,7 +2789,7 @@ index 4a70986..adc4584 100644
  	st->err = 0;
  	if ((st->active < st->raid) && st->spare == 0)
  		retval = 1;
-@@ -957,7 +1946,8 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+@@ -957,7 +1952,8 @@ static int check_array(struct state *st, struct mdstat_ent *mdstat,
  	return retval;
  
   disappeared:
@@ -2884,10 +2855,10 @@ index 227a68b..fa4e56a 100644
  bool is_mdstat_ent_external(struct mdstat_ent *ent);
 diff --git a/tests/07monitor-erc b/tests/07monitor-erc
 new file mode 100644
-index 0000000..e60e8d2
+index 0000000..1e69e61
 --- /dev/null
 +++ b/tests/07monitor-erc
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,319 @@
 +# The ERC line: the monitor sets the member drives' command timer, and
 +# their recovery limit where the drive has one, according to whether the
 +# array still has redundancy.  scsi_debug gives SCSI disks whose timer can
@@ -2998,7 +2969,8 @@ index 0000000..e60e8d2
 +# which the monitor ignores, has to be as it was when the monitor started.
 +cat > $targetdir/alert << EOF
 +#!/bin/sh
-+grep SigIgn /proc/self/status > $targetdir/sigign
++grep SigIgn /proc/self/status > $targetdir/sigign.new
++mv $targetdir/sigign.new $targetdir/sigign
 +echo "\$1 \$2 \$3" >> $targetdir/events
 +EOF
 +chmod +x $targetdir/alert
