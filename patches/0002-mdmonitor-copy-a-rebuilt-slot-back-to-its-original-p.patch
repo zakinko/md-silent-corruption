@@ -1,4 +1,4 @@
-From 1f0c95d9001e09dd03f43922d317ca8c410b77bb Mon Sep 17 00:00:00 2001
+From 63057703bec6482b5064e5d40f6fea7afd396474 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 18:35:38 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -51,9 +51,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h                 |   10 +-
  mdmonitor.c             |   22 +-
  policy.c                |   27 +
- replace.c               | 1031 +++++++++++++++++++++++++++++++++++++--
+ replace.c               | 1033 +++++++++++++++++++++++++++++++++++++--
  tests/07monitor-replace |  183 ++++++-
- 8 files changed, 1412 insertions(+), 54 deletions(-)
+ 8 files changed, 1414 insertions(+), 54 deletions(-)
 
 diff --git a/config.c b/config.c
 index 2687cc46..8f2ac08f 100644
@@ -478,7 +478,7 @@ index cd0e6391..a5a52aa9 100644
  {
  	struct mdinfo disk;
 diff --git a/replace.c b/replace.c
-index 21585016..c113afef 100644
+index 21585016..4aee72b5 100644
 --- a/replace.c
 +++ b/replace.c
 @@ -1,6 +1,7 @@
@@ -845,7 +845,7 @@ index 21585016..c113afef 100644
  /* a device with no slot that md could rebuild or replace a member onto */
  static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  {
-@@ -1625,6 +1843,565 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
+@@ -1625,6 +1843,567 @@ static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
  		dev->component_size >= sra->component_size);
  }
  
@@ -990,10 +990,12 @@ index 21585016..c113afef 100644
 +static bool manage_one(char *devnm, char *devname, dev_t devid,
 +		       char disposition)
 +{
-+	struct mddev_dev devlist = {0};
++	struct mddev_dev devlist;
 +	char nm[32];
 +	bool ok;
 +	int fd;
++
++	memset(&devlist, 0, sizeof(devlist));
 +
 +	fd = open_dev(devnm);
 +	if (fd < 0)
@@ -1411,7 +1413,7 @@ index 21585016..c113afef 100644
  /* the drive under @dev predicts failure */
  static const char *dev_failing(struct mdinfo *dev, const struct replace_conf *rc)
  {
-@@ -1747,14 +2524,165 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
+@@ -1747,14 +2526,165 @@ static void report_once(struct rpl_array *arr, struct mdinfo *dev,
  	event(REPLACE_PREDICTED, why, disc);
  }
  
@@ -1578,7 +1580,7 @@ index 21585016..c113afef 100644
  	const struct replace_conf *rc = conf_get_replace();
  	struct mdinfo *sra, *dev;
  	struct rpl_array *arr;
-@@ -1764,8 +2692,9 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1764,8 +2694,9 @@ void replace_check(char *devnm, rpl_event_fn event)
  	int uuid[4];
  	int free_spares = 0;
  	int members = 0;
@@ -1589,7 +1591,7 @@ index 21585016..c113afef 100644
  		return;
  
  	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
-@@ -1795,7 +2724,22 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1795,7 +2726,22 @@ void replace_check(char *devnm, rpl_event_fn event)
  		sysfs_free(sra);
  		return;
  	}
@@ -1612,7 +1614,7 @@ index 21585016..c113afef 100644
  	arr->seen = rpl_pass;
  	if (arr->dup_seen && arr->dup_seen + 1 >= rpl_pass) {
  		sysfs_free(sra);
-@@ -1803,19 +2747,24 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1803,19 +2749,24 @@ void replace_check(char *devnm, rpl_event_fn event)
  	}
  	prune_list(sra, arr->marked, &arr->nr_marked);
  	prune_list(sra, arr->reported, &arr->nr_reported);
@@ -1640,7 +1642,7 @@ index 21585016..c113afef 100644
  		why = dev_failing(dev, rc);
  		if (why) {
  			spare_bad = true;
-@@ -1856,7 +2805,7 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1856,7 +2807,7 @@ void replace_check(char *devnm, rpl_event_fn event)
  	if (spare_bad)
  		free_spares = 0;
  
@@ -1649,7 +1651,7 @@ index 21585016..c113afef 100644
  		const char *why;
  
  		if (dev->disk.raid_disk < 0 ||
-@@ -1874,12 +2823,20 @@ void replace_check(char *devnm, rpl_event_fn event)
+@@ -1874,12 +2825,20 @@ void replace_check(char *devnm, rpl_event_fn event)
  			add_list(arr->marked, &arr->nr_marked,
  				 member_devid(dev));
  			free_spares--;
