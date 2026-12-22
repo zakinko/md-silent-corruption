@@ -28,7 +28,7 @@ jobs:
           git clone -q https://github.com/md-raid-utilities/mdadm.git base
           git -C base checkout -q 58489627
           cp -a base fix
-          git -C fix -c user.name=t -c user.email=t@t am -q ../ci/patches/*.patch
+          git -C fix -c user.name=t -c user.email=t@t am -q "$PWD"/ci/patches/*.patch
           i=0
           for c in $(git -C fix rev-list --reverse 58489627..HEAD); do
             i=$((i + 1)); git -C fix worktree add -q --detach ../t$i $c
@@ -67,15 +67,16 @@ jobs:
             for o in $FILES; do
               f=$o.c; [ -f $f ] || continue
               echo "== $t $f"
-              sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DNO_COROSYNC -DNO_DLM -DMAP_DIR='"/run/mdadm"' -DMAP_FILE='"map"' -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | tee -a ../s-$t.raw
+              sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DNO_COROSYNC -DNO_DLM -DMAP_DIR='"/run/mdadm"' -DMAP_FILE='"map"' -DBACKUP_DIR='"/x"' -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f 2>&1 | tee -a ../s-$t.raw
               # sed.c in the configuration that is built, with every sed-opal ioctl
               D=""; [ $o != sed ] || D="-DIOC_OPAL_GET_STATUS=1 -DIOC_OPAL_GET_GEOMETRY=1 -DIOC_OPAL_GET_LR_STATUS=1 -DIOC_OPAL_REVERT_LSP=1"
+              [ $o != Grow ] || D="-DBACKUP_DIR=\"/x\""
               cppcheck --enable=warning,style,portability --inline-suppr -q $D $f 2>&1 | tee -a ../c-$t.raw
             done
             [ ! -f tests/sed-shim.c ] || cppcheck --enable=warning,style,portability --inline-suppr -q tests/sed-shim.c 2>&1 | tee -a ../c-$t.raw
             [ ! -f tests/sed-shim.c ] || gcc -Wall -Wextra -Wshadow -Wformat=2 -Werror -fsyntax-only tests/sed-shim.c || bad=1
             cd ..
-            ! grep -n 'unable to open' s-$t.raw || { echo "$t: sparse could not read a header"; bad=1; }
+            ! grep -nE 'unable to open|undefined identifier' s-$t.raw || { echo "$t: sparse could not read all of it"; bad=1; }
             for k in s c; do
               grep -E '^[^ ]+\.[ch]:[0-9]+:[0-9]+:' $k-$t.raw | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > $k-$t.txt || true
               echo "$k $t: $(wc -l < $k-$t.txt) distinct"
