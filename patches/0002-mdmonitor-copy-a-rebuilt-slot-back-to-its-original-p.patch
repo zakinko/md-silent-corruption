@@ -1,4 +1,4 @@
-From 10bb3dfa09812205f2c4d4baefd9343837006960 Mon Sep 17 00:00:00 2001
+From 50b81034d5c868ab6f55e7627394b30a00f4355f Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 16:03:46 +0900
 Subject: [PATCH 2/2] mdmonitor: copy a rebuilt slot back to its original
@@ -20,12 +20,12 @@ off again so md does not copy the member to some other spare.
 
 When the copy completes md marks the old device faulty, exactly as it
 would had the device failed during the copy, so on a whole array the
-device is left faulty and reported.  A failure the monitor does see,
-the device faulty while the target is not yet in sync, is remembered.  When the array is missing a
-member, the device is the only disk md can rebuild onto: it is removed
-and added back as a spare, unless it saw errors during the copy, after
-checking by wwid and superblock that it is still the same disk, and
-with a bounded number of tries.
+device is left faulty and reported.  A failure the monitor does see, the
+device faulty while the target is not yet in sync, is remembered.  When
+the array is missing a member, the device is the only disk md can
+rebuild onto: it is removed and added back as a spare, unless it saw
+errors during the copy, after checking by wwid and superblock that it is
+still the same disk, and with a bounded number of tries.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
