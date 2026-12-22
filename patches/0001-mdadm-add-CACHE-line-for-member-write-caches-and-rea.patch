@@ -1,81 +1,22 @@
-From 5e05d3c8d98de457940f6f4b1a537441e966bf9f Mon Sep 17 00:00:00 2001
+From 9b1f85a7f983e341e03f68554f3e39d943324bc1 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
 
-A hardware RAID controller sets per volume whether the member drives'
-write caches are on and how far to read ahead.  With md the same knobs
-exist, but two of them are outside /sys/block/mdX/md/, so a SYSFS line
-cannot set them: the drives' volatile write cache and the array's
-queue/read_ahead_kb.  They end up in udev rules or boot scripts, and a
-member added later keeps whatever its cache was.
+The member disks' volatile write cache and the array's read_ahead_kb
+are not under /sys/block/mdX/md/, so SYSFS cannot set them, and a spare
+that joins later keeps whatever cache it had. Add a CACHE line, matched
+by uuid= or name= as SYSFS is, taking write-cache=on|off and
+read-ahead=<KiB>. Assemble and Incremental apply it, and Monitor applies
+it to members that join and checks the rest every ten minutes.
 
-Add a CACHE line that names the array by uuid= or name=, as SYSFS
-does, and takes write-cache=on|off and read-ahead=<KiB>.  It is applied
-next to the SYSFS rules when the array is assembled or Incremental
-starts it, to every member even when it starts degraded, and to just
-the disk Incremental adds to a running array or a container.  The
-monitor applies it to a member that was not in the array on its last
-pass, or that has another disk under it, so a spare that joins gets
-the same setting, and to the others at its next check.  The monitor
-does not watch RAID0 and linear arrays, so for those the line is
-applied at assembly only.  The uuid is read from the array's
-superblock, so a line matches an array the map file does not know.
-Read-ahead is rounded down to whole pages, as the kernel keeps it in
-pages.
-
-The write cache is set through the sd driver's cache_type, which issues
-MODE SELECT on the Caching mode page; libata turns that into SET
-FEATURES and a revalidation of the port for SATA disks.  So it is only
-written where the disk or cache_type differs from the line, and a change
-in the state of a member does not set off writes.  The read cache bit
-goes with it, so the one the disk has is kept; libata always reports
-it as on for SATA.  The cache belongs to the
-whole disk, and a disk can hold members of several arrays, found
-through its holders; when their lines disagree the cache is turned off
-rather than switched back and forth, and a member that is a partition
-gets a warning, as everything else on the disk shares the setting.
-Faulty members, journal devices and members without cache_type, such as
-NVMe, are skipped, and so are disks behind usb-storage and its
-subdrivers, uas, sbp2 and ips, for which sd may not read the Caching
-page at all.
-
-cache_type is sd's copy of the page, and it goes stale when the disk
-turns its cache on behind sd; for write-cache=off that is the case
-that loses data, as sd then stops sending flushes.  So every ten
-minutes, after the events of all arrays, the monitor asks each disk
-once: a SCSI disk for the Caching page with MODE SENSE, and a SATA
-disk, for which libata answers MODE SENSE from its own copy, for
-IDENTIFY DEVICE through ATA PASS-THROUGH, after CHECK POWER MODE so
-that a disk in standby is not woken.  It reports a disk whose
-answer and cache_type disagree, and writes the line's value where
-either differs.  While the array, or another array on the same disk, is
-degraded, it does not write to the members the array already had, so a
-member's failure does not set off commands to the other disks; a
-member that joins, such as a spare taking the failed one's place, is
-set all the same, unless the disk was already in another array on it
-that is degraded.  Where a disk is not written and caches while sd
-takes it for off, "temporary write back" brings sd's copy in line, so
-that sd sends flushes, without a command to the disk.  A disk that
-runtime PM has suspended is not woken.  One that does not return the
-page is written where cache_type differs, and said once to be beyond
-confirming where it does not.  A disk that refuses the setting or does
-not keep it is tried at three checks, and then once a day.  One found
-changed back to what it had, as a resume or a link reset does, is set
-again every time and reported at most once a day, as are failed
-writes.  sd keeps the cache off on a write-protected disk, which is
-told by the WP bit of the mode parameter header and left alone until
-the bit clears.  A write without the
-"temporary " prefix clears a temporary override, which leaves the disk
-and sd agreeing on what the line asks for.
-
-In the monitor these reports go out as CacheFailed and CacheWarning
-events, so they reach syslog and mail once it has daemonised.
-
-md flushes the members when it must, so the cache on its own does not
-lose flushed writes, but a power loss with writes in flight on a parity
-array leaves the write hole, which only a journal or PPL closes; turning
-the caches on for such an array without either gives a warning.
+The cache is set through sd's cache_type and written only where the
+disk or cache_type differs from the line. cache_type is sd's copy and
+goes stale when a disk turns its cache on by itself; sd then sends no
+flushes. Monitor therefore asks the disk: MODE SENSE for SCSI, and
+IDENTIFY DEVICE through ATA PASS-THROUGH for SATA, as libata answers
+MODE SENSE from its own copy. A write revalidates the disk, so disks of
+an array with no redundancy left are not written.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
@@ -83,13 +24,13 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Incremental.c       |   50 +-
  config.c            |    7 +-
  man/mdadm.8.in      |   22 +-
- man/mdadm.conf.5.in |  187 ++++
+ man/mdadm.conf.5.in |  196 ++++
  mdadm.c             |   10 +-
  mdadm.h             |   15 +
  mdmonitor.c         |   32 +-
- sysfs.c             | 2008 +++++++++++++++++++++++++++++++++++++++++++
- tests/06cache       |  252 ++++++
- 10 files changed, 2583 insertions(+), 6 deletions(-)
+ sysfs.c             | 2117 +++++++++++++++++++++++++++++++++++++++++++
+ tests/06cache       |  252 +++++
+ 10 files changed, 2701 insertions(+), 6 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -312,10 +253,10 @@ index 7b9b87c7..3d4938ac 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..f8f8ad81 100644
+index a5b3f323..1252640c 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -589,6 +589,193 @@ when the array was created. It will be ignored if
+@@ -589,6 +589,202 @@ when the array was created. It will be ignored if
  is not empty.
  .RE
  
@@ -414,11 +355,20 @@ index a5b3f323..f8f8ad81 100644
 +woken, and is asked on a later pass.  It reports a disk whose answer and
 +.I cache_type
 +disagree, and writes the value of the line to a disk where either
-+differs from it.  While the array, or another array on the same disk, is
-+degraded, the monitor does not write to the members it already had; a
++differs from it.  While the array, or another array on the same disk, has
++no redundancy left, the monitor does not write to the members it already
++had, as a write that makes a disk drop out would then stop the array; a
 +member that joins, such as a spare taking a failed disk's place, is set
-+all the same, unless the disk was already in another array on it that is
-+degraded.  A disk that does not return the Caching mode page is written
++all the same, unless the disk was already in another array on it that
++has none.  A RAID1 has redundancy while two members are in sync, however
++many slots it has; a RAID4 or RAID5 has none once a member is missing,
++a RAID6 once two are, and a RAID10 once a member is missing or when it
++keeps one copy.  An array also has none while it resyncs, recovers or
++reshapes, and from an unclean shutdown until its resync is done, also
++while that resync waits on a frozen or read\-only array; a check or a
++repair does not count.  An array whose state cannot be read counts as
++having none.  RAID0 and linear arrays have none to lose and do not hold
++writes back.  A disk that does not return the Caching mode page is written
 +where
 +.I cache_type
 +differs from the line, and where it does not,
@@ -456,7 +406,7 @@ index a5b3f323..f8f8ad81 100644
 +A disk found changed back to what it had before it was set, as a resume
 +or a link reset can do, is set again every time, and reported at most
 +once a day; so are failed writes.  Where a disk is not
-+written, because it is left alone or an array on it is degraded, and its
++written, because it is left alone or an array on it has no redundancy, and its
 +cache is on while the disk driver takes it for off, the monitor writes
 +.I temporary write back
 +to
@@ -649,7 +599,7 @@ index 4a709862..e3d228a0 100644
  		       int increments, char *prefer)
  {
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..5c4909cc 100644
+index eaf956ee..92a10a04 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,9 +27,13 @@
@@ -666,7 +616,7 @@ index eaf956ee..5c4909cc 100644
  #include <limits.h>
  
  #define MAX_SYSFS_PATH_LEN	120
-@@ -1427,3 +1431,2007 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
+@@ -1427,3 +1431,2116 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
  		return true;
  	return false;
  }
@@ -2037,7 +1987,7 @@ index eaf956ee..5c4909cc 100644
 + * cache is on when this is done, as far as is known.  Return 0 when there
 + * is nothing more to do for now, 1 when it was written, -1 when a try
 + * failed or is still to come.  @nowrite asks for no write: the monitor
-+ * does not change disks of a degraded array.
++ * does not change disks of an array without redundancy.
 + */
 +static int cache_disk_try(const struct mdinfo *d, const struct cache_owner *arr,
 +			  const char *sysdir, int is_part, const char *path,
@@ -2430,45 +2380,152 @@ index eaf956ee..5c4909cc 100644
 +}
 +
 +/*
-+ * Whether md counts array @devnm as degraded.  A container has no
-+ * degraded attribute: it counts as degraded when one of its member arrays
-+ * is, as they share its disks.
++ * The near and far copies of a RAID10, from the layout md reports; 1 if
++ * the array says nothing, which is the case to be careful about.
 + */
-+static int cache_array_degraded(const char *devnm)
++static int cache_raid10_copies(const char *devnm)
 +{
-+	char path[PATH_MAX], val[64], want[40];
-+	const struct dirent *de;
-+	DIR *dir;
-+	int deg = 0;
++	char path[PATH_MAX], buf[32];
++	int layout, copies;
 +
-+	snprintf(path, sizeof(path), "/sys/block/%s/md/degraded", devnm);
-+	if (read_line(path, val, sizeof(val)) == 0)
-+		return atoi(val) > 0;
-+	dir = opendir("/sys/block");
-+	if (!dir)
-+		return 0;
-+	snprintf(want, sizeof(want), "/%s/", devnm);
-+	while (!deg && (de = readdir(dir)) != NULL) {
-+		if (strncmp(de->d_name, "md", 2) != 0)
-+			continue;
-+		snprintf(path, sizeof(path),
-+			 "/sys/block/%s/md/metadata_version", de->d_name);
-+		/* external:/md127/0, or external:-md127/0 while read-only */
-+		if (read_line(path, val, sizeof(val)) < 0 ||
-+		    strlen(val) < 10 + strlen(want) - 1 ||
-+		    strncmp(val, "external:", 9) != 0 ||
-+		    strncmp(val + 10, want + 1, strlen(want) - 1) != 0)
-+			continue;
-+		snprintf(path, sizeof(path), "/sys/block/%s/md/degraded",
-+			 de->d_name);
-+		deg = read_line(path, val, sizeof(val)) == 0 && atoi(val) > 0;
-+	}
-+	closedir(dir);
-+	return deg;
++	snprintf(path, sizeof(path), "/sys/block/%s/md/layout", devnm);
++	if (read_line(path, buf, sizeof(buf)) < 0)
++		return 1;
++	layout = atoi(buf);
++	copies = (layout & 0xff) * ((layout >> 8) & 0xff);
++	return copies > 0 ? copies : 1;
 +}
 +
-+/* Whether an array other than @self holding @dir (a disk or partition) is degraded. */
-+static int disk_dir_holders_degraded(const char *dir, const char *self)
++/*
++ * Whether one more member lost would lose data.  Slots that were never
++ * filled do not count against a mirror: a RAID1 of 128 slots with two
++ * members still has a copy to spare.
++ */
++static int cache_no_redundancy(int level, int active, int raid,
++			       const char *devnm)
++{
++	switch (level) {
++	case 1:
++		return active <= 1;
++	case 4:
++	case 5:
++		return raid < 2 || active < raid;
++	case 6:
++		return raid < 3 || active < raid - 1;
++	case 10:
++		return cache_raid10_copies(devnm) < 2 || active < raid;
++	default:
++		return 1;
++	}
++}
++
++/*
++ * After an unclean shutdown the copies or parity beyond the resync point
++ * may not agree until the resync is done, whether or not it runs:
++ * sync_action says resync while it runs or waits for another array on the
++ * same disks, but frozen or idle while a frozen or read-only array holds
++ * it up, and resync_start, "none" once in sync, tells those.  Recovery
++ * rebuilds a member and a reshape moves the data.  A check or a repair
++ * reads with every member in place, and a member dropped by it leaves the
++ * array as redundant as a member dropped at any other time, so neither
++ * counts.
++ */
++static int cache_syncing(const char *devnm)
++{
++	char path[PATH_MAX], start[32], action[32];
++
++	snprintf(path, sizeof(path), "/sys/block/%s/md/resync_start", devnm);
++	if (read_line(path, start, sizeof(start)) == 0 &&
++	    isdigit((unsigned char)start[0]))
++		return 1;
++	snprintf(path, sizeof(path), "/sys/block/%s/md/sync_action", devnm);
++	if (read_line(path, action, sizeof(action)) < 0)
++		return 0;
++	return strcmp(action, "resync") == 0 ||
++		strcmp(action, "recover") == 0 ||
++		strcmp(action, "reshape") == 0;
++}
++
++/*
++ * Whether array @devnm has no redundancy left, so that a command that
++ * makes a member drop out, as a revalidation that fails does, would stop
++ * it.  A member counts while it is in_sync and not faulty.  What cannot be
++ * read counts as none.  RAID0 and linear arrays never had any and have
++ * nothing to keep, so they do not hold writes back.  A container counts
++ * as having none when one of its member arrays has none, as they share
++ * its disks.
++ */
++static int cache_array_unsafe(const char *devnm)
++{
++	char path[PATH_MAX], val[64];
++	const struct dirent *de;
++	DIR *dir;
++	int level, raid, active = 0;
++
++	snprintf(path, sizeof(path), "/sys/block/%s/md/metadata_version",
++		 devnm);
++	if (read_line(path, val, sizeof(val)) < 0)
++		return 1;
++	if (strncmp(val, "external:", 9) == 0 && val[9] != '/' &&
++	    val[9] != '-') {
++		char want[40];
++		int lost = 0;
++
++		dir = opendir("/sys/block");
++		if (!dir)
++			return 1;
++		snprintf(want, sizeof(want), "/%s/", devnm);
++		while (!lost && (de = readdir(dir)) != NULL) {
++			if (strncmp(de->d_name, "md", 2) != 0)
++				continue;
++			snprintf(path, sizeof(path),
++				 "/sys/block/%s/md/metadata_version",
++				 de->d_name);
++			/* external:/md127/0, or external:-md127/0 read-only */
++			if (read_line(path, val, sizeof(val)) < 0 ||
++			    strlen(val) < 10 + strlen(want) - 1 ||
++			    strncmp(val, "external:", 9) != 0 ||
++			    strncmp(val + 10, want + 1, strlen(want) - 1) != 0)
++				continue;
++			lost = cache_array_unsafe(de->d_name);
++		}
++		closedir(dir);
++		return lost;
++	}
++
++	snprintf(path, sizeof(path), "/sys/block/%s/md/level", devnm);
++	if (read_line(path, val, sizeof(val)) < 0)
++		return 1;
++	level = map_name(pers, val);
++	if (level == 0 || level == LEVEL_LINEAR)
++		return 0;
++	snprintf(path, sizeof(path), "/sys/block/%s/md/raid_disks", devnm);
++	if (read_line(path, val, sizeof(val)) < 0)
++		return 1;
++	raid = atoi(val);
++	snprintf(path, sizeof(path), "/sys/block/%s/md", devnm);
++	dir = opendir(path);
++	if (!dir)
++		return 1;
++	while ((de = readdir(dir)) != NULL) {
++		if (strncmp(de->d_name, "dev-", 4) != 0)
++			continue;
++		snprintf(path, sizeof(path), "/sys/block/%s/md/%s/state", devnm,
++			 de->d_name);
++		if (read_line(path, val, sizeof(val)) == 0 &&
++		    strstr(val, "in_sync") && !strstr(val, "faulty"))
++			active++;
++	}
++	closedir(dir);
++	return cache_no_redundancy(level, active, raid, devnm) ||
++		cache_syncing(devnm);
++}
++
++/*
++ * Whether an array other than @self holding @dir (a disk or partition) has
++ * no redundancy left.
++ */
++static int disk_dir_holders_unsafe(const char *dir, const char *self)
 +{
 +	char path[PATH_MAX + NAME_MAX + 16];
 +	const struct dirent *de;
@@ -2482,23 +2539,23 @@ index eaf956ee..5c4909cc 100644
 +	while (!deg && (de = readdir(hd)) != NULL)
 +		if (strncmp(de->d_name, "md", 2) == 0 &&
 +		    strcmp(de->d_name, self) != 0)
-+			deg = cache_array_degraded(de->d_name);
++			deg = cache_array_unsafe(de->d_name);
 +	closedir(hd);
 +	return deg;
 +}
 +
 +/*
 + * Whether another array on the disk at @sysdir, through the disk itself or
-+ * one of its partitions, is degraded: its cache is theirs too.
++ * one of its partitions, has no redundancy left: its cache is theirs too.
 + */
-+static int disk_holders_degraded(const char *sysdir, const char *self)
++static int disk_holders_unsafe(const char *sysdir, const char *self)
 +{
 +	char path[PATH_MAX + NAME_MAX + 32];
 +	const struct dirent *de;
 +	DIR *dir;
 +	int deg;
 +
-+	deg = disk_dir_holders_degraded(sysdir, self);
++	deg = disk_dir_holders_unsafe(sysdir, self);
 +	dir = opendir(sysdir);
 +	if (!dir)
 +		return deg;
@@ -2510,7 +2567,7 @@ index eaf956ee..5c4909cc 100644
 +		if (access(path, F_OK) != 0)
 +			continue;
 +		snprintf(path, sizeof(path), "%s/%s", sysdir, de->d_name);
-+		deg = disk_dir_holders_degraded(path, self);
++		deg = disk_dir_holders_unsafe(path, self);
 +	}
 +	closedir(dir);
 +	return deg;
@@ -2584,11 +2641,13 @@ index eaf956ee..5c4909cc 100644
 + * count.  The rest waits for the check: every CACHE_REFRESH_SECS the
 + * disks are asked for their write cache, and only a disk that differs is
 + * written, the first time on the first pass over the array.  While the
-+ * array, or another one on the same disk, is degraded, the members it had
-+ * are only asked, not written, so that a member's failure does not set off
-+ * commands to the others; a member that joins is set all the same, as a
-+ * spare taking a failed disk's place should not run with the wrong cache,
-+ * unless the disk was already there and another array on it is degraded.
++ * array, or another one on the same disk, has no redundancy left
++ * (cache_array_unsafe()), the members it had are only asked, not written,
++ * so that a command that makes a member drop out cannot stop it, and a
++ * member's failure does not set off commands to the others.  A member
++ * that joins is set all the same, as a spare taking a failed disk's place
++ * should not run with the wrong cache, unless the disk was already there
++ * and another array on it has none.
 + * A disk that runtime PM has suspended is left asleep.
 + */
 +void cache_rules_monitor(const char *devname, char *devnm)
@@ -2597,7 +2656,7 @@ index eaf956ee..5c4909cc 100644
 +	struct mdinfo *sra, *d;
 +	struct cache_note *full;
 +	char key[64];
-+	int write_cache, degraded, check, known, any_on = 0, changed = 0;
++	int write_cache, unsafe, check, known, any_on = 0, changed = 0;
 +	long long read_ahead;
 +	time_t now;
 +
@@ -2612,7 +2671,7 @@ index eaf956ee..5c4909cc 100644
 +			 GET_DEVS | GET_LEVEL | GET_CONSISTENCY_POLICY);
 +	if (!sra)
 +		return;
-+	degraded = cache_array_degraded(devnm);
++	unsafe = cache_array_unsafe(devnm);
 +	snprintf(key, sizeof(key), "full|%s", devnm);
 +	full = cache_note(key);
 +	known = full != NULL;
@@ -2648,7 +2707,7 @@ index eaf956ee..5c4909cc 100644
 +		if (disk_suspended(sysdir))
 +			continue;
 +		want = disk_write_cache(sysdir, write_cache, devnm);
-+		others = disk_holders_degraded(sysdir, devnm);
++		others = disk_holders_unsafe(sysdir, devnm);
 +		if (newmem) {
 +			rv = cache_disk_try(d, &own, sysdir, is_part, path,
 +					    want, CACHE_SET,
@@ -2657,7 +2716,7 @@ index eaf956ee..5c4909cc 100644
 +		}
 +		if (check && rv == 0)
 +			cache_disk_try(d, &own, sysdir, is_part, path, want,
-+				       CACHE_CHECK, degraded || others, &on);
++				       CACHE_CHECK, unsafe || others, &on);
 +		any_on |= on;
 +	}
 +	if (read_ahead >= 0 && (check || changed))

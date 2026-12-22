@@ -11,7 +11,13 @@
  *                           Standby (00h)
  *                   nopage  MODE SENSE rejected with ILLEGAL REQUEST
  *                   ua      the first MODE SENSE gets UNIT ATTENTION
- *   CACHE_FAKE_LOG  file that gets one line per command seen
+ *                   recovered  MODE SENSE is answered by the disk, but
+ *                           with CHECK CONDITION and RECOVERED ERROR
+ *                   wfail   writes to the disk's cache_type fail (EIO)
+ *   CACHE_FAKE_CLOCK  file holding seconds added to CLOCK_BOOTTIME and
+ *                     CLOCK_MONOTONIC, read on every call
+ *   CACHE_FAKE_LOG  file that gets one line per command seen, and "w"
+ *                   per write to the disk's cache_type
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -26,6 +32,8 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <scsi/sg.h>
+#include <errno.h>
+#include <time.h>
 
 static const char *mode(void)
 {
@@ -192,6 +200,63 @@ static int fake(sg_io_hdr_t *h)
 	return -2;
 }
 
+int clock_gettime(clockid_t id, struct timespec *ts)
+{
+	static int (*real)(clockid_t, struct timespec *);
+	const char *p = getenv("CACHE_FAKE_CLOCK");
+	long add = 0;
+	FILE *f;
+	int rv;
+
+	if (!real)
+		real = dlsym(RTLD_NEXT, "clock_gettime");
+	rv = real(id, ts);
+	if (rv == 0 && p && (id == CLOCK_BOOTTIME || id == CLOCK_MONOTONIC) &&
+	    (f = fopen(p, "r"))) {
+		if (fscanf(f, "%ld", &add) == 1)
+			ts->tv_sec += add;
+		fclose(f);
+	}
+	return rv;
+}
+
+static int is_dev_cache_type(int fd)
+{
+	const char *dev = getenv("CACHE_FAKE_DEV");
+	char link[64], path[512], want[512], devdir[128];
+	ssize_t n;
+
+	if (!dev)
+		return 0;
+	snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+	n = readlink(link, path, sizeof(path) - 1);
+	if (n <= 0)
+		return 0;
+	path[n] = 0;
+	snprintf(devdir, sizeof(devdir), "/sys/block/%s/device", dev);
+	if (!realpath(devdir, want) || strlen(want) + 12 >= sizeof(want))
+		return 0;
+	strcat(want, "/scsi_disk/");
+	return strncmp(path, want, strlen(want)) == 0 &&
+		strstr(path, "/cache_type") != NULL;
+}
+
+ssize_t write(int fd, const void *buf, size_t len)
+{
+	static ssize_t (*real)(int, const void *, size_t);
+
+	if (!real)
+		real = dlsym(RTLD_NEXT, "write");
+	if (is_dev_cache_type(fd)) {
+		logit("w\n");
+		if (strcmp(mode(), "wfail") == 0) {
+			errno = EIO;
+			return -1;
+		}
+	}
+	return real(fd, buf, len);
+}
+
 int ioctl(int fd, unsigned long req, ...)
 {
 	static int (*real)(int, unsigned long, ...);
@@ -202,12 +267,23 @@ int ioctl(int fd, unsigned long req, ...)
 	va_start(ap, req);
 	arg = va_arg(ap, void *);
 	va_end(ap);
+	if (!real)
+		real = dlsym(RTLD_NEXT, "ioctl");
 	if (req == SG_IO && is_dev_fd(fd)) {
+		sg_io_hdr_t *h = arg;
+
 		rv = fake(arg);
 		if (rv != -2)
 			return rv;
+		rv = real(fd, req, arg);
+		if (rv == 0 && strcmp(mode(), "recovered") == 0 &&
+		    (h->cmdp[0] == 0x1a || h->cmdp[0] == 0x5a) && !h->status) {
+			int resid = h->resid;
+
+			sense(h, 0x01, 0x00);	/* RECOVERED ERROR */
+			h->resid = resid;
+		}
+		return rv;
 	}
-	if (!real)
-		real = dlsym(RTLD_NEXT, "ioctl");
 	return real(fd, req, arg);
 }
