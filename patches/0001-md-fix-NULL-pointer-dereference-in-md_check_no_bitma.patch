@@ -1,16 +1,26 @@
-From 044998c380d3acdf05b50a9ccc110f929953cbdb Mon Sep 17 00:00:00 2001
+From 10560e7372edc9cbf64bdce963c33c886070826a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
-Date: Wed, 23 Dec 2026 05:06:04 +0900
+Date: Wed, 23 Dec 2026 05:19:06 +0900
 Subject: [PATCH] md: fix NULL pointer dereference in md_check_no_bitmap()
 
-md_check_no_bitmap() takes the name of the personality from mddev->pers.
-It is called from ->run() of raid0 and linear, and md_run() sets
-mddev->pers only after ->run() has succeeded. Assembling a raid0 or
-linear array whose superblock has MD_FEATURE_BITMAP_OFFSET and a nonzero
-bitmap_offset therefore crashes instead of being refused.
+Assembling a raid0 or linear array whose superblock says that it has a
+bitmap crashes, where it should be refused:
 
-Use mddev->clevel, which both md_run() and level_store() set to the name
-of the new personality before they call ->run().
+ BUG: kernel NULL pointer dereference, address: 0000000000000008
+ RIP: 0010:md_check_no_bitmap+0x12/0x60
+ Call Trace:
+  raid0_run+0x36/0x120
+  md_run+0x4b9/0xa10
+  do_md_run+0x19/0x140
+  array_state_store+0x4c0/0x5e0
+  md_attr_store+0x8e/0x160
+
+md_check_no_bitmap() prints the name of the personality and takes it from
+mddev->pers. It is called from ->run(), and md_run() sets mddev->pers only
+after ->run() has succeeded.
+
+Take the name from mddev->clevel. md_run() copies it there from the
+personality before it calls ->run(), and so does level_store().
 
 Fixes: 36d091f4759d ("md: protect ->pers changes with mddev->lock")
 Cc: stable@vger.kernel.org

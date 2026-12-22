@@ -1,6 +1,8 @@
 /*
  * sbtool bitmap <dev>...		claim a bitmap 8 sectors after a v1.2
  *					superblock and fix the checksum
+ * sbtool bitmap90 <dev>...		the same for a v0.90 superblock, which only
+ *					has a flag
  * sbtool file <md> <file>		SET_BITMAP_FILE
  */
 #include <endian.h>
@@ -10,7 +12,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <linux/fs.h>
 #include <linux/major.h>
+#include <linux/raid/md_p.h>
 #include <linux/raid/md_u.h>
 
 static uint32_t get(unsigned char *p)
@@ -41,6 +45,40 @@ static uint32_t csum(unsigned char *b)
 	return (s & 0xffffffff) + (s >> 32);
 }
 
+/* calc_sb_csum() */
+static uint32_t csum90(unsigned char *b)
+{
+	uint64_t s = 0;
+	int i;
+
+	for (i = 0; i < 4096; i += 4)
+		if (i != 152)
+			s += get(b + i);
+	return (s & 0xffffffff) + (s >> 32);
+}
+
+static int bitmap90(const char *dev)
+{
+	unsigned char b[4096];
+	uint64_t size;
+	int fd = open(dev, O_RDWR);
+	off_t o;
+
+	if (fd < 0 || ioctl(fd, BLKGETSIZE64, &size))
+		return 1;
+	o = (size & ~65535ULL) - 65536;
+	if (pread(fd, b, 4096, o) != 4096 || get(b) != 0xa92b4efc ||
+	    csum90(b) != get(b + 152))
+		return 1;
+	put(b + 132, get(b + 132) | 1 << MD_SB_BITMAP_PRESENT);
+	put(b + 152, csum90(b));
+	if (pwrite(fd, b, 4096, o) != 4096 || fsync(fd))
+		return 1;
+	printf("%s: superblock at %lld, state %#x\n", dev, (long long)o,
+	       get(b + 132));
+	return close(fd);
+}
+
 int main(int argc, char **argv)
 {
 	unsigned char b[4096];
@@ -57,6 +95,13 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	for (i = 2; i < argc; i++) {
+		if (!strcmp(argv[1], "bitmap90")) {
+			if (bitmap90(argv[i])) {
+				fprintf(stderr, "%s: failed\n", argv[i]);
+				return 1;
+			}
+			continue;
+		}
 		fd = open(argv[i], O_RDWR);
 		if (fd < 0 || pread(fd, b, 4096, 4096) != 4096) {
 			perror(argv[i]);
