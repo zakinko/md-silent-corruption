@@ -85,7 +85,8 @@ for max in 20 100000; do
 	mdc /dev/md0 -l1 -n2 --bitmap=none
 	echo $max > /sys/block/md0/md/max_read_errors
 	fk b corrupt; ddw /t/p2 /dev/md0 bs=4k; fk b good
-	# reads that md balances over both disks
+	# reads that md balances over both disks; it counts one error a bio
+	[ $max = 20 ] && ddr /dev/md0 /dev/null bs=4k count=2048
 	is "raid1 max_read_errors=$max: right data" "$(differ /dev/md0 /t/p2)" -eq 0
 	echo "RESULT raid1 max_read_errors=$max: after reading: mismatch $(stat wcb mismatch), degraded $(cat /sys/block/md0/md/degraded)"
 	verify wcb
@@ -94,6 +95,7 @@ for max in 20 100000; do
 	verify wcb
 	echo "RESULT raid1 max_read_errors=$max: mismatch $found, bad now $(stat wcb bad), degraded $(cat /sys/block/md0/md/degraded)"
 	is "raid1 max_read_errors=$max: right data after check" "$(differ /dev/md0 /t/p2)" -eq 0
+	[ $max = 20 ] && is "raid1 with the default limit: md gives up the disk" "$(cat /sys/block/md0/md/degraded)" -eq 1
 	if [ $max = 100000 ]; then
 		is "raid1 with the limit raised: mended" "$(stat wcb bad)" -eq 0
 		is "raid1 with the limit raised: disk kept" "$(cat /sys/block/md0/md/degraded)" -eq 0
@@ -180,9 +182,9 @@ fioq() {	# name args...
 # md changes a page of its bitmap while it is being written; sets $f4
 bitmap() {
 	wc_opts="6 max_blocks 65536 verify_delay_ms 0 idle_ms 0"
-	m=; blkdiscard -z -l 16M /dev/vde; blkdiscard -z -l 16M /dev/vdf
+	m=; for i in e f; do dd if=/dev/zero of=$(node fk$i) bs=1M count=16 oflag=direct 2>/dev/null; done
 	stack with e f
-	# 48K bits: the first page of the bitmap is written whole
+	# 160K bits (mdadm leaves room for one page below 8 GiB): the first page of the bitmap is written whole
 	mdc /dev/md0 -l1 -n2 --bitmap=internal --bitmap-chunk=64K
 	echo 1 > /sys/block/md0/md/bitmap/time_base
 	fioq bitmap --filename=/dev/md0 --rw=randwrite --bs=4k --iodepth=8 \

@@ -57,9 +57,12 @@ differ() {
 	cmp -l "$2" /t/back 2>/dev/null | wc -l
 }
 kernel_clean() {
-	local r
-	dmesg | grep -v 'Speculative Return' | grep -E 'BUG:|WARNING:|INFO: (possible|task|rcu)|KASAN|UBSAN|Oops|soft lockup' && r=1 || r=0
-	expect "$1: kernel log is clean" $r
+	# drbd takes a mutex and sends after prepare_to_wait() in
+	# wait_for_work(), whatever it runs on; known, and shown all the same
+	dmesg | grep -A25 'WARNING:.*__might_sleep.*drbd_w_'
+	! dmesg | grep -v 'Speculative Return' | grep -v 'WARNING:.*__might_sleep.*drbd_w_' |
+		grep -E 'BUG:|WARNING:|INFO: (possible|task|rcu)|KASAN|UBSAN|Oops|soft lockup'
+	expect "$1: kernel log is clean" $?
 }
 md_action() {	# mdN action
 	echo "$2" > "/sys/block/$1/md/sync_action"
