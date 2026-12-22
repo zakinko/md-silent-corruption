@@ -1,4 +1,4 @@
-From da7ae8b12bab4b0740eac22f7cc2c43f719baf4c Mon Sep 17 00:00:00 2001
+From 325dda4aaf82872aa5c2d8794f7ec5fe46c77428 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 00:19:22 +0900
 Subject: [PATCH] mdadm: add CACHE line for member write caches and read-ahead
@@ -29,9 +29,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.c             |   10 +-
  mdadm.h             |   15 +
  mdmonitor.c         |   32 +-
- sysfs.c             | 2238 +++++++++++++++++++++++++++++++++++++++++++
+ sysfs.c             | 2240 +++++++++++++++++++++++++++++++++++++++++++
  tests/06cache       |  252 +++++
- 10 files changed, 2831 insertions(+), 6 deletions(-)
+ 10 files changed, 2833 insertions(+), 6 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -609,7 +609,7 @@ index 4a709862..e3d228a0 100644
  		       int increments, char *prefer)
  {
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..94fb6dc1 100644
+index eaf956ee..4855df31 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,9 +27,13 @@
@@ -626,7 +626,7 @@ index eaf956ee..94fb6dc1 100644
  #include <limits.h>
  
  #define MAX_SYSFS_PATH_LEN	120
-@@ -1427,3 +1431,2237 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
+@@ -1427,3 +1431,2239 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
  		return true;
  	return false;
  }
@@ -1247,7 +1247,7 @@ index eaf956ee..94fb6dc1 100644
 +	struct cache_note *next;
 +	char *key;
 +	char array[32];		/* owner */
-+	char ident[64];		/* the owner's uuid, "" if not known */
++	char ident[68];		/* the owner's uuid, "" if not known */
 +	char member[32];	/* owner's member, "" for the array itself */
 +	char wwid[256];		/* the disk under that member */
 +	int tries;		/* failed tries; CACHE_TRIES: left alone */
@@ -1367,7 +1367,7 @@ index eaf956ee..94fb6dc1 100644
 + */
 +static int cache_array_ident(const char *array, char *ident, size_t size)
 +{
-+	char path[64], u[60];
++	char path[64], u[64];
 +
 +	snprintf(path, sizeof(path), "/sys/block/%s/md", array);
 +	if (access(path, F_OK) != 0)
@@ -1392,7 +1392,7 @@ index eaf956ee..94fb6dc1 100644
 + */
 +static int cache_array_same(const char *array, char *ident, size_t size)
 +{
-+	char now[64];
++	char now[68];
 +
 +	if (cache_array_ident(array, now, sizeof(now)) < 0)
 +		return 0;
@@ -2132,7 +2132,9 @@ index eaf956ee..94fb6dc1 100644
 +		if (!cn || !cn->wpleft) {
 +			cache_disk_leave(key, &own, "keep",
 +					 "the disk is write-protected, and sd keeps its write cache off");
-+			cache_note(key)->wpleft = 1;
++			cn = cache_note(key);
++			if (cn)
++				cn->wpleft = 1;
 +		}
 +		return 0;
 +	}
