@@ -4,7 +4,9 @@
  * PASS-THROUGH (16) commands mdadm sends.
  *
  *   ERC_FAKE_DEV  the disk, e.g. sdb
- *   ERC_FAKE      ok | abort | slowabort (abort after 6 seconds)
+ *   ERC_FAKE      ok | abort | slowabort (abort after 6 seconds) |
+ *                 abortnz (abort any limit but 0) | gplabort (abort
+ *                 WRITE LOG EXT, take SMART WRITE LOG)
  *   ERC_FAKE_GPL  1 to report the GPL feature set in IDENTIFY word 84
  *   ERC_FAKE_LOG  file that gets one line per SCT command
  */
@@ -155,7 +157,11 @@ static int fake(sg_io_hdr_t *h)
 		      c[1] & 1, func, sel, val);
 		if (mode && strcmp(mode, "slowabort") == 0)
 			sleep(6);
-		if (mode && strstr(mode, "abort")) {
+		if (mode && (strcmp(mode, "abort") == 0 ||
+			     strcmp(mode, "slowabort") == 0 ||
+			     (strcmp(mode, "abortnz") == 0 && func == 1 &&
+			      val != 0) ||
+			     (strcmp(mode, "gplabort") == 0 && c[14] == 0x3f))) {
 			sense(h, 0x0b, 0, 0, 0x04, 0x51, 0, 0);
 			return 0;
 		}

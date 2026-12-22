@@ -72,5 +72,26 @@ grep -q 'refused' $w/err && fail "timeout taken for a refusal"
 [ $(grep -c 'func=1 sel=1 val=70' $w/log) = 1 ] || fail "retried within the backoff"
 cat $w/err
 
+echo "== GPL drive that aborts WRITE LOG EXT: SMART WRITE LOG once more"
+settimer $a 30
+run gplabort 3 gpl
+stop
+grep -q 'cmd=3f ext=1 func=1 sel=1 val=70' $w/log || fail "no WRITE LOG EXT tried"
+grep -q 'cmd=b0 ext=0 func=1 sel=1 val=70' $w/log || fail "no SMART WRITE LOG after the abort"
+grep -q 'refused' $w/err && fail "fallback taken for a refusal"
+
+echo "== degraded limit aborted: error recovery control turned off instead"
+echo "ERC optimal=70 degraded=50 optimal-timeout=20 degraded-timeout=180" > $w/c
+$mdadm /dev/md9 --fail /dev/$b || fail "cannot fail $b"
+settimer $a 30
+run abortnz 4
+stop
+grep -q 'func=1 sel=1 val=50' $w/log || fail "degraded limit not tried"
+grep -q 'func=1 sel=2 val=0' $w/log || fail "not turned off"
+grep -q 'turned off instead' $w/err || fail "no report of turning it off"
+[ $(grep -c 'turned off instead' $w/err) = 1 ] || fail "reported more than once"
+[ $(timer $a) = 180 ] || fail "$a timer $(timer $a), want 180"
+cat $w/err
+
 cleanup
 echo PASS
