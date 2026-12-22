@@ -1,4 +1,4 @@
-From a3f3dfe15bf9374234b80c4bba01752ebbb9c678 Mon Sep 17 00:00:00 2001
+From 6129d373cfa9d9eb167f8a57e77412bc7553dd99 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Tue, 22 Dec 2026 08:32:10 +0900
 Subject: [PATCH 2/2] mdadm: add CACHE line for member write caches and
@@ -61,9 +61,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/mdadm.conf.5.in |  139 +++++
  mdadm.h             |   11 +
  mdmonitor.c         |   29 +-
- sysfs.c             | 1202 +++++++++++++++++++++++++++++++++++++++++++
- tests/06cache       |  222 ++++++++
- 8 files changed, 1651 insertions(+), 4 deletions(-)
+ sysfs.c             | 1203 +++++++++++++++++++++++++++++++++++++++++++
+ tests/06cache       |  225 ++++++++
+ 8 files changed, 1655 insertions(+), 4 deletions(-)
  create mode 100644 tests/06cache
 
 diff --git a/Assemble.c b/Assemble.c
@@ -511,7 +511,7 @@ index 4a709862..0b4e0309 100644
  	    st->working == array.working_disks &&
  	    st->spare == array.spare_disks &&
 diff --git a/sysfs.c b/sysfs.c
-index eaf956ee..f7e2c179 100644
+index eaf956ee..3172d9e4 100644
 --- a/sysfs.c
 +++ b/sysfs.c
 @@ -27,9 +27,13 @@
@@ -528,7 +528,7 @@ index eaf956ee..f7e2c179 100644
  #include <limits.h>
  
  #define MAX_SYSFS_PATH_LEN	120
-@@ -1427,3 +1431,1201 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
+@@ -1427,3 +1431,1202 @@ bool sysfs_is_libata_allow_tpm_enabled(const int verbose)
  		return true;
  	return false;
  }
@@ -882,7 +882,8 @@ index eaf956ee..f7e2c179 100644
 + */
 +static void cache_array_ident(const char *devnm, char *ident, size_t size)
 +{
-+	struct map_ent *map = NULL, *me;
++	struct map_ent *map = NULL;
++	const struct map_ent *me;
 +	mdu_array_info_t array;
 +	char nm[32];
 +	int fd;
@@ -1732,10 +1733,10 @@ index eaf956ee..f7e2c179 100644
 +}
 diff --git a/tests/06cache b/tests/06cache
 new file mode 100644
-index 00000000..b23d4bdd
+index 00000000..87593959
 --- /dev/null
 +++ b/tests/06cache
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,225 @@
 +# The CACHE line: member write caches and the array's read-ahead are set
 +# when the array is assembled, and the monitor sets them on a member that
 +# joins later.  scsi_debug gives SCSI disks whose Caching mode page can be
@@ -1837,12 +1838,15 @@ index 00000000..b23d4bdd
 +mdadm -S $md0
 +
 +# A disk that reports itself write-protected cannot have its cache on, as
-+# sd keeps it off; it is left alone and said so.  The array is assembled
-+# read-only, so that nothing is written to the disks.
++# sd keeps it off; it is left alone and said so.  md will not take a disk
++# that is already read-only, so the array is up, read-only, before the
++# disks say they are write-protected, and the monitor applies the line.
 +wp=/sys/module/scsi_debug/parameters/wp
++echo "CACHE uuid=$uuid read-ahead=128" > $conf
++mdadm -A -o $md0 --config=$conf $s0 $s1 $s2 $s3
 +echo 1 > $wp
 +echo "CACHE uuid=$uuid write-cache=on" > $conf
-+mdadm -A -o $md0 --config=$conf $s0 $s1 $s2 $s3 2> $targetdir/stderr
++mdadm --monitor --oneshot --scan --no-sharing --config=$conf 2> $targetdir/stderr
 +echo 0 > $wp
 +grep -q "write-protected" $targetdir/stderr ||
 +	die "no word on the write-protected disk"
