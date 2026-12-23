@@ -1,4 +1,4 @@
-From 5e298ba2215c8e135fa2f9dbd8bdfaf72d8b27fa Mon Sep 17 00:00:00 2001
+From 0a3a3ffc260a2b622460fb55b22eff4fcf4516ef Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:33:34 +0900
 Subject: [PATCH] raid1check: find and repair the copy that differs in a RAID1
@@ -22,9 +22,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  README.md          |   1 +
  man/Makefile       |   7 +-
  man/raid1check.8   | 144 +++++++++
- raid1check.c       | 713 +++++++++++++++++++++++++++++++++++++++++++++
+ raid1check.c       | 726 +++++++++++++++++++++++++++++++++++++++++++++
  tests/19raid1check | 232 +++++++++++++++
- 7 files changed, 1105 insertions(+), 6 deletions(-)
+ 7 files changed, 1118 insertions(+), 6 deletions(-)
  create mode 100644 man/raid1check.8
  create mode 100644 raid1check.c
  create mode 100644 tests/19raid1check
@@ -290,10 +290,10 @@ index 00000000..c28e66bd
 +.IR md (4).
 diff --git a/raid1check.c b/raid1check.c
 new file mode 100644
-index 00000000..a43336c7
+index 00000000..aa0a6109
 --- /dev/null
 +++ b/raid1check.c
-@@ -0,0 +1,713 @@
+@@ -0,0 +1,726 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * raid1check - find the copy that differs in a RAID1 of three or more copies
@@ -637,6 +637,16 @@ index 00000000..a43336c7
 +	return 0;
 +}
 +
++static bool any_differs(struct check *ck, int page)
++{
++	int i;
++
++	for (i = 0; i < ck->ncopies; i++)
++		if (ck->copies[i].differs[page])
++			return true;
++	return false;
++}
++
 +static bool same_verdict(struct check *ck, int a, int b)
 +{
 +	int i;
@@ -701,6 +711,7 @@ index 00000000..a43336c7
 +static int look_again(struct check *ck, unsigned long long sector, int from, int to)
 +{
 +	int first = -1, last = -1, repaired = 0;
++	bool changed = false;
 +	int p, q, rv = 0;
 +
 +	for (p = from; p < to; p++) {
@@ -722,7 +733,8 @@ index 00000000..a43336c7
 +	}
 +	if (!array_settled(ck)) {
 +		ck->error = "the array changed or is being synced, stopping";
-+		rv = -2;
++		changed = true;
++		rv = -1;
 +	}
 +	for (p = first; p <= last && !rv; p++)
 +		if (page_differs(ck, p))
@@ -735,7 +747,8 @@ index 00000000..a43336c7
 +	}
 +	if (!rv && !array_settled(ck)) {
 +		ck->error = "the array changed or is being synced, stopping";
-+		rv = -2;
++		changed = true;
++		rv = -1;
 +	}
 +	if (!resume_writes(ck)) {
 +		pr_err("cannot resume writes to the array\n");
@@ -743,11 +756,11 @@ index 00000000..a43336c7
 +	}
 +	if (ck->error)
 +		pr_err("%s%s%s\n", ck->error_name ?: "", ck->error_name ? " " : "", ck->error);
-+	if (rv == -2) {
++	if (changed) {
 +		/* What was found no longer counts, but what was written does */
 +		last = repaired - 1;
 +		for (p = first; p <= last; p++)
-+			if (ck->good[p] < 0)
++			if (!any_differs(ck, p))
 +				ck->good[p] = PAGE_SAME;
 +	}
 +
@@ -794,7 +807,7 @@ index 00000000..a43336c7
 +		read_batch(ck, start, pages);
 +		for (p = 0; p < pages && !rv && !stop; p += WINDOW_PAGES)
 +			rv = look_again(ck, start, p, min(p + WINDOW_PAGES, pages));
-+		if (p < pages)
++		if (p < pages || rv)
 +			break;
 +		start += (unsigned long long)pages * CHECK_PAGE_SECTORS;
 +		if (max_speed)
@@ -1009,7 +1022,7 @@ index 00000000..a43336c7
 +}
 diff --git a/tests/19raid1check b/tests/19raid1check
 new file mode 100644
-index 00000000..10d0e350
+index 00000000..738d1587
 --- /dev/null
 +++ b/tests/19raid1check
 @@ -0,0 +1,232 @@
@@ -1199,7 +1212,7 @@ index 00000000..10d0e350
 +for i in {1..40}; do
 +	"$dir/raid1check" $md0 0 0 > /dev/null 2>&1 &
 +	pid=$!
-+	sleep 0.0$((RANDOM % 10))
++	sleep $((RANDOM % 2)).$((RANDOM % 10))
 +	kill -TERM $pid 2> /dev/null || true
 +	wait $pid || true
 +	[[ $(cat "$sys/suspend_hi") -eq 0 ]] || die "writes left suspended"
