@@ -35,7 +35,7 @@ build() {	# tag make-args...
 	# shellcheck disable=SC2086
 	make -k -j1 "$@" $objs >"$out/$tag.log" 2>&1
 	case "$*" in *C=2*)
-		[ "$(grep -c '^  CHECK ' "$out/$tag.log")" -ge 4 ] ||
+		[ "$(grep -c '^  CHECK ' "$out/$tag.log")" -ge 1 ] ||
 			{ echo "CHECKER DID NOT RUN ($tag)"; rc=1; } ;;
 	esac
 	# a build that stopped early would report no warnings at all

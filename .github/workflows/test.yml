@@ -6,13 +6,17 @@ on:
       rounds:
         description: 'arrays per case'
         default: '300'
+      only:
+        description: 'static for the static checks alone'
+        default: ''
 
 concurrency:
-  group: test-${{ github.ref }}
+  group: test-${{ github.ref }}-${{ inputs.only }}
   cancel-in-progress: true
 
 jobs:
   build:
+    if: inputs.only != 'static'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
