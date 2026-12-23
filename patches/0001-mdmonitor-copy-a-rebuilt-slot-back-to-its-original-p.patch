@@ -1,4 +1,4 @@
-From 067ecf0827b073dd89e8a3ddb9da5b085cde52df Mon Sep 17 00:00:00 2001
+From 6c9748e6e9f7af18c7fd564a8edca2a929f6ef08 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:35:13 +0900
 Subject: [PATCH] mdmonitor: copy a rebuilt slot back to its original position
@@ -33,11 +33,11 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h                         |  14 +
  mdmonitor.c                     |  43 +-
  policy.c                        |  27 +
- tests/07monitor-copyback        | 116 ++++
+ tests/07monitor-copyback        | 120 +++++
  tests/07monitor-copyback-errors |  55 ++
  tests/07monitor-copyback-levels |  18 +
- tests/env-copyback-template     | 160 ++++++
- 12 files changed, 1462 insertions(+), 4 deletions(-)
+ tests/env-copyback-template     | 164 ++++++
+ 12 files changed, 1470 insertions(+), 4 deletions(-)
  create mode 100644 copyback.c
  create mode 100644 tests/07monitor-copyback
  create mode 100644 tests/07monitor-copyback-errors
@@ -1330,10 +1330,10 @@ index cd0e6391..a5a52aa9 100644
  	struct mdinfo disk;
 diff --git a/tests/07monitor-copyback b/tests/07monitor-copyback
 new file mode 100644
-index 00000000..cb19d15b
+index 00000000..7a207131
 --- /dev/null
 +++ b/tests/07monitor-copyback
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,120 @@
 +# The COPYBACK line: the monitor copies a slot that was rebuilt on a
 +# spare back to a new disk at the slot's original position.
 +. tests/env-copyback-template
@@ -1400,6 +1400,8 @@ index 00000000..cb19d15b
 +
 +# The device copied from fails during the copy: it is not taken for a
 +# finished copy.
++mdadm -CR $md1 -l1 -n2 --assume-clean $dev0 $dev1
++others=$md1
 +fail_slot2 "COPYBACK yes"
 +slow_copyback 2000
 +mdadm $md0 --fail $s3
@@ -1419,6 +1421,8 @@ index 00000000..cb19d15b
 +seen CopybackStarted && die "copyback from another array's positions"
 +stop_monitor
 +stop_array
++mdadm -S $md1
++others=
 +
 +# A read-only array is left until it is written to again.
 +fail_slot2 "COPYBACK yes"
@@ -1537,10 +1541,10 @@ index 00000000..10886caa
 +finish
 diff --git a/tests/env-copyback-template b/tests/env-copyback-template
 new file mode 100644
-index 00000000..15e9013d
+index 00000000..0d72ba27
 --- /dev/null
 +++ b/tests/env-copyback-template
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,164 @@
 +# Disks, monitor and helpers for the tests of the COPYBACK line.
 +
 +# Parameters only apply when the module is loaded, so start from scratch.
@@ -1575,9 +1579,9 @@ index 00000000..15e9013d
 +mpid=
 +cleanup() {
 +	set +e
-+	[ -n "$mpid" ] && kill $mpid 2>/dev/null && wait $mpid 2>/dev/null
++	[ -n "$mpid" ] && kill $mpid && kill -CONT $mpid && wait $mpid
 +	echo system > /sys/block/md0/md/sync_speed_max 2>/dev/null
-+	mdadm -S $md0 2>/dev/null
++	mdadm -S $md0 $others 2>/dev/null
 +	mdadm --zero-superblock $s0 $s1 $s2 $s3 $s4 $s5 2>/dev/null
 +	rm -f /dev/disk/by-path/mdadm-test-*
 +	# udev may still hold the disks open after the array is stopped.
@@ -1600,13 +1604,17 @@ index 00000000..15e9013d
 +EOF
 +chmod +x $prog
 +
++# Other arrays to watch: the monitor ends when it finds none.
++others=
++
 +start_monitor() {
 +	: > $events
 +	: > $log
 +	echo "$1" > $conf
 +	# --no-sharing: a system mdmonitor may already hold the scan-mode lock
-+	mdadm --monitor --no-sharing --delay=1 --config=$conf --program=$prog $md0 \
-+		2>>$log &
++	# not through the mdadm function, so that $! is the monitor itself
++	$mdadm --monitor --no-sharing --delay=1 --config=$conf --program=$prog \
++		$md0 $others 2>>$log &
 +	mpid=$!
 +}
 +
