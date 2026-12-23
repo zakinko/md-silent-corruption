@@ -10,7 +10,7 @@ cp "$(command -v busybox)" "$root/bin/busybox"
 for a in $("$root/bin/busybox" --list); do
 	[ -e "$root/bin/$a" ] || ln -s busybox "$root/bin/$a"
 done
-for b in mdadm dmsetup; do
+for b in mdadm; do
 	p=$(PATH=$PATH:/sbin:/usr/sbin command -v $b)
 	cp -L "$p" "$root/sbin/$b"
 	ldd "$p" | awk '/=>/ {print $3} /ld-linux/ {print $1}' | while read -r lib; do
@@ -19,7 +19,7 @@ for b in mdadm dmsetup; do
 		cp -L "$lib" "$root$lib"
 	done
 done
-gcc -static -O2 -Wall -Wextra -o "$root/bin/sbtool" "$here/sbtool.c"
+gcc -static -O2 -Wall -Wextra -pthread -o "$root/bin/readers" "$here/readers.c"
 cp "$here/guest.sh" "$root/"
 cat > "$root/init" <<'EOS'
 #!/bin/sh

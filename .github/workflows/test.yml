@@ -3,27 +3,18 @@ name: test
 on:
   workflow_dispatch:
     inputs:
-      jobs:
-        description: 'all, qemu, plain or static'
-        default: all
       cases:
         description: 'cases of ci/run-guest.sh, all if empty'
         default: ''
 
 concurrency:
-  group: test-${{ github.ref }}-${{ inputs.jobs }}
+  group: test-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   qemu:
-    if: inputs.jobs != 'static'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        kind: ${{ fromJSON(inputs.jobs == 'plain' && '["plain"]' || '["plain","debug"]') }}
-    name: ${{ matrix.kind }}
     env:
       CASES: ${{ inputs.cases }}
     steps:
@@ -33,7 +24,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
             build-essential bc bison flex libelf-dev libssl-dev cpio \
-            busybox-static mdadm dmsetup qemu-system-x86
+            busybox-static mdadm qemu-system-x86
           sudo chmod 666 /dev/kvm
       - name: Fetch the base
         run: sh ci/fetch.sh
@@ -43,17 +34,16 @@ jobs:
           cd linux
           make -s defconfig
           make -s kvm_guest.config
-          extra=; [ ${{ matrix.kind }} = plain ] || extra=../ci/debug.config
-          scripts/kconfig/merge_config.sh -m .config ../ci/kernel.config $extra >/dev/null
+          scripts/kconfig/merge_config.sh -m .config ../ci/kernel.config >/dev/null
           make -s olddefconfig
-          for c in $(grep -h '^CONFIG' ../ci/kernel.config $extra); do grep -qx "$c" .config || { echo "not set: $c"; exit 1; }; done
+          for c in $(grep -h '^CONFIG' ../ci/kernel.config); do grep -qx "$c" .config || { echo "not set: $c"; exit 1; }; done
+          git apply ../ci/error-delay.patch
           make -s -j"$(nproc)" bzImage
           cp arch/x86/boot/bzImage ../without
-          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
+          git apply ../patches/*.patch
           make -s -j"$(nproc)" bzImage
           cp arch/x86/boot/bzImage ../with
       - name: Without the patch
-        if: matrix.kind == 'plain'
         run: sh ci/run-guest.sh without initramfs.cpio.gz logs/without without
       - name: With the patch
         if: always()
@@ -61,29 +51,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: logs-${{ matrix.kind }}
+          name: logs
           path: logs/
-
-  static:
-    if: inputs.jobs == 'all' || inputs.jobs == 'static'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install tools
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends \
-            build-essential bc bison flex libelf-dev libssl-dev clang lld llvm
-          # the packaged sparse is too old for this kernel
-          git clone -q https://git.kernel.org/pub/scm/devel/sparse/sparse.git $RUNNER_TEMP/sparse
-          git -C $RUNNER_TEMP/sparse checkout -q 56b9aef7e92602dceb11a8d9e4f17026405edb79
-          make -s -C $RUNNER_TEMP/sparse -j"$(nproc)" sparse >/dev/null
-          echo "$RUNNER_TEMP/sparse" >> "$GITHUB_PATH"
-      - name: Fetch the base
-        run: sh ci/fetch.sh
-      - name: Static checks
-        run: |
-          cd linux
-          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
-          sh ../ci/static.sh

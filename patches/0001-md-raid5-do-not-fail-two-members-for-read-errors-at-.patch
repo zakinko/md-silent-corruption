@@ -1,0 +1,56 @@
+From ac6435c004eea47fed714a2665a71780df7c9ca4 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 23 Dec 2026 18:28:14 +0900
+Subject: [PATCH] md/raid5: do not fail two members for read errors at once
+
+raid5_end_read_request() keeps a member with too many read errors, and
+records a bad block instead, when the array has no redundancy left.  It
+looks at mddev->degraded for that, which only changes once raid5_error()
+has run.  When two members reach the limit at the same time on two
+CPUs, neither sees the other, both are failed and a RAID5 array stops.
+
+Decide under device_lock, and clear In_sync there on the member that is
+to be failed, so that raid5_calc_degraded() counts it from then on.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ drivers/md/raid5.c | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/md/raid5.c b/drivers/md/raid5.c
+index 29d4f57e4b54..656cc7853da7 100644
+--- a/drivers/md/raid5.c
++++ b/drivers/md/raid5.c
+@@ -2851,7 +2851,28 @@ static void raid5_end_read_request(struct bio * bi)
+ 				(unsigned long long)s,
+ 				rdev->bdev);
+ 		} else if (atomic_read(&rdev->read_errors) > max_nr_stripes) {
+-			if (!test_bit(Faulty, &rdev->flags)) {
++			unsigned long flags;
++
++			/*
++			 * Another member may be on its way to raid5_error()
++			 * on another CPU.  Clearing In_sync under device_lock
++			 * makes raid5_calc_degraded() count this one already.
++			 */
++			spin_lock_irqsave(&conf->device_lock, flags);
++			if (test_bit(In_sync, &rdev->flags) &&
++			    raid5_calc_degraded(conf) >= conf->max_degraded)
++				set_bad = 1;
++			else
++				clear_bit(In_sync, &rdev->flags);
++			spin_unlock_irqrestore(&conf->device_lock, flags);
++
++			if (set_bad) {
++				pr_warn_ratelimited(
++					"md/raid:%s: read error not correctable (sector %llu on %pg).\n",
++					mdname(conf->mddev),
++					(unsigned long long)s,
++					rdev->bdev);
++			} else if (!test_bit(Faulty, &rdev->flags)) {
+ 				pr_warn("md/raid:%s: %d read_errors > %d stripes\n",
+ 				    mdname(conf->mddev),
+ 				    atomic_read(&rdev->read_errors),
+-- 
+2.54.0 (Apple Git-157)
+
