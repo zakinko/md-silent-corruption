@@ -1,4 +1,4 @@
-From 1dbbc32f9564b9f455c642568e96af55e9d5edf5 Mon Sep 17 00:00:00 2001
+From 067ecf0827b073dd89e8a3ddb9da5b085cde52df Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:35:13 +0900
 Subject: [PATCH] mdmonitor: copy a rebuilt slot back to its original position
@@ -27,17 +27,17 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile                        |   2 +-
  config.c                        |  28 +-
- copyback.c                      | 901 ++++++++++++++++++++++++++++++++
+ copyback.c                      | 922 ++++++++++++++++++++++++++++++++
  man/mdadm.8.in                  |  35 +-
- man/mdadm.conf.5.in             |  45 ++
+ man/mdadm.conf.5.in             |  46 ++
  mdadm.h                         |  14 +
  mdmonitor.c                     |  43 +-
  policy.c                        |  27 +
  tests/07monitor-copyback        | 116 ++++
- tests/07monitor-copyback-errors |  40 ++
+ tests/07monitor-copyback-errors |  55 ++
  tests/07monitor-copyback-levels |  18 +
- tests/env-copyback-template     | 159 ++++++
- 12 files changed, 1424 insertions(+), 4 deletions(-)
+ tests/env-copyback-template     | 160 ++++++
+ 12 files changed, 1462 insertions(+), 4 deletions(-)
  create mode 100644 copyback.c
  create mode 100644 tests/07monitor-copyback
  create mode 100644 tests/07monitor-copyback-errors
@@ -126,11 +126,11 @@ index 2556ce5a..78e18a7d 100644
  	load_conffile();
 diff --git a/copyback.c b/copyback.c
 new file mode 100644
-index 00000000..076249b6
+index 00000000..dc2e6b28
 --- /dev/null
 +++ b/copyback.c
-@@ -0,0 +1,901 @@
-+// SPDX-License-Identifier: GPL-2.0-only
+@@ -0,0 +1,922 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Copy a rebuilt slot back to its original position.
 + *
@@ -163,6 +163,8 @@ index 00000000..076249b6
 +/* adding the moved-off device back as a spare: tries, seconds apart */
 +#define CB_ADD_TRIES	(3)
 +#define CB_ADD_GAP	(60)
++/* passes the member to move can be unreadable before it is given up */
++#define CB_READ_TRIES	(3)
 +
 +/*
 + * What is known of one slot.  home follows the slot's in-sync member while
@@ -205,6 +207,8 @@ index 00000000..076249b6
 +	char ident[CB_IDENT_LEN];
 +	int uuid[4];
 +	int number;
++	/* passes these could not be read */
++	int unread;
 +	/* its corrected read error count when the copy started */
 +	unsigned long long errors;
 +	/* the device was seen to fail before the copy completed */
@@ -741,8 +745,12 @@ index 00000000..076249b6
 +	held = dev_open(nm, O_RDONLY);
 +	if (held >= 0) {
 +		same = cb_same_disk(arr, mdfd);
-+		if (same > 0)
++		if (same > 0) {
 +			ok = cb_add_spare(mdfd, devname, arr->from);
++			/* wiped by the failed add: not to be known again */
++			if (!ok && cb_same_disk(arr, mdfd) == 0)
++				arr->add_tries = CB_ADD_TRIES;
++		}
 +		close(held);
 +	}
 +	if (ok) {
@@ -842,7 +850,9 @@ index 00000000..076249b6
 +		/* sysfs can miss a device for a moment: wait a pass */
 +		if (arr->missing++ < 1)
 +			return;
-+		if (!dev && to && arr->synced && !arr->broke &&
++		/* removed by someone else once the slot was moved */
++		if (!dev && to && to->disk.raid_disk == arr->slot &&
++		    member_state(sra, to, "in_sync") &&
 +		    member_faulty(sra, to) == 0)
 +			cb_end(arr, COPYBACK_FINISHED,
 +			       "device gone from the array", event);
@@ -892,12 +902,13 @@ index 00000000..076249b6
 + * The lost slot that had its member at @path, unless this is the disk that
 + * left it, or one that a copyback was given up to: -1 when there is none.
 + */
-+static int cb_wanted(const struct cb_array *arr, const char *path, dev_t id,
-+		     const char *ident)
++static int cb_wanted(const struct cb_array *arr, int nr, const char *path,
++		     dev_t id, const char *ident)
 +{
 +	int s;
 +
-+	for (s = 0; s < arr->nr_slots; s++) {
++	/* there are records of more slots when the array has shrunk */
++	for (s = 0; s < nr; s++) {
 +		const struct cb_slot *sl = &arr->slots[s];
 +
 +		if (sl->lost && same_path(path, sl->home) &&
@@ -914,7 +925,7 @@ index 00000000..076249b6
 +		     copyback_event_fn event)
 +{
 +	struct mdinfo *dev;
-+	int slot = -1, mdfd;
++	int slot = -1, mdfd, frozen;
 +	dev_t to = 0;
 +
 +	for (dev = sra->devs; dev && slot < 0; dev = dev->next) {
@@ -926,7 +937,8 @@ index 00000000..076249b6
 +		if (disk_ident(to, arr->to_ident, sizeof(arr->to_ident)) < 0)
 +			continue;
 +		path = disk_id_path(to);
-+		slot = cb_wanted(arr, path, to, arr->to_ident);
++		slot = cb_wanted(arr, sra->array.raid_disks, path, to,
++				 arr->to_ident);
 +		free(path);
 +	}
 +	if (slot < 0)
@@ -940,31 +952,40 @@ index 00000000..076249b6
 +	arr->from = member_devid(dev);
 +	arr->to = to;
 +	arr->slot = slot;
++	snprintf(arr->disc, sizeof(arr->disc), "%s",
++		 map_dev(dev->disk.major, dev->disk.minor, 1));
 +	/* without its superblock it could not be known again once removed */
 +	if (disk_ident(arr->from, arr->ident, sizeof(arr->ident)) < 0 ||
 +	    member_super(mdfd, arr->from, arr->uuid, &arr->number) <= 0 ||
 +	    sysfs_get_ll(sra, dev, "errors", &arr->errors) != 0) {
++		if (++arr->unread >= CB_READ_TRIES) {
++			arr->unread = 0;
++			cb_give_up(arr, "cannot read the device", event);
++		}
 +		arr->from = 0;
 +		close(mdfd);
 +		return;
 +	}
-+	snprintf(arr->disc, sizeof(arr->disc), "%s",
-+		 map_dev(dev->disk.major, dev->disk.minor, 1));
++	arr->unread = 0;
 +	arr->broke = false;
 +	arr->synced = false;
 +	arr->missing = 0;
 +	arr->removed = false;
 +	arr->add_tries = 0;
 +	arr->add_next = 0;
++	/*
++	 * md only looks at the mark to attach a replacement.  Left there, the
++	 * member would be copied to any other spare if this copy fails, so it
++	 * is removed before md may attach one by itself.
++	 */
++	frozen = sysfs_freeze_array(sra);
 +	if (cb_replace(mdfd, devname, arr->from, to))
 +		event(COPYBACK_STARTED, arr->slots[slot].home, arr->disc);
 +	else
 +		cb_give_up(arr, "cannot replace the device", event);
-+	/*
-+	 * md only looks at the mark to attach a replacement.  Left there, the
-+	 * member would be copied to any other spare if this copy fails.
-+	 */
 +	sysfs_set_str(sra, dev, "state", "-want_replacement");
++	if (frozen > 0)
++		sysfs_set_str(sra, NULL, "sync_action", "idle");
 +	close(mdfd);
 +}
 +
@@ -1032,7 +1053,7 @@ index 00000000..076249b6
 +	sysfs_free(sra);
 +}
 diff --git a/man/mdadm.8.in b/man/mdadm.8.in
-index 7b9b87c7..e57686c1 100644
+index 7b9b87c7..069ef66b 100644
 --- a/man/mdadm.8.in
 +++ b/man/mdadm.8.in
 @@ -2593,6 +2593,37 @@ array, it will report a
@@ -1060,14 +1081,14 @@ index 7b9b87c7..e57686c1 100644
 +.TP
 +.B CopybackFinished
 +A copyback has completed, but the device the slot was copied from was
-+not made a spare again.  The reason is given.  Check the device before
-+adding it back by hand.
++not made a spare again.  The reason is in the mail and the system log.
++Check the device before adding it back by hand.
 +(syslog priority: Warning)
 +
 +.TP
 +.B CopybackFailed
 +A copyback did not start or has ended without the slot back at its position.
-+The reason is given.
++The reason is in the mail and the system log.
 +(syslog priority: Warning)
 +
  .TP
@@ -1085,10 +1106,10 @@ index 7b9b87c7..e57686c1 100644
  .B TestMessage
  cause Email to be sent.  All events cause the program to be run.
 diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
-index a5b3f323..60ce03a7 100644
+index a5b3f323..a17769c9 100644
 --- a/man/mdadm.conf.5.in
 +++ b/man/mdadm.conf.5.in
-@@ -621,6 +621,49 @@ metadata.
+@@ -621,6 +621,50 @@ metadata.
  Available parameter
  .I "sata_opal".
  
@@ -1120,10 +1141,10 @@ index a5b3f323..60ce03a7 100644
 +then removes it and adds it back as a spare, unless it had read errors
 +during the copy, has bad blocks or write errors recorded, was seen to
 +fail before the copy completed, or is not known to be the same disk.
-+A failure that leaves no such trace just as the copy ends, such as a
-+failed superblock write or a
++A failure that leaves no such trace, such as a failed superblock write or a
 +.B \-\-fail
-+by hand, is not noticed.
++by hand, is not noticed when the copy ends before the monitor next looks at
++the array.
 +
 +If the copy fails it is not tried again to the same disk.
 +
@@ -1131,14 +1152,15 @@ index a5b3f323..60ce03a7 100644
 +copied from is left faulty.
 +The positions are only kept in the monitor's memory.  It does not copy
 +back a slot whose member failed before the monitor was started or the
-+array was assembled.  Arrays with external metadata and clustered arrays are left alone, and
++array was assembled.
++Arrays with external metadata and clustered arrays are left alone, and
 +nothing is done with
 +.BR \-\-oneshot .
 +
  .TP
  .B PROBING
  The
-@@ -766,6 +809,8 @@ sync_speed_max=1000000
+@@ -766,6 +810,8 @@ sync_speed_max=1000000
  MONITORDELAY 60
  .br
  ENCRYPTION_NO_VERIFY sata_opal
@@ -1430,10 +1452,10 @@ index 00000000..cb19d15b
 +finish
 diff --git a/tests/07monitor-copyback-errors b/tests/07monitor-copyback-errors
 new file mode 100644
-index 00000000..1b21e4fd
+index 00000000..c50c0a81
 --- /dev/null
 +++ b/tests/07monitor-copyback-errors
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,55 @@
 +# The COPYBACK line: a device that md recorded errors for is not put back as
 +# a spare, and one that cannot be added at first is tried again.
 +. tests/env-copyback-template
@@ -1473,6 +1495,21 @@ index 00000000..1b21e4fd
 +stop_monitor
 +stop_array
 +
++# Someone else removes the device before the monitor sees that the copy ended.
++fail_slot2 "COPYBACK yes"
++slow_copyback 4000
++kill -STOP $mpid
++full_speed
++check wait
++mdadm $md0 --remove $s3
++kill -CONT $mpid
++wait_event CopybackFinished
++seen "CopybackSpareAdded|CopybackFailed" && die "taken for a failed copy"
++in_slot $d4 2
++data_good
++stop_monitor
++stop_array
++
 +finish
 diff --git a/tests/07monitor-copyback-levels b/tests/07monitor-copyback-levels
 new file mode 100644
@@ -1500,10 +1537,10 @@ index 00000000..10886caa
 +finish
 diff --git a/tests/env-copyback-template b/tests/env-copyback-template
 new file mode 100644
-index 00000000..b94209a5
+index 00000000..15e9013d
 --- /dev/null
 +++ b/tests/env-copyback-template
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,160 @@
 +# Disks, monitor and helpers for the tests of the COPYBACK line.
 +
 +# Parameters only apply when the module is loaded, so start from scratch.
@@ -1574,6 +1611,7 @@ index 00000000..b94209a5
 +}
 +
 +stop_monitor() {
++	kill -0 $mpid 2>/dev/null || die "the monitor has ended"
 +	kill $mpid
 +	wait $mpid 2>/dev/null
 +	mpid=
