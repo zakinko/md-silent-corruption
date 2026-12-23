@@ -5,7 +5,7 @@ concurrency:
   group: copyback-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  all:
+  static:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -25,20 +25,6 @@ jobs:
       - name: build
         run: |
           for t in base fix; do make -C $t -j4 BINDIR=/usr/sbin all >b-$t.log 2>&1 || { tail -40 b-$t.log; exit 1; }; done
-      - name: test
-        run: |
-          sudo modprobe raid456; modinfo scsi_debug | head -3; uname -r
-          sudo systemctl stop multipathd.socket multipathd udisks2 2>/dev/null || true
-          d=$PWD/inst
-          sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
-          sudo mkdir -p /mnt/t
-          cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
-          set +e
-          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=07monitor-copyback --save-logs --logdir=/mnt/t/logs; rc=$?
-          sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -100 "$1"' _ {} \; 2>/dev/null
-          sudo sh -c 'cat /mnt/t/copyback-events; cat /mnt/t/copyback-monitor'
-          grep -q SKIPPING /mnt/t/logs/07monitor-copyback.log && { echo "test was skipped"; exit 1; }
-          exit $rc
       - name: checkpatch
         if: always()
         run: |
@@ -89,3 +75,45 @@ jobs:
             echo "new $k: $n"; [ "$n" -eq 0 ] || bad=1
           done
           exit $bad
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        t: [07monitor-copyback, 07monitor-copyback-errors, 07monitor-copyback-levels, 07monitor-copyback-attach]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: deps
+        run: |
+          sudo apt-get update -q
+          P="make gcc clang libudev-dev"
+          sudo apt-get install -y -q --no-install-recommends $P "linux-modules-extra-$(uname -r)" || sudo apt-get install -y -q --no-install-recommends $P
+      - name: trees
+        run: |
+          git clone -q https://github.com/md-raid-utilities/mdadm.git base
+          git -C base checkout -q 58489627
+          cp -a base fix
+          (cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/0001-*.patch && git log --oneline -2)
+          if [ ${{ matrix.t }} = 07monitor-copyback-attach ]; then
+            cp ci/ci/07monitor-copyback-attach fix/tests/
+            sed -i 's/^#define CB_ATTACH_WAIT.*/#define CB_ATTACH_WAIT 5/' fix/copyback.c
+          fi
+      - name: build
+        run: |
+          for t in fix; do make -C $t -j4 BINDIR=/usr/sbin all >b-$t.log 2>&1 || { tail -40 b-$t.log; exit 1; }; done
+      - name: test
+        run: |
+          sudo modprobe raid456; modinfo scsi_debug | head -3; uname -r
+          sudo systemctl stop multipathd.socket multipathd udisks2 2>/dev/null || true
+          d=$PWD/inst
+          sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
+          sudo mkdir -p /mnt/t
+          cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
+          set +e
+          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=${{ matrix.t }} --save-logs --logdir=/mnt/t/logs; rc=$?
+          sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -100 "$1"' _ {} \; 2>/dev/null
+          sudo sh -c 'cat /mnt/t/copyback-events; cat /mnt/t/copyback-monitor'
+          grep -q SKIPPING /mnt/t/logs/${{ matrix.t }}.log && { echo "test was skipped"; exit 1; }
+          exit $rc

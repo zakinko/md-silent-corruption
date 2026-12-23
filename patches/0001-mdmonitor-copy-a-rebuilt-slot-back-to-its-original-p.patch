@@ -1,4 +1,4 @@
-From 4955772975ca6e90f8ec1896e34ca574c8f42660 Mon Sep 17 00:00:00 2001
+From 76ef5a6ef6b882d655dc91a0423ecf32d8a39391 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:35:13 +0900
 Subject: [PATCH] mdmonitor: copy a rebuilt slot back to its original position
@@ -27,18 +27,24 @@ without the new line.
 
 Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
- Makefile                 |   2 +-
- config.c                 |  28 +-
- copyback.c               | 860 +++++++++++++++++++++++++++++++++++++++
- man/mdadm.8.in           |  44 +-
- man/mdadm.conf.5.in      |  44 ++
- mdadm.h                  |  15 +
- mdmonitor.c              |  47 ++-
- policy.c                 |  27 ++
- tests/07monitor-copyback | 218 ++++++++++
- 9 files changed, 1281 insertions(+), 4 deletions(-)
+ Makefile                        |   2 +-
+ config.c                        |  28 +-
+ copyback.c                      | 860 ++++++++++++++++++++++++++++++++
+ man/mdadm.8.in                  |  44 +-
+ man/mdadm.conf.5.in             |  44 ++
+ mdadm.h                         |  15 +
+ mdmonitor.c                     |  47 +-
+ policy.c                        |  27 +
+ tests/07monitor-copyback        |  91 ++++
+ tests/07monitor-copyback-errors |  38 ++
+ tests/07monitor-copyback-levels |  17 +
+ tests/env-copyback-template     | 136 +++++
+ 12 files changed, 1345 insertions(+), 4 deletions(-)
  create mode 100644 copyback.c
  create mode 100644 tests/07monitor-copyback
+ create mode 100644 tests/07monitor-copyback-errors
+ create mode 100644 tests/07monitor-copyback-levels
+ create mode 100644 tests/env-copyback-template
 
 diff --git a/Makefile b/Makefile
 index df6ca60b..ea9aa419 100644
@@ -1276,138 +1282,13 @@ index cd0e6391..a5a52aa9 100644
  	struct mdinfo disk;
 diff --git a/tests/07monitor-copyback b/tests/07monitor-copyback
 new file mode 100644
-index 00000000..16316240
+index 00000000..c9be070e
 --- /dev/null
 +++ b/tests/07monitor-copyback
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,91 @@
 +# The COPYBACK line: the monitor copies a slot that was rebuilt on a
 +# spare back to a new disk at the slot's original position.
-+
-+# Parameters only apply when the module is loaded, so start from scratch.
-+if [ -d /sys/module/scsi_debug ]; then
-+	udevadm settle
-+	rmmod scsi_debug || skip "scsi_debug is loaded and in use"
-+fi
-+# One store per host: by default every scsi_debug disk shares one store,
-+# and md then finds the same superblock on all of them.
-+modprobe scsi_debug add_host=5 per_host_store=1 dev_size_mb=64 2>/dev/null ||
-+	skip "scsi_debug is not available"
-+udevadm settle
-+set -- $(for h in /sys/bus/pseudo/drivers/scsi_debug/adapter*/host*/target*/*/block/*; do
-+	basename $h; done)
-+[ $# -eq 5 ] || { rmmod scsi_debug; skip "scsi_debug gave $# disks"; }
-+d0=$1 d1=$2 d2=$3 d3=$4 d4=$5
-+s0=/dev/$1 s1=/dev/$2 s2=/dev/$3 s3=/dev/$4 s4=/dev/$5
-+
-+# Give the first four disks a position: the monitor only compares names,
-+# so these stand in for the bays of an enclosure.  $d4 is a new disk, put
-+# in the bay of $d2 by pointing that name at it.
-+mkdir -p /dev/disk/by-path
-+positions() {
-+	local d
-+	for d in $d0 $d1 $d2 $d3; do
-+		ln -sfn ../../$d /dev/disk/by-path/mdadm-test-$d
-+	done
-+}
-+positions
-+
-+# Whatever way the test ends, leave nothing behind.
-+mpid=
-+cleanup() {
-+	[ -n "$mpid" ] && kill $mpid 2>/dev/null && wait $mpid 2>/dev/null
-+	echo system > /sys/block/md0/md/sync_speed_max 2>/dev/null
-+	mdadm -S $md0 2>/dev/null
-+	mdadm --zero-superblock $s0 $s1 $s2 $s3 $s4 2>/dev/null
-+	rm -f /dev/disk/by-path/mdadm-test-*
-+	# udev may still hold the disks open after the array is stopped.
-+	udevadm settle
-+	for i in $(seq 10); do
-+		rmmod scsi_debug 2>/dev/null && break
-+		sleep 1
-+	done
-+}
-+trap cleanup EXIT
-+
-+events=$targetdir/copyback-events
-+prog=$targetdir/copyback-prog
-+conf=$targetdir/copyback.conf
-+log=$targetdir/copyback-monitor
-+cat > $prog <<EOF
-+#!/bin/sh
-+echo "\$1 \$2 \$3" >> $events
-+EOF
-+chmod +x $prog
-+
-+start_monitor() {
-+	: > $events
-+	: > $log
-+	echo "$1" > $conf
-+	# --no-sharing: a system mdmonitor may already hold the scan-mode lock
-+	mdadm --monitor --no-sharing --delay=1 --config=$conf --program=$prog $md0 \
-+		2>>$log &
-+	mpid=$!
-+}
-+
-+stop_monitor() {
-+	kill $mpid
-+	wait $mpid 2>/dev/null
-+	mpid=
-+}
-+
-+seen() {
-+	grep -qE "^($1) " $events
-+}
-+
-+wait_event() {
-+	local i
-+	for i in $(seq ${2:-30}); do
-+		seen $1 && return 0
-+		sleep 1
-+	done
-+	cat $events $log
-+	die "no $1 event"
-+}
-+
-+in_slot() {
-+	local s=$(cat /sys/block/md0/md/dev-$1/slot 2>/dev/null)
-+	[ "$s" = $2 ] || die "$1 is in slot '$s', not $2"
-+}
-+
-+# Slot 2 fails and is rebuilt on the spare $d3.
-+fail_slot2() {
-+	mdadm -CR $md0 -l5 -n3 --assume-clean $s0 $s1 $s2
-+	mdadm $md0 --add $s3
-+	start_monitor "$1"
-+	sleep 3
-+	mdadm $md0 --fail $s2
-+	check wait
-+	mdadm $md0 --remove $s2
-+	in_slot $d3 2
-+	sleep 3
-+}
-+
-+# The new disk $d4 is put in the bay of $d2 and added.
-+new_disk() {
-+	ln -sfn ../../$d4 /dev/disk/by-path/mdadm-test-$d2
-+	mdadm $md0 --add $s4
-+}
-+
-+# The same, with the copy held to $1 KB/s.
-+slow_copyback() {
-+	echo $1 > /sys/block/md0/md/sync_speed_max
-+	new_disk
-+	wait_event CopybackStarted
-+}
-+
-+full_speed() {
-+	echo system > /sys/block/md0/md/sync_speed_max
-+}
-+
-+stop_array() {
-+	mdadm -S $md0
-+	mdadm --zero-superblock $s0 $s1 $s2 $s3 $s4 2>/dev/null
-+	positions
-+}
++. tests/env-copyback-template
 +
 +fail_slot2 "COPYBACK yes"
 +seen CopybackStarted && die "copyback without a disk at the position"
@@ -1495,9 +1376,216 @@ index 00000000..16316240
 +	die "--scan with only a COPYBACK line did not run"
 +grep -q "not monitoring" $log && die "--scan ignored the COPYBACK line"
 +
-+trap - EXIT
-+cleanup
-+if [ -d /sys/module/scsi_debug ]; then die "cannot unload scsi_debug"; fi
++finish
+diff --git a/tests/07monitor-copyback-errors b/tests/07monitor-copyback-errors
+new file mode 100644
+index 00000000..5308287e
+--- /dev/null
++++ b/tests/07monitor-copyback-errors
+@@ -0,0 +1,38 @@
++# The COPYBACK line: a device that md recorded errors for is not put back as
++# a spare, and one that cannot be added at first is tried again.
++. tests/env-copyback-template
++
++# What md records against $d3 during the copy, set by hand in sysfs.
++for err in "errors 1" "state write_error" "bad_blocks 8 8"; do
++	set -- $err
++	fail_slot2 "COPYBACK yes"
++	slow_copyback 4000
++	echo "${@:2}" > /sys/block/md0/md/dev-$d3/$1
++	full_speed
++	check wait
++	wait_event CopybackFinished
++	sleep 2
++	seen "CopybackSpareAdded|CopybackFailed" && die "$d3 was put back with $1 set"
++	in_slot $d4 2
++	grep -qw faulty /sys/block/md0/md/dev-$d3/state || die "$d3 is not left faulty"
++	stop_monitor
++	stop_array
++done
++
++# md does not take a read-only device: the add fails until that is over.
++fail_slot2 "COPYBACK yes"
++slow_copyback 4000
++blockdev --setro $s3
++full_speed
++check wait
++sleep 5
++blockdev --setrw $s3
++[ -e /sys/block/md0/md/dev-$d3 ] && die "$d3 was not removed, or was added read-only"
++seen "CopybackSpareAdded|CopybackFinished|CopybackFailed" && die "gave up at once"
++wait_event CopybackSpareAdded 90
++in_slot $d4 2
++in_slot $d3 none
++stop_monitor
++stop_array
++
++finish
+diff --git a/tests/07monitor-copyback-levels b/tests/07monitor-copyback-levels
+new file mode 100644
+index 00000000..80aefa12
+--- /dev/null
++++ b/tests/07monitor-copyback-levels
+@@ -0,0 +1,17 @@
++# The COPYBACK line with the other levels that can rebuild a member.
++. tests/env-copyback-template
++
++for level in 1 6 10; do
++	fail_slot2 "COPYBACK yes"
++	new_disk
++	wait_event CopybackStarted
++	check wait
++	wait_event CopybackSpareAdded
++	in_slot $d4 2
++	in_slot $d3 none
++	seen "CopybackFinished|CopybackFailed" && die "raid$level: more than one end reported"
++	stop_monitor
++	stop_array
++done
++
++finish
+diff --git a/tests/env-copyback-template b/tests/env-copyback-template
+new file mode 100644
+index 00000000..cad7a3e1
+--- /dev/null
++++ b/tests/env-copyback-template
+@@ -0,0 +1,136 @@
++# Disks, monitor and helpers for the tests of the COPYBACK line.
++
++# Parameters only apply when the module is loaded, so start from scratch.
++if [ -d /sys/module/scsi_debug ]; then
++	udevadm settle
++	rmmod scsi_debug || skip "scsi_debug is loaded and in use"
++fi
++# One store per host: by default every scsi_debug disk shares one store,
++# and md then finds the same superblock on all of them.
++modprobe scsi_debug add_host=6 per_host_store=1 dev_size_mb=64 2>/dev/null ||
++	skip "scsi_debug is not available"
++udevadm settle
++set -- $(for h in /sys/bus/pseudo/drivers/scsi_debug/adapter*/host*/target*/*/block/*; do
++	basename $h; done)
++[ $# -eq 6 ] || { rmmod scsi_debug; skip "scsi_debug gave $# disks"; }
++d0=$1 d1=$2 d2=$3 d3=$4 d4=$5 d5=$6
++s0=/dev/$1 s1=/dev/$2 s2=/dev/$3 s3=/dev/$4 s4=/dev/$5 s5=/dev/$6
++
++# Give the first four disks a position: the monitor only compares names,
++# so these stand in for the bays of an enclosure.  $d4 is a new disk, put
++# in the bay of $d2 by pointing that name at it.
++mkdir -p /dev/disk/by-path
++positions() {
++	local d
++	for d in $d0 $d1 $d2 $d3; do
++		ln -sfn ../../$d /dev/disk/by-path/mdadm-test-$d
++	done
++}
++positions
++
++# Whatever way the test ends, leave nothing behind.
++mpid=
++cleanup() {
++	[ -n "$mpid" ] && kill $mpid 2>/dev/null && wait $mpid 2>/dev/null
++	echo system > /sys/block/md0/md/sync_speed_max 2>/dev/null
++	mdadm -S $md0 2>/dev/null
++	mdadm --zero-superblock $s0 $s1 $s2 $s3 $s4 $s5 2>/dev/null
++	rm -f /dev/disk/by-path/mdadm-test-*
++	# udev may still hold the disks open after the array is stopped.
++	udevadm settle
++	for i in $(seq 10); do
++		rmmod scsi_debug 2>/dev/null && break
++		sleep 1
++	done
++}
++trap cleanup EXIT
++
++events=$targetdir/copyback-events
++prog=$targetdir/copyback-prog
++conf=$targetdir/copyback.conf
++log=$targetdir/copyback-monitor
++cat > $prog <<EOF
++#!/bin/sh
++echo "\$1 \$2 \$3" >> $events
++EOF
++chmod +x $prog
++
++start_monitor() {
++	: > $events
++	: > $log
++	echo "$1" > $conf
++	# --no-sharing: a system mdmonitor may already hold the scan-mode lock
++	mdadm --monitor --no-sharing --delay=1 --config=$conf --program=$prog $md0 \
++		2>>$log &
++	mpid=$!
++}
++
++stop_monitor() {
++	kill $mpid
++	wait $mpid 2>/dev/null
++	mpid=
++}
++
++seen() {
++	grep -qE "^($1) " $events
++}
++
++wait_event() {
++	local i
++	for i in $(seq ${2:-30}); do
++		seen $1 && return 0
++		sleep 1
++	done
++	cat $events $log
++	die "no $1 event"
++}
++
++in_slot() {
++	local s=$(cat /sys/block/md0/md/dev-$1/slot 2>/dev/null)
++	[ "$s" = $2 ] || die "$1 is in slot '$s', not $2"
++}
++
++# Slot 2 fails and is rebuilt on the spare $d3.
++level=5
++fail_slot2() {
++	set -- "$1" $s0 $s1 $s2
++	[ $level = 6 ] && set -- "$@" $s5
++	mdadm -CR $md0 -l$level -n$(($# - 1)) --assume-clean "${@:2}"
++	mdadm $md0 --add $s3
++	start_monitor "$1"
++	sleep 3
++	mdadm $md0 --fail $s2
++	check wait
++	mdadm $md0 --remove $s2
++	in_slot $d3 2
++	sleep 3
++}
++
++# The new disk $d4 is put in the bay of $d2 and added.
++new_disk() {
++	ln -sfn ../../$d4 /dev/disk/by-path/mdadm-test-$d2
++	mdadm $md0 --add $s4
++}
++
++# The same, with the copy held to $1 KB/s.
++slow_copyback() {
++	echo $1 > /sys/block/md0/md/sync_speed_max
++	new_disk
++	wait_event CopybackStarted
++}
++
++full_speed() {
++	echo system > /sys/block/md0/md/sync_speed_max
++}
++
++stop_array() {
++	mdadm -S $md0
++	mdadm --zero-superblock $s0 $s1 $s2 $s3 $s4 $s5 2>/dev/null
++	positions
++}
++
++finish() {
++	trap - EXIT
++	cleanup
++	if [ -d /sys/module/scsi_debug ]; then die "cannot unload scsi_debug"; fi
++}
 -- 
 2.54.0 (Apple Git-157)
 

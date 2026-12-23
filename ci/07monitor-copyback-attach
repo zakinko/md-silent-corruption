@@ -1,0 +1,24 @@
+# CI only, with CB_ATTACH_WAIT cut to 5 seconds: md never attaches the
+# target, as a read-only array starts no recovery.
+. tests/env-copyback-template
+
+fail_slot2 "COPYBACK yes"
+mdadm --zero-superblock $s2
+mdadm $md0 --add $s2
+new_disk
+wait_event CopybackDeferred
+for i in $(seq 10); do mdadm --readonly $md0 && break; sleep 1; done
+grep -q 1 /sys/block/md0/ro || die "not read-only"
+echo remove > /sys/block/md0/md/dev-$d2/state
+wait_event CopybackStarted
+grep -qw want_replacement /sys/block/md0/md/dev-$d3/state || die "not marked"
+in_slot $d4 none
+wait_event CopybackFailed
+sleep 2
+grep -qw want_replacement /sys/block/md0/md/dev-$d3/state && die "still marked"
+in_slot $d3 2
+[ $(grep -c CopybackStarted $events) = 1 ] || die "started again"
+stop_monitor
+mdadm --readwrite $md0
+stop_array
+finish
