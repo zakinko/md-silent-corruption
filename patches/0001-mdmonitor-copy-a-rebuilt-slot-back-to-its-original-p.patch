@@ -1,4 +1,4 @@
-From 18138f935ff343fcd94ad2a2502bd7ebd5d9a949 Mon Sep 17 00:00:00 2001
+From bc9bbc79672d3f993a7691edc0819ab3f8cf79dc Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:35:13 +0900
 Subject: [PATCH] mdmonitor: copy a rebuilt slot back to its original position
@@ -126,7 +126,7 @@ index 2556ce5a..78e18a7d 100644
  	load_conffile();
 diff --git a/copyback.c b/copyback.c
 new file mode 100644
-index 00000000..8d275d55
+index 00000000..076249b6
 --- /dev/null
 +++ b/copyback.c
 @@ -0,0 +1,901 @@
@@ -642,7 +642,7 @@ index 00000000..8d275d55
 +static bool cb_add_spare(int mdfd, char *devname, dev_t devid)
 +{
 +	struct mddev_dev dv = { .disposition = 'S' };
-+	char *node = map_dev(major(devid), minor(devid), 0);
++	char *node = map_dev((int)major(devid), (int)minor(devid), 0);
 +	dev_t rdev;
 +	bool ok;
 +
