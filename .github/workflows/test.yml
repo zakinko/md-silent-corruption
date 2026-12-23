@@ -1,0 +1,47 @@
+name: test
+on:
+  workflow_dispatch:
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  raid1check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: deps
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends make gcc clang libudev-dev sparse cppcheck perl man-db groff
+          sudo apt-get install -y -q --no-install-recommends linux-modules-extra-$(uname -r) || true
+      - name: tree
+        run: |
+          git clone -q https://github.com/md-raid-utilities/mdadm.git fix
+          cd fix && git checkout -q 58489627
+          git apply ../ci/patches/*.patch && git status --short
+      - name: build
+        run: make -C fix -j4 BINDIR=/usr/sbin everything raid1check
+      - name: test
+        run: |
+          uname -r; sudo modprobe raid1; sudo modprobe raid456 || true
+          cd fix; sudo mkdir -p /mnt/t
+          sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
+          sudo make BINDIR=/usr/sbin install-bin >/dev/null
+          sudo ./test --first-free-loop --tests=19raid1check --save-logs --logdir=/mnt/t/logs && r=0 || r=1
+          for f in $(sudo find /mnt/t/logs -type f); do echo "--- $f"; sudo tail -c 12000 $f; done
+          exit $r
+      - name: strict warnings
+        if: always()
+        run: |
+          cd fix; o=raid1check
+          W="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wimplicit-fallthrough"
+          for cc in gcc clang; do
+            x=; [ $cc = gcc ] && x="-Wduplicated-cond -Wlogical-op"
+            rm -f $o.o; echo "== $cc"; make CC=$cc CWFLAGS="$W $x" $o.o 2>&1 | grep -E "$o\.c:[0-9]+:[0-9]+: (warning|error)" || true
+          done
+          echo "== gcc -fanalyzer"; rm -f $o.o; make CC=gcc CWFLAGS="-Wall -fanalyzer" $o.o 2>&1 | grep -E "$o\.c:[0-9]+:[0-9]+: warning" || true
+          echo "== sparse"; sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H $o.c 2>&1 | grep "^$o.c" || true
+          echo "== cppcheck"; cppcheck --enable=warning,style,portability --inline-suppr -q $o.c 2>&1 | grep "^$o.c" || true
+          man -l --warnings man/raid1check.8 >/dev/null
