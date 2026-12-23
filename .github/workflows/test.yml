@@ -3,20 +3,18 @@ name: test
 on:
   workflow_dispatch:
     inputs:
-      cases:
-        description: 'cases of ci/run-guest.sh, all if empty'
-        default: ''
+      rounds:
+        description: 'arrays per case'
+        default: '300'
 
 concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  qemu:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    env:
-      CASES: ${{ inputs.cases }}
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -24,8 +22,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends \
             build-essential bc bison flex libelf-dev libssl-dev cpio \
-            busybox-static mdadm qemu-system-x86
-          sudo chmod 666 /dev/kvm
+            busybox-static mdadm
       - name: Fetch the base
         run: sh ci/fetch.sh
       - name: Build without and with the patch
@@ -43,13 +40,53 @@ jobs:
           git apply ../patches/*.patch
           make -s -j"$(nproc)" bzImage
           cp arch/x86/boot/bzImage ../with
-      - name: Without the patch
-        run: sh ci/run-guest.sh without initramfs.cpio.gz logs/without without
-      - name: With the patch
-        if: always()
-        run: sh ci/run-guest.sh with initramfs.cpio.gz logs/with with
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: logs
-          path: logs/
+          name: kernels
+          path: |
+            without
+            with
+            initramfs.cpio.gz
+
+  guest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: [without, with]
+        case: [delay-0, delay-1, delay-20]
+    env:
+      CASES: ${{ matrix.case }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: kernels }
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends qemu-system-x86
+          sudo chmod 666 /dev/kvm
+          sh ci/run-guest.sh ${{ matrix.kernel }} initramfs.cpio.gz logs ${{ matrix.kernel }}
+
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev clang lld llvm sparse codespell \
+            libsqlite3-dev sqlite3 libdbd-sqlite3-perl libtry-tiny-perl
+          git clone -q --depth 1 https://repo.or.cz/smatch.git "$RUNNER_TEMP/smatch"
+          make -s -C "$RUNNER_TEMP/smatch" -j"$(nproc)"
+          echo "$RUNNER_TEMP/smatch" >> "$GITHUB_PATH"
+      - run: sh ci/fetch.sh
+      - name: Static checks
+        run: |
+          cd linux
+          git -c user.name=ci -c user.email=ci@localhost am -q ../patches/*.patch
+          sh ../ci/static-check.sh 1

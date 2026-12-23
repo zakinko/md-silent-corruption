@@ -2,7 +2,7 @@
 # Runs in the guest: guest.sh <case>, the case being delay-<ms>.
 c=$1 ms=${1#delay-} C=/sys/kernel/config/nullb S=/sys/block/md0/md
 D="/dev/nullb0 /dev/nullb1 /dev/nullb2"
-rounds=60 none=0 one=0 two=0 odd=0
+rounds=${rounds:-60} none=0 one=0 two=0 odd=0
 mount -t configfs configfs /sys/kernel/config 2>/dev/null
 echo "=== $c, $(uname -r), $(nproc) CPUs"
 for i in 0 1 2; do
