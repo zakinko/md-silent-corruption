@@ -1,4 +1,4 @@
-From f2ed05eecfb42a00b072624763cbd1397f678ce2 Mon Sep 17 00:00:00 2001
+From 4955772975ca6e90f8ec1896e34ca574c8f42660 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:35:13 +0900
 Subject: [PATCH] mdmonitor: copy a rebuilt slot back to its original position
@@ -35,8 +35,8 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h                  |  15 +
  mdmonitor.c              |  47 ++-
  policy.c                 |  27 ++
- tests/07monitor-copyback | 217 ++++++++++
- 9 files changed, 1280 insertions(+), 4 deletions(-)
+ tests/07monitor-copyback | 218 ++++++++++
+ 9 files changed, 1281 insertions(+), 4 deletions(-)
  create mode 100644 copyback.c
  create mode 100644 tests/07monitor-copyback
 
@@ -1276,10 +1276,10 @@ index cd0e6391..a5a52aa9 100644
  	struct mdinfo disk;
 diff --git a/tests/07monitor-copyback b/tests/07monitor-copyback
 new file mode 100644
-index 00000000..d6411453
+index 00000000..16316240
 --- /dev/null
 +++ b/tests/07monitor-copyback
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,218 @@
 +# The COPYBACK line: the monitor copies a slot that was rebuilt on a
 +# spare back to a new disk at the slot's original position.
 +
@@ -1422,6 +1422,7 @@ index 00000000..d6411453
 +seen CopybackStarted && die "copyback with two spares"
 +mdadm $md0 --remove $s2
 +wait_event CopybackStarted
++check wait
 +wait_event CopybackSpareAdded
 +in_slot $d4 2
 +in_slot $d3 none
