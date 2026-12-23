@@ -29,6 +29,7 @@ jobs:
           cd fix; sudo mkdir -p /mnt/t
           sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
           sudo make BINDIR=/usr/sbin install-bin >/dev/null
+          sudo install -m 755 raid1check /usr/sbin/
           sudo ./test --first-free-loop --tests=19raid1check --save-logs --logdir=/mnt/t/logs && r=0 || r=1
           for f in $(sudo find /mnt/t/logs -type f); do echo "--- $f"; sudo tail -c 12000 $f; done
           exit $r
