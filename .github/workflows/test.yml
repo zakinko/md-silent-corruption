@@ -14,7 +14,7 @@ jobs:
       - name: deps
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends make gcc clang libudev-dev sparse cppcheck perl man-db groff
+          sudo apt-get install -y -q --no-install-recommends make gcc clang libudev-dev sparse cppcheck perl man-db groff dmsetup
           sudo apt-get install -y -q --no-install-recommends linux-modules-extra-$(uname -r) || true
       - name: tree
         run: |
@@ -32,8 +32,25 @@ jobs:
           sudo ./test --first-free-loop --tests=19raid1check --save-logs --logdir=/mnt/t/logs && r=0 || r=1
           for f in $(sudo find /mnt/t/logs -type f); do echo "--- $f"; sudo tail -c 12000 $f; done
           exit $r
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: deps
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends make gcc clang libudev-dev sparse cppcheck perl man-db groff dmsetup
+          sudo apt-get install -y -q --no-install-recommends linux-modules-extra-$(uname -r) || true
+      - name: tree
+        run: |
+          git clone -q https://github.com/md-raid-utilities/mdadm.git fix
+          cd fix && git checkout -q 58489627
+          git apply ../ci/patches/*.patch && git status --short
+      - name: build
+        run: make -C fix -j4 BINDIR=/usr/sbin everything raid1check
       - name: strict warnings
-        if: always()
         run: |
           cd fix; o=raid1check
           W="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wimplicit-fallthrough"
