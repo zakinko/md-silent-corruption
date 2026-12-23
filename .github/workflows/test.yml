@@ -59,6 +59,7 @@ jobs:
             x=; [ $cc = gcc ] && x="-Wduplicated-cond -Wlogical-op"
             rm -f $o.o; echo "== $cc"; make CC=$cc CWFLAGS="$W $x" $o.o 2>&1 | grep -E "$o\.c:[0-9]+:[0-9]+: (warning|error)" || true
           done
+          for t in raid6check raid1check; do rm -f $t.o; echo "$t.c: $(make CC=gcc CWFLAGS="$W" $t.o 2>&1 | grep -c "$t\.c:.*Wsign-conversion") sign-conversion, $(wc -l < $t.c) lines"; done
           echo "== gcc -fanalyzer"; rm -f $o.o; make CC=gcc CWFLAGS="-Wall -fanalyzer" $o.o 2>&1 | grep -E "$o\.c:[0-9]+:[0-9]+: warning" || true
           echo "== sparse"; sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H $o.c 2>&1 | grep "^$o.c" || true
           echo "== cppcheck"; cppcheck --enable=warning,style,portability --inline-suppr -q $o.c 2>&1 | grep "^$o.c" || true

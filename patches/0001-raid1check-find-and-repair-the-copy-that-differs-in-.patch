@@ -1,4 +1,4 @@
-From 76675f15c8648b97fb35094e2f75c2bb3195ed02 Mon Sep 17 00:00:00 2001
+From f95ed6264afece2bffb9e1f398d78fc89b7a1971 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:33:34 +0900
 Subject: [PATCH] raid1check: find and repair the copy that differs in a RAID1
@@ -22,8 +22,8 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  man/Makefile       |   7 +-
  man/raid1check.8   | 134 +++++++++
  raid1check.c       | 700 +++++++++++++++++++++++++++++++++++++++++++++
- tests/19raid1check | 220 ++++++++++++++
- 6 files changed, 1069 insertions(+), 6 deletions(-)
+ tests/19raid1check | 222 ++++++++++++++
+ 6 files changed, 1071 insertions(+), 6 deletions(-)
  create mode 100644 man/raid1check.8
  create mode 100644 raid1check.c
  create mode 100644 tests/19raid1check
@@ -973,10 +973,10 @@ index 00000000..e0ff21ee
 +}
 diff --git a/tests/19raid1check b/tests/19raid1check
 new file mode 100644
-index 00000000..6b7fd822
+index 00000000..761688fb
 --- /dev/null
 +++ b/tests/19raid1check
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,222 @@
 +#
 +# raid1check has to name the copy that differs, repair it only when asked to
 +# and only from a majority, and leave everything else alone.
@@ -1163,6 +1163,8 @@ index 00000000..6b7fd822
 +if command -v dmsetup > /dev/null; then
 +	mdadm -S $md0
 +	size=$(blockdev --getsz "$dev1")
++	# udev would assemble the old superblock found on the new device
++	mdadm --zero-superblock "$dev1"
 +	dmsetup create raid1check --table "0 $size linear $dev1 0"
 +	mdadm -CR $md0 -l1 -n3 --assume-clean --bitmap=none "$dev0" \
 +	    /dev/mapper/raid1check "$dev2"
@@ -1197,6 +1199,3 @@ index 00000000..6b7fd822
 +run_raid1check 2 $md0 0 0
 +expect "fewer than three copies"
 +mdadm -S $md0
--- 
-2.54.0 (Apple Git-157)
-
