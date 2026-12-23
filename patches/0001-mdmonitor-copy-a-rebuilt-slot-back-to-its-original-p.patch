@@ -1,4 +1,4 @@
-From 6c9748e6e9f7af18c7fd564a8edca2a929f6ef08 Mon Sep 17 00:00:00 2001
+From 7fe8d367af97fc9728cd7ae6636714290975ec52 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:35:13 +0900
 Subject: [PATCH] mdmonitor: copy a rebuilt slot back to its original position
@@ -27,17 +27,17 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  Makefile                        |   2 +-
  config.c                        |  28 +-
- copyback.c                      | 922 ++++++++++++++++++++++++++++++++
+ copyback.c                      | 933 ++++++++++++++++++++++++++++++++
  man/mdadm.8.in                  |  35 +-
  man/mdadm.conf.5.in             |  46 ++
  mdadm.h                         |  14 +
  mdmonitor.c                     |  43 +-
  policy.c                        |  27 +
- tests/07monitor-copyback        | 120 +++++
+ tests/07monitor-copyback        | 120 ++++
  tests/07monitor-copyback-errors |  55 ++
  tests/07monitor-copyback-levels |  18 +
  tests/env-copyback-template     | 164 ++++++
- 12 files changed, 1470 insertions(+), 4 deletions(-)
+ 12 files changed, 1481 insertions(+), 4 deletions(-)
  create mode 100644 copyback.c
  create mode 100644 tests/07monitor-copyback
  create mode 100644 tests/07monitor-copyback-errors
@@ -126,10 +126,10 @@ index 2556ce5a..78e18a7d 100644
  	load_conffile();
 diff --git a/copyback.c b/copyback.c
 new file mode 100644
-index 00000000..dc2e6b28
+index 00000000..73da168d
 --- /dev/null
 +++ b/copyback.c
-@@ -0,0 +1,922 @@
+@@ -0,0 +1,933 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * Copy a rebuilt slot back to its original position.
@@ -851,7 +851,8 @@ index 00000000..dc2e6b28
 +		if (arr->missing++ < 1)
 +			return;
 +		/* removed by someone else once the slot was moved */
-+		if (!dev && to && to->disk.raid_disk == arr->slot &&
++		if (!dev && to && !arr->broke &&
++		    to->disk.raid_disk == arr->slot &&
 +		    member_state(sra, to, "in_sync") &&
 +		    member_faulty(sra, to) == 0)
 +			cb_end(arr, COPYBACK_FINISHED,
@@ -926,6 +927,7 @@ index 00000000..dc2e6b28
 +{
 +	struct mdinfo *dev;
 +	int slot = -1, mdfd, frozen;
++	bool started;
 +	dev_t to = 0;
 +
 +	for (dev = sra->devs; dev && slot < 0; dev = dev->next) {
@@ -979,14 +981,23 @@ index 00000000..dc2e6b28
 +	 * is removed before md may attach one by itself.
 +	 */
 +	frozen = sysfs_freeze_array(sra);
-+	if (cb_replace(mdfd, devname, arr->from, to))
-+		event(COPYBACK_STARTED, arr->slots[slot].home, arr->disc);
-+	else
-+		cb_give_up(arr, "cannot replace the device", event);
++	if (frozen < 0) {
++		/* a resync or check has just started: try again after it */
++		arr->from = 0;
++		close(mdfd);
++		return;
++	}
++	started = cb_replace(mdfd, devname, arr->from, to);
 +	sysfs_set_str(sra, dev, "state", "-want_replacement");
 +	if (frozen > 0)
 +		sysfs_set_str(sra, NULL, "sync_action", "idle");
 +	close(mdfd);
++
++	/* the alert program may take its time: not while the array is frozen */
++	if (started)
++		event(COPYBACK_STARTED, arr->slots[slot].home, arr->disc);
++	else
++		cb_give_up(arr, "cannot replace the device", event);
 +}
 +
 +/**
