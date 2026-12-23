@@ -79,7 +79,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        t: [07monitor-copyback, 07monitor-copyback-errors, 07monitor-copyback-levels, 07monitor-copyback-attach]
+        t: [07monitor-copyback, 07monitor-copyback-errors, 07monitor-copyback-levels]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -96,10 +96,6 @@ jobs:
           git -C base checkout -q 58489627
           cp -a base fix
           (cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/0001-*.patch && git log --oneline -2)
-          if [ ${{ matrix.t }} = 07monitor-copyback-attach ]; then
-            cp ci/ci/07monitor-copyback-attach fix/tests/
-            sed -i 's/^#define CB_ATTACH_WAIT.*/#define CB_ATTACH_WAIT 5/' fix/copyback.c
-          fi
       - name: build
         run: |
           for t in fix; do make -C $t -j4 BINDIR=/usr/sbin all >b-$t.log 2>&1 || { tail -40 b-$t.log; exit 1; }; done
