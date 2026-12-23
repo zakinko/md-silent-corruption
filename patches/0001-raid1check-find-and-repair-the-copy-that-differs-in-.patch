@@ -1,4 +1,4 @@
-From 3ab911400127ae5d376bf32cdee17df6b2afd19c Mon Sep 17 00:00:00 2001
+From 422fd98fcefddaef6227876df8e7f50f3646810a Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:33:34 +0900
 Subject: [PATCH] raid1check: find and repair the copy that differs in a RAID1
@@ -20,10 +20,10 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  .gitignore         |   1 +
  Makefile           |  13 +-
  man/Makefile       |   7 +-
- man/raid1check.8   | 123 ++++++++++
- raid1check.c       | 598 +++++++++++++++++++++++++++++++++++++++++++++
- tests/19raid1check | 128 ++++++++++
- 6 files changed, 864 insertions(+), 6 deletions(-)
+ man/raid1check.8   | 128 +++++++++
+ raid1check.c       | 682 +++++++++++++++++++++++++++++++++++++++++++++
+ tests/19raid1check | 158 +++++++++++
+ 6 files changed, 983 insertions(+), 6 deletions(-)
  create mode 100644 man/raid1check.8
  create mode 100644 raid1check.c
  create mode 100644 tests/19raid1check
@@ -127,10 +127,10 @@ index bf9224cc..14bedd2c 100644
  	$(INSTALL) -D -m 644 -t $(DESTDIR)$(MAN5DIR) $(MANPAGES5)
 diff --git a/man/raid1check.8 b/man/raid1check.8
 new file mode 100644
-index 00000000..b2546b13
+index 00000000..d42502e7
 --- /dev/null
 +++ b/man/raid1check.8
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,128 @@
 +.\" -*- nroff -*-
 +.\"   This program is free software; you can redistribute it and/or modify
 +.\"   it under the terms of the GNU General Public License as published by
@@ -181,7 +181,11 @@ index 00000000..b2546b13
 +
 +The array has to have three or more members, all in sync, and no resync,
 +check or other such action running.
-+Write-behind has to be off.
++If that changes, or a member is replaced, the check stops.
++Write-behind has to be off, and the array must not be clustered.
++Only one
++.B raid1check
++can run on an array at a time, and the array cannot be stopped meanwhile.
 +
 +.SS autorepair
 +Nothing is written unless
@@ -217,10 +221,11 @@ index 00000000..b2546b13
 +.SH EXIT STATUS
 +.TP
 +.B 0
-+No differences, or all of them were repaired.
++All copies could be read, and there were no differences or all of them were
++repaired.
 +.TP
 +.B 1
-+There are differences left.
++There are differences left, or copies that could not be read.
 +.TP
 +.B 2
 +The check could not be done or was not completed.
@@ -256,10 +261,10 @@ index 00000000..b2546b13
 +.IR md (4).
 diff --git a/raid1check.c b/raid1check.c
 new file mode 100644
-index 00000000..e9d16a36
+index 00000000..9c5b0863
 --- /dev/null
 +++ b/raid1check.c
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,682 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * raid1check - find the copy that differs in a RAID1 with three or more
@@ -274,12 +279,15 @@ index 00000000..e9d16a36
 +#include "xmalloc.h"
 +#include <aio.h>
 +#include <ctype.h>
++#include <sys/file.h>
 +#include <sys/mman.h>
 +
 +#define CHECK_PAGE_SIZE 4096
 +#define CHECK_PAGE_SECTORS (CHECK_PAGE_SIZE / 512)
 +/* Read from each member at a time */
 +#define BATCH_PAGES 1024
++/* Looked at again, with writes suspended, at a time */
++#define WINDOW_PAGES 64
 +#define NSEC_PER_SEC 1000000000ULL
 +
 +char const Name[] = "raid1check";
@@ -300,11 +308,16 @@ index 00000000..e9d16a36
 +	struct mdinfo *info;
 +	struct copy *copies;
 +	int ncopies;
++	int suspend_lo, suspend_hi;	/* the sysfs files */
 +	char *again;			/* one page, to compare a second read */
++	char *list;			/* a sysfs file can fill a page */
++	size_t list_size;
++	const char *error;		/* to print once writes are resumed */
++	const char *error_name;
 +	int *good;			/* per page: see the verdicts below */
 +	bool autorepair;
 +	unsigned long long unknown;	/* pages with no majority */
-+	unsigned long long left;	/* pages still differing */
++	unsigned long long left;	/* pages still differing or unreadable */
 +};
 +
 +/* check->good[] is the index of a copy that the majority agrees with, or */
@@ -406,47 +419,92 @@ index 00000000..e9d16a36
 +	return false;
 +}
 +
-+static int suspend_writes(struct check *ck, unsigned long long lo, unsigned long long hi)
++/* Unlike sysfs_set_num(), try again on a signal and print nothing. */
++static bool set_limit(int fd, unsigned long long sector)
 +{
-+	int rv;
++	char val[24];
++	int n = snprintf(val, sizeof(val), "%llu", sector);
++	ssize_t rv;
 +
-+	rv = sysfs_set_num(ck->info, NULL, "suspend_lo", lo);
-+	rv |= sysfs_set_num(ck->info, NULL, "suspend_hi", hi);
-+	return rv;
++	do
++		rv = pwrite(fd, val, n, 0);
++	while (rv < 0 && errno == EINTR);
++	return rv == n;
 +}
 +
-+static int resume_writes(struct check *ck)
++static bool suspend_writes(struct check *ck, unsigned long long lo, unsigned long long hi)
 +{
-+	int rv;
++	return set_limit(ck->suspend_lo, lo) && set_limit(ck->suspend_hi, hi);
++}
 +
++static bool resume_writes(struct check *ck)
++{
 +	/* In this order the range is empty at every step */
-+	rv = sysfs_set_num(ck->info, NULL, "suspend_lo", 0x7FFFFFFFFFFFFFFFULL);
-+	rv |= sysfs_set_num(ck->info, NULL, "suspend_hi", 0);
-+	rv |= sysfs_set_num(ck->info, NULL, "suspend_lo", 0);
-+	return rv;
++	bool ok = set_limit(ck->suspend_lo, 0x7FFFFFFFFFFFFFFFULL);
++
++	ok &= set_limit(ck->suspend_hi, 0);
++	ok &= set_limit(ck->suspend_lo, 0);
++	return ok;
 +}
 +
-+static bool attr_is(struct check *ck, char *name, const char *want)
++static bool attr_is(struct check *ck, struct mdinfo *dev, char *name, const char *want)
 +{
 +	char buf[64];
 +
-+	if (sysfs_get_str(ck->info, NULL, name, buf, sizeof(buf)) < 0)
++	if (sysfs_get_str(ck->info, dev, name, buf, sizeof(buf)) < 0)
 +		return false;
 +	buf[strcspn(buf, "\n")] = 0;
 +	return strcmp(buf, want) == 0;
 +}
 +
-+/* All members in sync, and md itself not writing to them. */
++/*
++ * A write to a write-mostly member may still be under way when md has
++ * reported it done, so suspending writes does not settle it.
++ */
++static bool write_behind(struct check *ck)
++{
++	unsigned long long backlog;
++
++	return sysfs_get_ll(ck->info, NULL, "bitmap/backlog", &backlog) == 0 && backlog;
++}
++
++/*
++ * All members in sync, md itself not writing to them, and each still the
++ * device that was opened: a long check can outlive one.
++ */
 +static bool array_settled(struct check *ck)
 +{
-+	return attr_is(ck, "degraded", "0") && attr_is(ck, "sync_action", "idle") &&
-+		attr_is(ck, "resync_start", "none");
++	char buf[256];
++	int i;
++
++	if (!attr_is(ck, NULL, "degraded", "0") || !attr_is(ck, NULL, "sync_action", "idle") ||
++	    !attr_is(ck, NULL, "resync_start", "none") || write_behind(ck))
++		return false;
++	for (i = 0; i < ck->ncopies; i++) {
++		struct mdinfo *dev = ck->copies[i].dev;
++		unsigned long long offset;
++
++		if (!dev)
++			continue;
++		snprintf(buf, sizeof(buf), "%d:%d", dev->disk.major, dev->disk.minor);
++		if (!attr_is(ck, dev, "block/dev", buf))
++			return false;
++		snprintf(buf, sizeof(buf), "%d", i);
++		if (!attr_is(ck, dev, "slot", buf) ||
++		    sysfs_get_ll(ck->info, dev, "offset", &offset) < 0 ||
++		    offset != ck->copies[i].offset ||
++		    sysfs_get_str(ck->info, dev, "state", buf, sizeof(buf)) < 0 ||
++		    !strstr(buf, "in_sync") || strstr(buf, "faulty") ||
++		    strstr(buf, "replacement"))
++			return false;
++	}
++	return true;
 +}
 +
 +/*
 + * md does not read the blocks listed as bad, and what the drive returns for
-+ * them can be old data.  A list too long for sysfs to show in full counts as
-+ * covering everything.
++ * them can be old data.  A list that cannot be read, or is too long for sysfs
++ * to show in full, counts as covering everything.
 + */
 +static bool listed_bad(struct check *ck, struct copy *c, char *attr, int page,
 +		       unsigned long long sector)
@@ -455,18 +513,23 @@ index 00000000..e9d16a36
 +		(unsigned long long)page * CHECK_PAGE_SECTORS;
 +	unsigned long long bad;
 +	unsigned int len;
-+	char buf[4096 + 1], *line;
-+	int n;
++	char *line;
++	ssize_t n;
++	int fd;
 +
-+	n = sysfs_get_str(ck->info, c->dev, attr, buf, sizeof(buf));
-+	if (n < 0)
-+		/* An empty list reads as an error here */
-+		return false;
-+	if (n > 4096 - 64)
++	fd = sysfs_get_fd(ck->info, c->dev, attr);
++	if (fd < 0)
 +		return true;
-+	for (line = strtok(buf, "\n"); line; line = strtok(NULL, "\n"))
-+		if (sscanf(line, "%llu %u", &bad, &len) == 2 &&
-+		    bad < start + CHECK_PAGE_SECTORS && start < bad + len)
++	do
++		n = pread(fd, ck->list, ck->list_size - 1, 0);
++	while (n < 0 && errno == EINTR);
++	close(fd);
++	if (n < 0 || (size_t)n > ck->list_size - 64)
++		return true;
++	ck->list[n] = 0;
++	for (line = strtok(ck->list, "\n"); line; line = strtok(NULL, "\n"))
++		if (sscanf(line, "%llu %u", &bad, &len) != 2 ||
++		    (bad < start + CHECK_PAGE_SECTORS && start < bad + len))
 +			return true;
 +	return false;
 +}
@@ -528,14 +591,15 @@ index 00000000..e9d16a36
 +		if (!c->differs[page])
 +			continue;
 +		if (!array_settled(ck)) {
-+			pr_err("the array changed, not repairing\n");
++			ck->error = "the array changed, not repairing";
 +			return -1;
 +		}
 +		if (!write_full(c->fd, good, CHECK_PAGE_SIZE, offset) ||
 +		    fdatasync(c->fd) < 0 ||
 +		    !read_full(c->fd, ck->again, CHECK_PAGE_SIZE, offset) ||
 +		    memcmp(ck->again, good, CHECK_PAGE_SIZE) != 0) {
-+			pr_err("%s does not return what was written to it\n", c->name);
++			ck->error = "does not return what was written to it";
++			ck->error_name = c->name;
 +			return -1;
 +		}
 +	}
@@ -560,7 +624,7 @@ index 00000000..e9d16a36
 +		   int repaired)
 +{
 +	int i, n = last - first + 1, fixed = 0;
-+	bool differs = false;
++	bool differs = false, unread = false;
 +
 +	printf("sectors %llu-%llu:", sector + (unsigned long long)first * CHECK_PAGE_SECTORS,
 +	       sector + (unsigned long long)(last + 1) * CHECK_PAGE_SECTORS - 1);
@@ -568,6 +632,7 @@ index 00000000..e9d16a36
 +		if (!ck->copies[i].ok[first]) {
 +			printf(" slot %d (%s) cannot be read,", i, ck->copies[i].name);
 +			ck->copies[i].unread += n;
++			unread = true;
 +		}
 +	if (ck->good[first] == PAGE_UNKNOWN) {
 +		printf(" cannot tell which copy is correct\n");
@@ -583,11 +648,12 @@ index 00000000..e9d16a36
 +		}
 +	if (!differs) {
 +		printf(" the others are the same\n");
++		ck->left += n;
 +		return;
 +	}
 +	if (repaired > first)
 +		fixed = min(repaired, last + 1) - first;
-+	ck->left += n - fixed;
++	ck->left += unread ? n : n - fixed;
 +	if (fixed == n)
 +		printf(" repaired\n");
 +	else if (fixed)
@@ -598,15 +664,15 @@ index 00000000..e9d16a36
 +}
 +
 +/*
-+ * Look again at a batch with a difference in it.  Nothing is printed while
++ * Look again at the pages that differ in [from, to).  Nothing is printed while
 + * writes are suspended: the output may go to a file on this very array.
 + */
-+static int look_again(struct check *ck, unsigned long long sector, int pages)
++static int look_again(struct check *ck, unsigned long long sector, int from, int to)
 +{
 +	int first = -1, last = -1, repaired = 0;
 +	int p, q, rv = 0;
 +
-+	for (p = 0; p < pages; p++) {
++	for (p = from; p < to; p++) {
 +		ck->good[p] = PAGE_SAME;
 +		if (page_differs(ck, p)) {
 +			if (first < 0)
@@ -617,14 +683,16 @@ index 00000000..e9d16a36
 +	if (first < 0)
 +		return 0;
 +
-+	if (suspend_writes(ck, sector + (unsigned long long)first * CHECK_PAGE_SECTORS,
-+			   sector + (unsigned long long)(last + 1) * CHECK_PAGE_SECTORS)) {
++	if (!suspend_writes(ck, sector + (unsigned long long)first * CHECK_PAGE_SECTORS,
++			    sector + (unsigned long long)(last + 1) * CHECK_PAGE_SECTORS)) {
 +		resume_writes(ck);
 +		pr_err("cannot suspend writes to the array\n");
 +		return -1;
 +	}
-+	if (!array_settled(ck))
++	if (!array_settled(ck)) {
++		ck->error = "the array changed or is being synced, stopping";
 +		rv = -2;
++	}
 +	for (p = first; p <= last && !rv; p++)
 +		if (page_differs(ck, p))
 +			ck->good[p] = judge_page(ck, sector, p);
@@ -634,14 +702,14 @@ index 00000000..e9d16a36
 +		if (!rv)
 +			repaired = p + 1;
 +	}
-+	if (resume_writes(ck)) {
++	if (!resume_writes(ck)) {
 +		pr_err("cannot resume writes to the array\n");
 +		rv = -1;
 +	}
-+	if (rv == -2) {
-+		pr_err("the array is degraded or being synced, stopping\n");
++	if (ck->error)
++		pr_err("%s%s%s\n", ck->error_name ?: "", ck->error_name ? " " : "", ck->error);
++	if (rv == -2)
 +		return rv;
-+	}
 +
 +	for (p = first; p <= last; p = q) {
 +		for (q = p + 1; q <= last && same_verdict(ck, p, q); q++)
@@ -655,14 +723,15 @@ index 00000000..e9d16a36
 +static void throttle(struct timespec *next, unsigned long long bytes,
 +		     unsigned long long max_speed)
 +{
++	unsigned long long nsec = bytes * 1000 / max_speed * (NSEC_PER_SEC / 1000);
 +	struct timespec now;
 +
 +	clock_gettime(CLOCK_MONOTONIC, &now);
 +	if (now.tv_sec > next->tv_sec + 1)
 +		*next = now;
-+	next->tv_nsec += bytes * 1000 / max_speed * (NSEC_PER_SEC / 1000);
-+	next->tv_sec += next->tv_nsec / NSEC_PER_SEC;
-+	next->tv_nsec %= NSEC_PER_SEC;
++	nsec += next->tv_nsec;
++	next->tv_sec += nsec / NSEC_PER_SEC;
++	next->tv_nsec = nsec % NSEC_PER_SEC;
 +	while (!stop && clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, next, NULL) == EINTR)
 +		;
 +}
@@ -677,20 +746,26 @@ index 00000000..e9d16a36
 +		int p, pages = min(end - start, 1ULL * BATCH_PAGES * CHECK_PAGE_SECTORS) /
 +			CHECK_PAGE_SECTORS;
 +
++		if (!array_settled(ck)) {
++			pr_err("the array changed or is being synced, stopping before sector %llu\n",
++			       start);
++			return -1;
++		}
 +		read_batch(ck, start, pages);
-+		for (p = 0; p < pages; p++)
-+			if (page_differs(ck, p)) {
-+				rv = look_again(ck, start, pages);
-+				break;
-+			}
++		for (p = 0; p < pages && !rv && !stop; p += WINDOW_PAGES)
++			rv = look_again(ck, start, p, min(p + WINDOW_PAGES, pages));
++		if (stop)
++			break;
 +		start += (unsigned long long)pages * CHECK_PAGE_SECTORS;
 +		if (max_speed)
 +			throttle(&next, (unsigned long long)pages * CHECK_PAGE_SIZE * ck->ncopies,
 +				 max_speed);
 +	}
-+	if (stop)
-+		fprintf(stderr, "%s: interrupted before sector %llu\n", Name, start);
-+	return stop ? -1 : rv;
++	if (stop && start < end) {
++		pr_err("interrupted, checked up to sector %llu\n", start);
++		return -1;
++	}
++	return rv;
 +}
 +
 +static bool getnum(const char *str, unsigned long long *val)
@@ -706,7 +781,7 @@ index 00000000..e9d16a36
 +
 +static int open_copies(struct check *ck, char *md)
 +{
-+	unsigned long long backlog;
++	unsigned long long hi;
 +	struct mdinfo *dev;
 +	void *mem;
 +	int i;
@@ -720,16 +795,21 @@ index 00000000..e9d16a36
 +		pr_err("%s has fewer than three copies: no majority is possible\n", md);
 +		return -1;
 +	}
-+	if (!array_settled(ck)) {
-+		pr_err("%s is degraded, not yet synced or being synced\n", md);
++	if (attr_is(ck, NULL, "bitmap/metadata", "clustered")) {
++		pr_err("%s is clustered: writes from other nodes cannot be suspended\n", md);
 +		return -1;
 +	}
-+	/*
-+	 * A write to a write-mostly member may still be under way when md
-+	 * has reported it done, so suspending writes does not settle it.
-+	 */
-+	if (sysfs_get_ll(ck->info, NULL, "bitmap/backlog", &backlog) == 0 && backlog) {
++	if (write_behind(ck)) {
 +		pr_err("%s uses write-behind, which must be turned off first\n", md);
++		return -1;
++	}
++	/* There is one range to suspend: only one of us can use it */
++	ck->suspend_lo = sysfs_get_fd(ck->info, NULL, "suspend_lo");
++	ck->suspend_hi = sysfs_get_fd(ck->info, NULL, "suspend_hi");
++	if (ck->suspend_lo < 0 || ck->suspend_hi < 0 ||
++	    flock(ck->suspend_lo, LOCK_EX | LOCK_NB) < 0 ||
++	    sysfs_fd_get_ll(ck->suspend_hi, &hi) < 0 || hi) {
++		pr_err("%s: writes are suspended by another program, or cannot be\n", md);
 +		return -1;
 +	}
 +
@@ -738,6 +818,8 @@ index 00000000..e9d16a36
 +	if (posix_memalign(&mem, CHECK_PAGE_SIZE, CHECK_PAGE_SIZE))
 +		return -1;
 +	ck->again = mem;
++	ck->list_size = sysconf(_SC_PAGESIZE) + 1;
++	ck->list = xmalloc(ck->list_size);
 +	for (dev = ck->info->devs; dev; dev = dev->next) {
 +		struct copy *c;
 +
@@ -765,15 +847,20 @@ index 00000000..e9d16a36
 +	}
 +	for (i = 0; i < ck->ncopies; i++)
 +		if (!ck->copies[i].dev) {
-+			pr_err("%s has no member in slot %d\n", md, i);
++			pr_err("%s is degraded: no member in slot %d\n", md, i);
 +			return -1;
 +		}
++	if (!array_settled(ck)) {
++		pr_err("%s is not in sync, or not idle\n", md);
++		return -1;
++	}
 +	return 0;
 +}
 +
 +static int usage(void)
 +{
-+	fprintf(stderr, "Usage: %s [--max-speed MiB/s] md_device start_sector sectors [autorepair]\n",
++	fprintf(stderr,
++		"Usage: %s [--max-speed MiB/s] md_device start_sector sectors [autorepair]\n",
 +		Name);
 +	return 2;
 +}
@@ -784,8 +871,10 @@ index 00000000..e9d16a36
 +		{"max-speed", required_argument, NULL, 'm'},
 +		{NULL, 0, NULL, 0}
 +	};
-+	static const int sigs[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM };
-+	unsigned long long start, length, size, max_speed = 0;
++	static const int sigs[] = {
++		SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGALRM, SIGUSR1, SIGUSR2
++	};
++	unsigned long long start, length, end, size, max_speed = 0;
 +	struct check ck = { 0 };
 +	char *md;
 +	int fd, i, opt, rv;
@@ -817,7 +906,7 @@ index 00000000..e9d16a36
 +	}
 +	ck.info = sysfs_read(fd, NULL, GET_LEVEL | GET_DISKS | GET_STATE | GET_COMPONENT |
 +			     GET_DEVS | GET_OFFSET);
-+	close(fd);
++	/* md_device stays open, so that the array cannot be stopped */
 +	if (!ck.info) {
 +		pr_err("cannot read the state of %s from sysfs\n", md);
 +		return 2;
@@ -826,14 +915,14 @@ index 00000000..e9d16a36
 +		return 2;
 +
 +	size = ck.info->component_size / CHECK_PAGE_SECTORS * CHECK_PAGE_SECTORS;
-+	start = start / CHECK_PAGE_SECTORS * CHECK_PAGE_SECTORS;
 +	if (start >= size) {
 +		pr_err("the members of %s end at sector %llu\n", md, size);
 +		return 2;
 +	}
-+	if (!length || length > size - start)
-+		length = size - start;
-+	length = (length + CHECK_PAGE_SECTORS - 1) / CHECK_PAGE_SECTORS * CHECK_PAGE_SECTORS;
++	end = size;
++	if (length && length < size - start)
++		end = ROUND_UP(start + length, CHECK_PAGE_SECTORS);
++	start = start / CHECK_PAGE_SECTORS * CHECK_PAGE_SECTORS;
 +
 +	/*
 +	 * Being killed or paged out with writes suspended would leave them
@@ -846,7 +935,7 @@ index 00000000..e9d16a36
 +		return 2;
 +	}
 +
-+	rv = check_range(&ck, start, start + length, max_speed);
++	rv = check_range(&ck, start, end, max_speed);
 +
 +	for (i = 0; i < ck.ncopies; i++)
 +		if (ck.copies[i].count || ck.copies[i].unread)
@@ -860,10 +949,10 @@ index 00000000..e9d16a36
 +}
 diff --git a/tests/19raid1check b/tests/19raid1check
 new file mode 100644
-index 00000000..f4735406
+index 00000000..af1e88bf
 --- /dev/null
 +++ b/tests/19raid1check
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,158 @@
 +#
 +# raid1check has to name the copy that differs, repair it only when asked to
 +# and only from a majority, and leave everything else alone.
@@ -883,7 +972,7 @@ index 00000000..f4735406
 +}
 +
 +expect() {
-+	grep -qF -- "$1" <<< "$raid1check_output" || die "raid1check did not say: $1"
++	grep -qE -- "$1" <<< "$raid1check_output" || die "raid1check did not say: $1"
 +}
 +
 +# slot, sector of the array, sectors
@@ -923,11 +1012,14 @@ index 00000000..f4735406
 +	damage $slot 4096 24
 +	bad=$(member_sum $slot)
 +	run_raid1check 1 $md0 0 0
-+	expect "sectors 4096-4119: slot $slot (${members[$slot]}) differs, not repaired"
++	expect "sectors 4096-4119: slot $slot \\([^)]*\\) differs, not repaired$"
 +	[[ $(member_sum $slot) == "$bad" ]] || die "a check wrote to the member"
 +	run_raid1check 0 $md0 4120 8
++	# Sectors 4092 to 4097 reach into the first damaged block
++	run_raid1check 1 $md0 4092 6
++	expect "sectors 4096-4103: slot $slot "
 +	run_raid1check 0 $md0 0 0 autorepair
-+	expect "sectors 4096-4119: slot $slot (${members[$slot]}) differs, repaired"
++	expect "sectors 4096-4119: slot $slot \\([^)]*\\) differs, repaired$"
 +	all_good
 +done
 +
@@ -955,7 +1047,13 @@ index 00000000..f4735406
 +echo "$((offset + 16384)) 8" > "$sys/rd1/bad_blocks"
 +bad=$(member_sum 1)
 +run_raid1check 1 $md0 0 0 autorepair
-+expect "slot 1 ($dev1) cannot be read, cannot tell which copy is correct"
++expect "slot 1 \\([^)]*\\) cannot be read, cannot tell which copy is correct"
++[[ $(member_sum 1) == "$bad" ]] || die "wrote to a block listed as bad"
++# With the other two the same there is nothing to repair, but it is reported
++dd if="$dev0" of="$dev2" bs=512 skip=$((offset + 16384)) \
++    seek=$((offset + 16384)) count=8 iflag=direct oflag=direct conv=notrunc status=none
++run_raid1check 1 $md0 0 0 autorepair
++expect "slot 1 \\([^)]*\\) cannot be read, the others are the same"
 +[[ $(member_sum 1) == "$bad" ]] || die "wrote to a block listed as bad"
 +mdadm -S $md0
 +
@@ -981,10 +1079,31 @@ index 00000000..f4735406
 +wait
 +rm -f "$stop"
 +[[ $status -eq 0 && -z $raid1check_output ]] || die "status $status under writes: $raid1check_output"
-+[[ $(cat /sys/block/${md0##*/}/md/suspend_hi) -eq 0 ]] || die "writes left suspended"
++[[ $(cat "$sys/suspend_hi") -eq 0 ]] || die "writes left suspended"
++sync
++offset=$(cat "$sys/rd0/offset") sectors=$(($(cat "$sys/component_size") * 2 / 8 * 8))
++[[ $(member_sum 0) == "$(member_sum 1)" && $(member_sum 0) == "$(member_sum 2)" ]] ||
++    die "the copies differ after writes"
++
++# One at a time, no stopping the array, and an end when a member is replaced
++"$dir/raid1check" --max-speed 1 $md0 0 0 > "$targetdir/raid1check.out" 2>&1 &
++pid=$!
++sleep 2
++run_raid1check 2 $md0 0 8
++expect "suspended by another program"
++mdadm -S $md0 && die "stopped the array under raid1check"
++mdadm $md0 --fail "$dev2" --remove "$dev2" --add "$dev3"
++status=0
++wait $pid || status=$?
++raid1check_output=$(cat "$targetdir/raid1check.out")
++rm -f "$targetdir/raid1check.out"
++[[ $status -eq 2 ]] || die "status $status after a member was replaced"
++expect "the array changed or is being synced"
++check wait
++run_raid1check 0 $md0 0 0
 +
 +# What it refuses
-+mdadm $md0 --fail "$dev2" --remove "$dev2"
++mdadm $md0 --fail "$dev3" --remove "$dev3"
 +run_raid1check 2 $md0 0 0
 +expect "is degraded"
 +mdadm -S $md0
