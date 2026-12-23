@@ -1,0 +1,91 @@
+name: test
+on:
+  workflow_dispatch:
+concurrency:
+  group: copyback-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ci }
+      - name: deps
+        run: |
+          sudo apt-get update -q
+          P="make gcc clang libudev-dev sparse cppcheck perl"
+          sudo apt-get install -y -q --no-install-recommends $P "linux-modules-extra-$(uname -r)" || sudo apt-get install -y -q --no-install-recommends $P
+      - name: trees
+        run: |
+          git clone -q https://github.com/md-raid-utilities/mdadm.git base
+          git -C base checkout -q 58489627
+          cp -a base fix
+          (cd fix && git -c user.name=t -c user.email=t@t am -q ../ci/patches/0001-*.patch && git log --oneline -2)
+      - name: build
+        run: |
+          for t in base fix; do make -C $t -j4 BINDIR=/usr/sbin all >b-$t.log 2>&1 || { tail -40 b-$t.log; exit 1; }; done
+      - name: test
+        run: |
+          sudo modprobe raid456; modinfo scsi_debug | head -3; uname -r
+          sudo systemctl stop multipathd.socket multipathd udisks2 2>/dev/null || true
+          d=$PWD/inst
+          sudo make -C fix BINDIR=/usr/sbin DESTDIR=$d install-bin >/dev/null
+          sudo mkdir -p /mnt/t
+          cd fix && sudo sed -i '/^targetdir=/s,=.*,=/mnt/t,' test
+          set +e
+          sudo env PATH=$d/usr/sbin:$PATH ./test --first-free-loop --tests=07monitor-copyback --save-logs --logdir=/mnt/t/logs; rc=$?
+          sudo find /mnt/t/logs -type f -exec sh -c 'echo "--- $1"; tail -100 "$1"' _ {} \; 2>/dev/null
+          sudo sh -c 'cat /mnt/t/copyback-events; cat /mnt/t/copyback-monitor'
+          grep -q SKIPPING /mnt/t/logs/07monitor-copyback.log && { echo "test was skipped"; exit 1; }
+          exit $rc
+      - name: checkpatch
+        if: always()
+        run: |
+          u=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts
+          for f in checkpatch.pl spelling.txt const_structs.checkpatch; do curl -sSfL -o $f "$u/$f?h=v6.12"; done
+          perl checkpatch.pl --no-tree --strict --show-types ci/patches/0001-*.patch || true
+      - name: strict-warnings
+        if: always()
+        run: |
+          C="-Wall -Wextra -Wno-unused-parameter -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wformat=2 -Wnull-dereference -Wimplicit-fallthrough"
+          for t in base fix; do
+            for cc in gcc clang; do
+              if [ $cc = gcc ]; then f="$C -Wduplicated-cond -Wlogical-op"; else f="$C -Wunreachable-code"; fi
+              make -C $t clean >/dev/null 2>&1
+              objs="config.o mdmonitor.o policy.o"; [ $t != base ] && objs="$objs copyback.o"
+              make -k -C $t CC=$cc CWFLAGS="$f" $objs >raw 2>&1 || { tail -20 raw; exit 1; }
+              grep -E '(config|mdmonitor|policy|copyback)\.c:[0-9]+:[0-9]+: (warning|error)' raw | sed -E 's/\.c:[0-9]+:[0-9]+:/.c:/' | sort > w-$t-$cc.txt || true
+              wc -l w-$t-$cc.txt
+            done
+          done
+          bad=0
+          for cc in gcc clang; do
+            n=$(comm -13 w-base-$cc.txt w-fix-$cc.txt | tee /dev/stderr | wc -l)
+            echo "new $cc warnings: $n"; [ "$n" -eq 0 ] || bad=1
+          done
+          exit $bad
+      - name: sparse-cppcheck
+        if: always()
+        run: |
+          # A finding is keyed by file and message; one the base does not
+          # have fails the step.
+          for t in base fix; do
+            for f in copyback.c mdmonitor.c config.c policy.c; do
+              [ -f $t/$f ] || continue
+              (cd $t && sparse -Wsparse-all -D__linux__ -DHAVE_STDINT_H -DNO_COROSYNC -DNO_DLM -DVERSION='"x"' -DVERS_DATE='"x"' -DSendmail='"x"' -DUSE_PTHREADS $f) >>s-$t.raw 2>&1 || true
+              (cd $t && cppcheck --enable=warning,style,portability --inline-suppr -q $f) >>c-$t.raw 2>&1 || true
+            done
+            for k in s c; do
+              grep -E ':[0-9]+:[0-9]+: (error|warning|style|portability|performance):' $k-$t.raw | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort -u > $k-$t.txt || true
+            done
+            echo "$t: sparse $(wc -l < s-$t.txt) cppcheck $(wc -l < c-$t.txt)"
+          done
+          # a header sparse cannot open stops it before the file
+          if grep -h 'unable to open' s-*.raw; then echo "sparse did not read the sources"; exit 1; fi
+          bad=0
+          for k in s c; do
+            n=$(comm -13 $k-base.txt $k-fix.txt | tee /dev/stderr | wc -l)
+            echo "new $k: $n"; [ "$n" -eq 0 ] || bad=1
+          done
+          exit $bad

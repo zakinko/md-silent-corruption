@@ -1,0 +1,1502 @@
+From f2ed05eecfb42a00b072624763cbd1397f678ce2 Mon Sep 17 00:00:00 2001
+From: Showta Ishizaki <zakinko@snowrabbit.org>
+Date: Wed, 23 Dec 2026 18:35:13 +0900
+Subject: [PATCH] mdmonitor: copy a rebuilt slot back to its original position
+
+After a failed member is rebuilt on a spare the array no longer matches
+the enclosure: the slot lives on whichever disk was the spare, and the
+disk put where the failed one was becomes the new spare.
+
+Add a COPYBACK line to mdadm.conf.  The monitor follows the
+/dev/disk/by-path name of each slot's member.  It moves with the member
+on a replacement and stays when the member fails.  Once a new disk at
+that name is the only spare of an idle, whole array, the member that
+took over is marked want_replacement and md copies the slot to it.  With
+more than one spare md could pick any of them, so the monitor waits and
+says so.
+
+At the end of the copy md marks the old device faulty in the same step
+as it sets the target in sync, so a finished copy and a failure at that
+moment look alike.  The device is only removed and added back as a spare
+when md has recorded no read errors, bad blocks or write errors for it
+and it is still the same disk.  Otherwise it stays faulty and the event
+says why.
+
+The positions are kept in the monitor's memory, and nothing is done
+without the new line.
+
+Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
+---
+ Makefile                 |   2 +-
+ config.c                 |  28 +-
+ copyback.c               | 860 +++++++++++++++++++++++++++++++++++++++
+ man/mdadm.8.in           |  44 +-
+ man/mdadm.conf.5.in      |  44 ++
+ mdadm.h                  |  15 +
+ mdmonitor.c              |  47 ++-
+ policy.c                 |  27 ++
+ tests/07monitor-copyback | 217 ++++++++++
+ 9 files changed, 1280 insertions(+), 4 deletions(-)
+ create mode 100644 copyback.c
+ create mode 100644 tests/07monitor-copyback
+
+diff --git a/Makefile b/Makefile
+index df6ca60b..ea9aa419 100644
+--- a/Makefile
++++ b/Makefile
+@@ -168,7 +168,7 @@ endif
+ OBJS = mdadm.o config.o policy.o mdstat.o  ReadMe.o uuid.o util.o maps.o lib.o udev.o \
+        Manage.o Assemble.o Build.o \
+        Create.o Detail.o Examine.o Grow.o mdmonitor.o dlink.o Kill.o Query.o \
+-       Incremental.o Dump.o \
++       Incremental.o Dump.o copyback.o \
+        mddev.o super0.o super1.o super-ddf.o super-intel.o bitmap.o \
+        super-mbr.o super-gpt.o \
+        restripe.o sysfs.o sha1.o mapfile.o crc32.o msg.o xmalloc.o \
+diff --git a/config.c b/config.c
+index 2556ce5a..78e18a7d 100644
+--- a/config.c
++++ b/config.c
+@@ -85,7 +85,8 @@ char DefaultAltConfDir[] = CONFFILE2 ".d";
+ 
+ enum linetype { Devices, Array, Mailaddr, Mailfrom, Program, CreateDev,
+ 		Homehost, HomeCluster, AutoMode, Policy, PartPolicy, Sysfs,
+-		MonitorDelay, EncryptionNoVerify, Probing, ImsmDisableOrom, LTEnd };
++		MonitorDelay, EncryptionNoVerify, Probing, ImsmDisableOrom,
++		Copyback, LTEnd };
+ char *keywords[] = {
+ 	[Devices]  = "devices",
+ 	[Array]    = "array",
+@@ -103,6 +104,7 @@ char *keywords[] = {
+ 	[EncryptionNoVerify] = "ENCRYPTION_NO_VERIFY",
+ 	[Probing] = "probing",
+ 	[ImsmDisableOrom] = "IMSM_DISABLE_OROM",
++	[Copyback] = "copyback",
+ 	[LTEnd]    = NULL
+ };
+ 
+@@ -857,6 +859,21 @@ void imsm_disable_orom_line(char *line)
+ 	}
+ }
+ 
++static bool copyback;
++static void copybackline(char *line)
++{
++	char *word;
++
++	for (word = dl_next(line); word != line; word = dl_next(word)) {
++		if (strcasecmp(word, "yes") == 0)
++			copyback = true;
++		else if (strcasecmp(word, "no") == 0)
++			copyback = false;
++		else
++			pr_err("unrecognised value on COPYBACK line: %s\n", word);
++	}
++}
++
+ char auto_yes[] = "yes";
+ char auto_no[] = "no";
+ char auto_homehost[] = "homehost";
+@@ -1050,6 +1067,9 @@ void conf_file(FILE *f)
+ 		case ImsmDisableOrom:
+ 			imsm_disable_orom_line(line);
+ 			break;
++		case Copyback:
++			copybackline(line);
++			break;
+ 		default:
+ 			pr_err("Unknown keyword %s\n", line);
+ 		}
+@@ -1207,6 +1227,12 @@ char *conf_get_homecluster(void)
+ 	return home_cluster;
+ }
+ 
++bool conf_get_copyback(void)
++{
++	load_conffile();
++	return copyback;
++}
++
+ int conf_get_monitor_delay(void)
+ {
+ 	load_conffile();
+diff --git a/copyback.c b/copyback.c
+new file mode 100644
+index 00000000..293eb8df
+--- /dev/null
++++ b/copyback.c
+@@ -0,0 +1,860 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copy a rebuilt slot back to its original position.
++ *
++ * md rebuilds a failed member onto whichever spare is there, so after the
++ * failed disk is swapped the array no longer matches its physical layout.
++ * When the disk that now sits where the failed member was (same
++ * /dev/disk/by-path name) is the array's only spare, the member that took
++ * over is marked want_replacement and md moves the data back.
++ *
++ * md then marks the member it moved off faulty, as it does one that fails
++ * during the copy, so the device is put back as a spare only when nothing
++ * shows it failed and it is known to be the same disk; otherwise it is
++ * left faulty and reported.
++ *
++ * Everything here lives in the monitor's memory and starts again when the
++ * monitor does.
++ */
++
++#include "mdadm.h"
++#include "xmalloc.h"
++
++#include <limits.h>
++
++#define CB_IDENT_LEN	(256)
++/* every flag state_show() can print, with commas and newline: 113 bytes */
++#define CB_STATE_LEN	(128)
++
++/* adding the moved-off device back as a spare: tries, seconds apart */
++#define CB_ADD_TRIES	(3)
++#define CB_ADD_GAP	(60)
++/* seconds a copyback waits for md to attach its target */
++#define CB_ATTACH_WAIT	(30 * 60)
++
++/*
++ * What is known of one slot.  home follows the slot's in-sync member while
++ * it moves by replacement (--replace, or a disk moved to another bay while
++ * the array is whole).  When the member leaves any other way, the slot is
++ * lost: home stays where the member was, waiting for a new disk there.
++ */
++struct cb_slot {
++	char *home;
++	bool lost;
++	/* the disk that left a lost slot, so that it is not copied back to */
++	char lost_ident[CB_IDENT_LEN];
++	/* in-sync member last seen in the slot, and its disk */
++	dev_t last;
++	char last_ident[CB_IDENT_LEN];
++	/* it was marked want_replacement */
++	bool last_want;
++	/* replacement device last seen in the slot */
++	dev_t repl;
++};
++
++struct cb_array {
++	char devnm[MD_NAME_MAX];
++	/* diskseq of the md device: another array may take the same name */
++	char seq[32];
++	struct cb_slot *slots;
++	int nr_slots;
++	/* a copyback waiting for spares to be taken out has been reported */
++	bool deferred;
++
++	/* the member marked to move its slot back, 0 when there is none */
++	dev_t from;
++	/* the spare it is copied to */
++	dev_t to;
++	int slot;
++	char disc[PATH_MAX];
++	/* its disk and superblock, to know it again once removed */
++	char ident[CB_IDENT_LEN];
++	int uuid[4];
++	int number;
++	/* its corrected read error count when the copy started */
++	unsigned long long errors;
++	/* since when md has not attached the target as a replacement */
++	time_t unattached;
++	/* the device was seen to fail before the copy completed */
++	bool broke;
++	/* the target was in sync when last seen */
++	bool synced;
++	/* passes the device or the target has been missing from sysfs */
++	int missing;
++	/* removed from the array, still to be added back */
++	bool removed;
++	int add_tries;
++	time_t add_next;
++
++	/* given up: not started again to this disk for this slot */
++	int gave_slot;
++	dev_t gave_to;
++	char gave_ident[CB_IDENT_LEN];
++
++	struct cb_array *next;
++};
++
++static struct cb_array *cb_arrays;
++
++static time_t cb_now(void)
++{
++	struct timespec ts;
++
++	/* the wall clock can be stepped; intervals should not be */
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec;
++}
++
++/*
++ * Read a sysfs file.  Return its length, 0 when there is none or it cannot
++ * be read, -1 when it could not be read this time.
++ */
++static int read_file(const char *path, char *buf, size_t len)
++{
++	ssize_t n;
++	int fd;
++
++	buf[0] = 0;
++	fd = open(path, O_RDONLY);
++	if (fd < 0)
++		return errno == ENOENT ? 0 : -1;
++	n = read(fd, buf, len - 1);
++	close(fd);
++	if (n < 0)
++		return errno == EAGAIN || errno == EINTR || errno == EBUSY ?
++		       -1 : 0;
++	buf[n] = 0;
++	return (int)n;
++}
++
++/*
++ * What tells the disk under @devid, or under a partition of it, from
++ * another one: its wwid, else the serial number of the Unit Serial Number
++ * VPD page (SPC-4 7.8.16), else empty.  Return -1 when it could not be
++ * read this time.
++ */
++static int disk_ident(dev_t devid, char *ident, size_t len)
++{
++	static const char * const wwid[] = {
++		/* SCSI and ATA have it on the device, NVMe on the disk */
++		"device/wwid", "wwid",
++	};
++	char dir[64], path[128], buf[CB_IDENT_LEN];
++	size_t o = 0;
++	int i, n;
++
++	ident[0] = 0;
++	snprintf(dir, sizeof(dir), "/sys/dev/block/%u:%u", major(devid),
++		 minor(devid));
++	snprintf(path, sizeof(path), "%s/partition", dir);
++	if (access(path, F_OK) == 0)
++		strcat(dir, "/..");
++
++	for (i = 0; i < 2; i++) {
++		snprintf(path, sizeof(path), "%s/%s", dir, wwid[i]);
++		n = read_file(path, ident, len);
++		if (n)
++			return n < 0 ? -1 : 0;
++	}
++	snprintf(path, sizeof(path), "%s/device/vpd_pg80", dir);
++	n = read_file(path, buf, sizeof(buf));
++	/* four bytes of header, then the serial number */
++	for (i = 4; i < n && o + 3 <= len; i++)
++		o += (size_t)snprintf(ident + o, len - o, "%02x",
++				      (unsigned char)buf[i]);
++	return n < 0 ? -1 : 0;
++}
++
++/* both are known, and they are equal */
++static bool ident_same(const char *a, const char *b)
++{
++	return a[0] && strcmp(a, b) == 0;
++}
++
++/* both are known, and they differ */
++static bool ident_differs(const char *a, const char *b)
++{
++	return a[0] && b[0] && strcmp(a, b) != 0;
++}
++
++static dev_t member_devid(const struct mdinfo *dev)
++{
++	return makedev((unsigned int)dev->disk.major,
++		       (unsigned int)dev->disk.minor);
++}
++
++static struct mdinfo *find_member(struct mdinfo *sra, dev_t devid)
++{
++	struct mdinfo *dev;
++
++	for (dev = sra->devs; dev; dev = dev->next)
++		if (member_devid(dev) == devid)
++			return dev;
++	return NULL;
++}
++
++/* 1 when the device's state has @word, 0 when not, -1 when unread */
++static int member_word(struct mdinfo *sra, struct mdinfo *dev, const char *word)
++{
++	char buf[CB_STATE_LEN];
++	const char *w;
++	char *save = NULL;
++
++	if (sysfs_get_str(sra, dev, "state", buf, sizeof(buf)) <= 0)
++		return -1;
++	/* whole words: "replacement" is also the tail of "want_replacement" */
++	for (w = strtok_r(buf, ",\n", &save); w; w = strtok_r(NULL, ",\n", &save))
++		if (strcmp(w, word) == 0)
++			return 1;
++	return 0;
++}
++
++static bool member_state(struct mdinfo *sra, struct mdinfo *dev,
++			 const char *word)
++{
++	return member_word(sra, dev, word) > 0;
++}
++
++/*
++ * 1 when the device has failed, 0 when not, -1 when it cannot be told:
++ * state_show() also says "faulty" for a device whose bad blocks are not
++ * yet acknowledged, and then says "blocked" with it.
++ */
++static int member_faulty(struct mdinfo *sra, struct mdinfo *dev)
++{
++	char buf[CB_STATE_LEN];
++	const char *w;
++	char *save = NULL;
++	bool faulty = false, blocked = false;
++
++	/* one read, so both words are of the same moment */
++	if (sysfs_get_str(sra, dev, "state", buf, sizeof(buf)) <= 0)
++		return -1;
++	for (w = strtok_r(buf, ",\n", &save); w; w = strtok_r(NULL, ",\n", &save)) {
++		if (strcmp(w, "faulty") == 0)
++			faulty = true;
++		else if (strcmp(w, "blocked") == 0)
++			blocked = true;
++	}
++	if (!faulty)
++		return 0;
++	return blocked ? -1 : 1;
++}
++
++/* in sync and not faulty, as sysfs_read() found it */
++static bool member_active(const struct mdinfo *dev)
++{
++	return (dev->disk.state & (1 << MD_DISK_SYNC)) &&
++	       !(dev->disk.state & (1 << MD_DISK_FAULTY));
++}
++
++/*
++ * The array's UUID and the device's number in it, from the device's
++ * superblock.  Return 1 when read, 0 when the device has no superblock of
++ * this kind, and -1 when it or the array cannot be read.
++ */
++static int member_super(char *devnm, dev_t devid, int uuid[4], int *number)
++{
++	struct supertype *st;
++	struct mdinfo info;
++	char nm[32];
++	int fd, ret = -1;
++
++	fd = open_dev(devnm);
++	if (fd < 0)
++		return -1;
++	st = super_by_fd(fd, NULL);
++	close(fd);
++	if (!st)
++		return -1;
++	snprintf(nm, sizeof(nm), "%u:%u", major(devid), minor(devid));
++	fd = dev_open(nm, O_RDONLY);
++	if (fd >= 0) {
++		/* 2 when there is no superblock, 1 when it was not read */
++		ret = st->ss->load_super(st, fd, NULL);
++		if (ret == 0) {
++			memset(&info, 0, sizeof(info));
++			st->ss->getinfo_super(st, &info, NULL);
++			memcpy(uuid, info.uuid, sizeof(info.uuid));
++			*number = info.disk.number;
++			st->ss->free_super(st);
++			ret = 1;
++		} else {
++			ret = ret == 2 ? 0 : -1;
++		}
++		close(fd);
++	}
++	free(st);
++	return ret;
++}
++
++static bool same_path(const char *a, const char *b)
++{
++	return a && b && strcmp(a, b) == 0;
++}
++
++static bool array_idle(struct mdinfo *sra)
++{
++	char buf[SYSFS_MAX_BUF_SIZE];
++
++	return sysfs_get_str(sra, NULL, "sync_action", buf, sizeof(buf)) > 0 &&
++	       strncmp(buf, "idle", 4) == 0;
++}
++
++/* a device with no slot that md could rebuild or replace a member onto */
++static bool is_spare(struct mdinfo *sra, struct mdinfo *dev)
++{
++	return dev->disk.raid_disk < 0 &&
++	       !(dev->disk.state & (1 << MD_DISK_FAULTY)) &&
++	       !member_state(sra, dev, "journal");
++}
++
++/*
++ * The record of the array now under this name; @seq is empty on a kernel
++ * without diskseq.
++ */
++static struct cb_array *cb_array(const char *devnm, const char *seq)
++{
++	struct cb_array *a;
++
++	for (a = cb_arrays; a; a = a->next)
++		if (strcmp(a->devnm, devnm) == 0 && strcmp(a->seq, seq) == 0)
++			return a;
++	a = xcalloc(1, sizeof(*a));
++	snprintf(a->devnm, sizeof(a->devnm), "%s", devnm);
++	snprintf(a->seq, sizeof(a->seq), "%s", seq);
++	a->next = cb_arrays;
++	cb_arrays = a;
++	return a;
++}
++
++/* drop the records under this name, but for the one with diskseq @keep */
++static void cb_forget(const char *devnm, const char *keep)
++{
++	struct cb_array **ap, *a;
++	int i;
++
++	for (ap = &cb_arrays; (a = *ap) != NULL; ) {
++		if (strcmp(a->devnm, devnm) != 0 ||
++		    (keep && strcmp(a->seq, keep) == 0)) {
++			ap = &a->next;
++			continue;
++		}
++		*ap = a->next;
++		for (i = 0; i < a->nr_slots; i++)
++			free(a->slots[i].home);
++		free(a->slots);
++		free(a);
++	}
++}
++
++static void slot_home(struct cb_slot *sl, char **path)
++{
++	free(sl->home);
++	sl->home = *path;
++	*path = NULL;
++}
++
++static void track_slot(struct cb_slot *sl, struct mdinfo *sra,
++		       struct mdinfo *m, bool degraded)
++{
++	dev_t id = member_devid(m);
++	char *path = disk_id_path(id);
++	char ident[CB_IDENT_LEN];
++	bool same;
++
++	/* not readable for a moment: still the disk it was */
++	if (disk_ident(id, ident, sizeof(ident)) < 0 && id == sl->last)
++		snprintf(ident, sizeof(ident), "%s", sl->last_ident);
++	/*
++	 * The same disk may come back under another number, and another disk
++	 * may come under the same number.
++	 */
++	same = (id == sl->last && !ident_differs(ident, sl->last_ident)) ||
++	       ident_same(ident, sl->last_ident);
++
++	if (sl->last && !same) {
++		/*
++		 * Taken over by the replacement seen in the slot, or from a
++		 * member marked for one: on a small array the copy can start
++		 * and finish between two passes.
++		 */
++		bool moved = id == sl->repl || sl->last_want;
++
++		if (same_path(path, sl->home)) {
++			sl->lost = false;
++		} else if (!sl->lost && moved) {
++			if (path)
++				slot_home(sl, &path);
++		} else if (!sl->lost) {
++			/* the first disk lost keeps the slot's claim */
++			sl->lost = true;
++			snprintf(sl->lost_ident, sizeof(sl->lost_ident), "%s",
++				 sl->last_ident);
++		}
++	} else if (!sl->lost && !degraded && path) {
++		slot_home(sl, &path);
++	}
++	free(path);
++	sl->last = id;
++	snprintf(sl->last_ident, sizeof(sl->last_ident), "%s", ident);
++	sl->last_want = member_state(sra, m, "want_replacement");
++}
++
++/*
++ * Follow each slot's in-sync member.  A rebuild takes far longer than a
++ * monitor pass, so a replacement is seen in its slot before it takes over.
++ */
++static void track_slots(struct cb_array *arr, struct mdinfo *sra, bool degraded)
++{
++	int nr = sra->array.raid_disks;
++	int s;
++
++	if (nr > arr->nr_slots) {
++		arr->slots = xrealloc(arr->slots, sizeof(*arr->slots) *
++				      (size_t)nr);
++		memset(arr->slots + arr->nr_slots, 0, sizeof(*arr->slots) *
++		       (size_t)(nr - arr->nr_slots));
++		arr->nr_slots = nr;
++	}
++	for (s = 0; s < nr; s++) {
++		struct cb_slot *sl = &arr->slots[s];
++		struct mdinfo *dev, *m = NULL;
++		const struct mdinfo *r = NULL;
++
++		for (dev = sra->devs; dev; dev = dev->next) {
++			if (dev->disk.raid_disk != s ||
++			    (dev->disk.state & (1 << MD_DISK_FAULTY)))
++				continue;
++			if (member_state(sra, dev, "replacement"))
++				r = dev;
++			else if (dev->disk.state & (1 << MD_DISK_SYNC))
++				m = dev;
++		}
++		if (m)
++			track_slot(sl, sra, m, degraded);
++		else
++			sl->last_want = false;
++		sl->repl = r ? member_devid(r) : 0;
++	}
++}
++
++/* remove (@disposition 'r') a device, or add it as a new spare ('S') */
++static bool manage_one(char *devnm, char *devname, dev_t devid,
++		       char disposition)
++{
++	struct mddev_dev devlist;
++	char nm[32];
++	bool ok;
++	int fd;
++
++	/* the array is opened by the name its state was read under */
++	fd = open_dev(devnm);
++	if (fd < 0)
++		return false;
++	memset(&devlist, 0, sizeof(devlist));
++	snprintf(nm, sizeof(nm), "%u:%u", major(devid), minor(devid));
++	devlist.devname = nm;
++	devlist.writemostly = FlagDefault;
++	devlist.failfast = FlagDefault;
++	devlist.disposition = disposition;
++	ok = Manage_subdevs(devname, fd, &devlist, -1, 0, UOPT_UNDEFINED, 0) == 0;
++	close(fd);
++	return ok;
++}
++
++/* the copyback is over */
++static void cb_end(struct cb_array *arr, enum copyback_event ev,
++		   const char *why, copyback_event_fn event)
++{
++	event(ev, why, arr->disc);
++	arr->from = 0;
++}
++
++/* give up a copyback in progress, taking off the mark that started it */
++static void cb_give_up(struct cb_array *arr, struct mdinfo *sra,
++		       struct mdinfo *dev, const char *why,
++		       copyback_event_fn event)
++{
++	struct mdinfo *r;
++
++	/* md is copying to another spare already: that copy is left alone */
++	for (r = sra->devs; r; r = r->next)
++		if (r->disk.raid_disk == arr->slot &&
++		    member_devid(r) != arr->to &&
++		    member_state(sra, r, "replacement") &&
++		    member_faulty(sra, r) == 0) {
++			cb_end(arr, COPYBACK_FAILED,
++			       "another spare took the copy", event);
++			return;
++		}
++	if (dev && member_state(sra, dev, "want_replacement"))
++		sysfs_set_str(sra, dev, "state", "-want_replacement");
++	arr->gave_slot = arr->slot;
++	arr->gave_to = arr->to;
++	if (disk_ident(arr->to, arr->gave_ident, sizeof(arr->gave_ident)) < 0)
++		arr->gave_ident[0] = 0;
++	cb_end(arr, COPYBACK_FAILED, why, event);
++}
++
++/*
++ * The device is still the one that was moved off: once it is removed
++ * another disk may be given its major:minor, and adding that one would
++ * write over it.  Return 1 when it is, 0 when not, -1 when that could not
++ * be read.
++ */
++static int cb_same_disk(struct cb_array *arr)
++{
++	char ident[CB_IDENT_LEN];
++	int uuid[4], number, ret;
++
++	if (disk_ident(arr->from, ident, sizeof(ident)) < 0)
++		return -1;
++	if (ident_differs(ident, arr->ident))
++		return 0;
++	ret = member_super(arr->devnm, arr->from, uuid, &number);
++	if (ret <= 0)
++		return ret;
++	return same_uuid(uuid, arr->uuid, 0) && number == arr->number;
++}
++
++/*
++ * What md has recorded against the device since the copy started, or NULL.
++ * md sets the target in sync and the device faulty in one step, so a
++ * device that failed as the copy ended looks the same as a finished copy.
++ */
++static const char *cb_failure(const struct cb_array *arr, struct mdinfo *sra,
++			      struct mdinfo *dev)
++{
++	unsigned long long errors;
++	char buf[64];
++	ssize_t n;
++	int fd;
++
++	if (sysfs_get_ll(sra, dev, "errors", &errors) < 0 ||
++	    errors != arr->errors)
++		return "read errors during copyback";
++	if (member_word(sra, dev, "write_error") != 0)
++		return "write errors";
++	/* sysfs_get_str() takes the empty file of a good device for an error */
++	fd = sysfs_get_fd(sra, dev, "bad_blocks");
++	n = fd < 0 ? -1 : read(fd, buf, sizeof(buf));
++	if (fd >= 0)
++		close(fd);
++	if (n < 0 || (n > 0 && buf[0] != '\n'))
++		return "bad blocks recorded";
++	return NULL;
++}
++
++/* add the device that was removed after the copy back as a spare */
++static void cb_add_back(struct cb_array *arr, char *devname,
++			copyback_event_fn event)
++{
++	time_t now = cb_now();
++	char nm[32];
++	int held, same = -1;
++	bool ok = false;
++
++	if (now < arr->add_next)
++		return;
++	/*
++	 * Held open from the check until the add is done, so that its number
++	 * cannot pass to another disk; without O_EXCL, which the add takes.
++	 */
++	snprintf(nm, sizeof(nm), "%u:%u", major(arr->from), minor(arr->from));
++	held = dev_open(nm, O_RDONLY);
++	if (held >= 0) {
++		same = cb_same_disk(arr);
++		/* a new spare, rather than a re-add in the old role */
++		if (same > 0)
++			ok = manage_one(arr->devnm, devname, arr->from, 'S');
++		close(held);
++	}
++	if (ok) {
++		cb_end(arr, COPYBACK_SPARE_ADDED, "added back as spare", event);
++	} else if (same == 0) {
++		cb_end(arr, COPYBACK_FINISHED, "device is not the same disk",
++		       event);
++	} else if (++arr->add_tries >= CB_ADD_TRIES) {
++		cb_end(arr, COPYBACK_FINISHED, "cannot add back as spare",
++		       event);
++	} else {
++		arr->add_next = now + CB_ADD_GAP;
++	}
++}
++
++/*
++ * The device went faulty.  On completion raid5_spare_active() and
++ * raid1_spare_active() set the target in_sync before they set the device
++ * faulty, so a faulty device next to a target that is not in sync failed
++ * during the copy.  sync_action proves nothing: md_reap_sync_thread() calls
++ * spare_active() before it clears MD_RECOVERY_RUNNING.
++ */
++static void cb_finish(struct cb_array *arr, struct mdinfo *sra,
++		      struct mdinfo *dev, struct mdinfo *to, bool to_faulty,
++		      char *devname, copyback_event_fn event)
++{
++	/* read after the device's state, so that the order holds */
++	int sync = member_word(sra, to, "in_sync");
++	const char *why;
++	char *path;
++	bool at_home;
++
++	if (sync > 0)
++		arr->synced = true;
++	else if (sync == 0 && !to_faulty && !arr->synced)
++		arr->broke = true;
++	if (sync < 0 || dev->disk.raid_disk >= 0 || !array_idle(sra))
++		return;
++
++	if (arr->broke) {
++		cb_end(arr, COPYBACK_FAILED, "device failed during copyback",
++		       event);
++		return;
++	}
++	path = disk_id_path(arr->to);
++	at_home = to->disk.raid_disk == arr->slot && sync > 0 &&
++		  same_path(path, arr->slots[arr->slot].home);
++	free(path);
++	if (to_faulty || !at_home) {
++		cb_end(arr, COPYBACK_FAILED, "slot is not back at its position",
++		       event);
++		return;
++	}
++
++	why = cb_failure(arr, sra, dev);
++	if (!why && cb_same_disk(arr) <= 0)
++		why = "device is not known to be the same disk";
++	if (!why && !manage_one(arr->devnm, devname, arr->from, 'r'))
++		why = "device cannot be removed";
++	if (why) {
++		cb_end(arr, COPYBACK_FINISHED, why, event);
++		return;
++	}
++	arr->removed = true;
++	cb_add_back(arr, devname, event);
++}
++
++/* follow a copyback in progress */
++static void cb_follow(struct cb_array *arr, struct mdinfo *sra, char *devname,
++		      copyback_event_fn event)
++{
++	struct mdinfo *dev = find_member(sra, arr->from);
++	struct mdinfo *to = find_member(sra, arr->to);
++	int faulty, to_faulty;
++
++	if (arr->removed) {
++		if (dev)
++			cb_end(arr, COPYBACK_SPARE_ADDED,
++			       "added back by someone else", event);
++		else
++			cb_add_back(arr, devname, event);
++		return;
++	}
++	if (!dev || !to) {
++		/* sysfs can miss a device for a moment: wait a pass */
++		if (arr->missing++ < 1)
++			return;
++		if (!dev && to && arr->synced && !arr->broke &&
++		    member_faulty(sra, to) == 0)
++			cb_end(arr, COPYBACK_FINISHED,
++			       "device gone from the array", event);
++		else
++			cb_give_up(arr, sra, dev, dev ? "copy target removed" :
++				   "device gone from the array", event);
++		return;
++	}
++	arr->missing = 0;
++	faulty = member_faulty(sra, dev);
++	to_faulty = member_faulty(sra, to);
++	if (faulty < 0 || to_faulty < 0)
++		return;
++	if (faulty) {
++		cb_finish(arr, sra, dev, to, to_faulty, devname, event);
++		return;
++	}
++
++	/*
++	 * Left marked, the member would be copied to any other spare that
++	 * turns up.
++	 */
++	if (dev->disk.raid_disk != arr->slot) {
++		cb_give_up(arr, sra, dev, "device left the slot", event);
++	} else if (to_faulty) {
++		cb_give_up(arr, sra, dev, "copy target failed", event);
++	} else if (to->disk.raid_disk == arr->slot) {
++		arr->unattached = 0;
++		arr->synced = member_state(sra, to, "in_sync");
++	} else if (to->disk.raid_disk >= 0) {
++		cb_give_up(arr, sra, dev, "copy target taken for another slot",
++			   event);
++	} else if (member_word(sra, dev, "want_replacement") == 0) {
++		/* called off by hand: the slot is where it is wanted */
++		arr->slots[arr->slot].lost = false;
++		cb_give_up(arr, sra, dev, "copyback called off", event);
++	} else {
++		/* a recovery that cannot start never attaches the target */
++		time_t now = cb_now();
++
++		if (!arr->unattached)
++			arr->unattached = now;
++		else if (now - arr->unattached > CB_ATTACH_WAIT)
++			cb_give_up(arr, sra, dev, "copy did not start", event);
++	}
++}
++
++/* the member in @slot, unless a member is marked for replacement already */
++static struct mdinfo *slot_member(struct mdinfo *sra, int slot)
++{
++	struct mdinfo *dev, *found = NULL;
++
++	for (dev = sra->devs; dev; dev = dev->next) {
++		if (dev->disk.raid_disk < 0)
++			continue;
++		if (member_word(sra, dev, "want_replacement") != 0 ||
++		    member_word(sra, dev, "replacement") != 0)
++			return NULL;
++		if (dev->disk.raid_disk == slot && member_active(dev))
++			found = dev;
++	}
++	return found;
++}
++
++/*
++ * Copy back when a lost slot's home holds a spare that is not the disk
++ * that left the slot, and it is the only spare: with more than one md
++ * would pick any of them, so that is reported and left.
++ */
++static void cb_start(struct cb_array *arr, struct mdinfo *sra,
++		     copyback_event_fn event)
++{
++	const struct mdinfo *to = NULL;
++	struct mdinfo *dev;
++	char ident[CB_IDENT_LEN];
++	int spares = 0, slot = -1, s;
++	dev_t id;
++
++	for (dev = sra->devs; dev; dev = dev->next) {
++		char *path;
++
++		if (!is_spare(sra, dev))
++			continue;
++		spares++;
++		path = disk_id_path(member_devid(dev));
++		for (s = 0; s < arr->nr_slots && !to; s++)
++			if (arr->slots[s].lost &&
++			    same_path(path, arr->slots[s].home)) {
++				to = dev;
++				slot = s;
++			}
++		free(path);
++	}
++	if (!to) {
++		arr->deferred = false;
++		return;
++	}
++	id = member_devid(to);
++	if (disk_ident(id, ident, sizeof(ident)) < 0 ||
++	    ident_same(ident, arr->slots[slot].lost_ident))
++		return;
++	/* given up before, and neither the slot nor the disk has changed */
++	if (arr->gave_to && arr->gave_slot == slot &&
++	    (ident_same(ident, arr->gave_ident) ||
++	     (id == arr->gave_to && !ident_differs(ident, arr->gave_ident))))
++		return;
++	if (spares > 1) {
++		if (!arr->deferred)
++			event(COPYBACK_DEFERRED,
++			      "more than one spare; copyback waits for one",
++			      map_dev(to->disk.major, to->disk.minor, 1));
++		arr->deferred = true;
++		return;
++	}
++	arr->deferred = false;
++
++	dev = slot_member(sra, slot);
++	if (!dev)
++		return;
++	/* without its superblock it could not be known again once removed */
++	if (disk_ident(member_devid(dev), arr->ident, sizeof(arr->ident)) < 0 ||
++	    member_super(arr->devnm, member_devid(dev), arr->uuid,
++			 &arr->number) <= 0 ||
++	    sysfs_get_ll(sra, dev, "errors", &arr->errors) != 0 ||
++	    sysfs_set_str(sra, dev, "state", "want_replacement") != 0)
++		return;
++	arr->from = member_devid(dev);
++	arr->to = id;
++	arr->slot = slot;
++	snprintf(arr->disc, sizeof(arr->disc), "%s",
++		 map_dev(dev->disk.major, dev->disk.minor, 1));
++	arr->unattached = 0;
++	arr->broke = false;
++	arr->synced = false;
++	arr->missing = 0;
++	arr->removed = false;
++	arr->add_tries = 0;
++	arr->add_next = 0;
++	arr->gave_to = 0;
++	/* the copy may finish before the next pass sees the mark */
++	arr->slots[slot].last_want = true;
++	event(COPYBACK_STARTED, arr->slots[slot].home, arr->disc);
++}
++
++/**
++ * copyback_check() - follow one array's slots, and copy back a lost one.
++ * @devnm: the array.
++ * @devname: its device node.
++ * @event: called for each action, with a description and the member's
++ *	   device node.
++ *
++ * To be called on every pass of the monitor, also when the array has gone.
++ */
++void copyback_check(char *devnm, char *devname, copyback_event_fn event)
++{
++	bool in_slot[MAX_DISKS] = { false };
++	struct mdinfo *sra, *dev;
++	struct cb_array *arr;
++	bool degraded = false;
++	char path[128], seq[32];
++	int s;
++
++	snprintf(path, sizeof(path), "/sys/block/%s/md", devnm);
++	if (access(path, F_OK) != 0) {
++		cb_forget(devnm, NULL);
++		return;
++	}
++	snprintf(path, sizeof(path), "/sys/block/%s/diskseq", devnm);
++	if (read_file(path, seq, sizeof(seq)) < 0)
++		return;
++	cb_forget(devnm, seq);
++
++	sra = sysfs_read(-1, devnm, GET_DEVS | GET_STATE | GET_LEVEL |
++			 GET_DISKS | GET_VERSION);
++	if (!sra)
++		return;
++	/*
++	 * Only levels md can rebuild a member for, and only native metadata:
++	 * with external metadata mdmon owns the members' state.
++	 */
++	if (sra->array.level <= 0 || sra->array.major_version < 0 ||
++	    sra->array.raid_disks <= 0 || sra->array.raid_disks > MAX_DISKS)
++		goto out;
++
++	for (dev = sra->devs; dev; dev = dev->next)
++		if (dev->disk.raid_disk >= 0 &&
++		    dev->disk.raid_disk < sra->array.raid_disks &&
++		    member_active(dev))
++			in_slot[dev->disk.raid_disk] = true;
++	for (s = 0; s < sra->array.raid_disks; s++)
++		if (!in_slot[s])
++			degraded = true;
++
++	arr = cb_array(devnm, seq);
++	track_slots(arr, sra, degraded);
++	if (arr->from)
++		cb_follow(arr, sra, devname, event);
++	else if (!degraded && array_idle(sra))
++		cb_start(arr, sra, event);
++out:
++	sysfs_free(sra);
++}
+diff --git a/man/mdadm.8.in b/man/mdadm.8.in
+index 7b9b87c7..a2f73c06 100644
+--- a/man/mdadm.8.in
++++ b/man/mdadm.8.in
+@@ -2593,6 +2593,45 @@ array, it will report a
+ message.
+ (syslog priority: Warning)
+ 
++.TP
++.B CopybackStarted
++A new disk is at the position of a member that failed and was rebuilt
++on a spare, and
++.I mdadm
++has started copying the slot back to it, as configured by the
++.B COPYBACK
++line of
++.BR mdadm.conf .
++The second device is the member the slot is copied from.
++(syslog priority: Warning)
++
++.TP
++.B CopybackSpareAdded
++A copyback has completed, and the device the slot was copied from is a
++spare again.
++(syslog priority: Warning)
++
++.TP
++.B CopybackFinished
++A copyback has completed, but the device the slot was copied from was
++not made a spare again.  The reason is given.  Check the device before
++adding it back by hand.
++(syslog priority: Warning)
++
++.TP
++.B CopybackFailed
++A copyback has ended without the slot back at its position, or is no
++longer followed because the kernel copies the slot to another spare.
++The reason is given.
++(syslog priority: Warning)
++
++.TP
++.B CopybackDeferred
++A slot could be copied back, but the array has more than one spare and
++the kernel could copy it to any of them.  The copyback starts once the
++disk at the slot's position, the second device, is the only spare.
++(syslog priority: Warning)
++
+ .TP
+ .B TestMessage
+ An array was found at startup, and the
+@@ -2605,7 +2644,10 @@ Only
+ .B Fail,
+ .B FailSpare,
+ .B DegradedArray,
+-.B SparesMissing
++.B SparesMissing,
++.B CopybackFinished,
++.B CopybackFailed,
++.B CopybackDeferred
+ and
+ .B TestMessage
+ cause Email to be sent.  All events cause the program to be run.
+diff --git a/man/mdadm.conf.5.in b/man/mdadm.conf.5.in
+index a5b3f323..a77baeae 100644
+--- a/man/mdadm.conf.5.in
++++ b/man/mdadm.conf.5.in
+@@ -621,6 +621,48 @@ metadata.
+ Available parameter
+ .I "sata_opal".
+ 
++.TP
++.B COPYBACK
++With
++.BR yes ,
++.B "mdadm \-\-monitor"
++moves a slot back to its original position after a failed member was
++rebuilt on a spare.  The default is
++.BR no .
++
++A position is the
++.I /dev/disk/by-path
++name of the slot's member.  It follows the member when it is moved with
++.B \-\-replace
++or to another bay while the array is whole, and stays when the member
++fails or is removed.  Once a new disk at that position is the only
++spare of an array that is whole and idle, the slot is copied to it as
++.B \-\-replace
++would.  The disk that failed is not copied back to if it is put back
++there, which can only be told when it has a wwid or a serial number.
++
++At the end of the copy the kernel marks the device the slot was copied
++from faulty, and a
++.B Fail
++event is reported for it.
++.I mdadm
++then removes it and adds it back as a spare, unless it had read errors
++during the copy, has bad blocks or write errors recorded, was seen to
++fail before the copy completed, or is not known to be the same disk.
++A failure that leaves no such trace just as the copy ends, such as a
++failed superblock write or a
++.B \-\-fail
++by hand, is not noticed.
++
++If the copy fails, or does not start within 30 minutes, it is not tried
++again to the same disk.
++
++The positions are only kept in the monitor's memory.  It does not copy
++back a slot whose member failed before the monitor was started or the
++array was assembled.  Arrays with external metadata are left alone, and
++nothing is done with
++.BR \-\-oneshot .
++
+ .TP
+ .B PROBING
+ The
+@@ -766,6 +808,8 @@ sync_speed_max=1000000
+ MONITORDELAY 60
+ .br
+ ENCRYPTION_NO_VERIFY sata_opal
++.br
++COPYBACK yes
+ 
+ .SH SEE ALSO
+ .BR mdadm (8),
+diff --git a/mdadm.h b/mdadm.h
+index baffb2bf..179dee29 100644
+--- a/mdadm.h
++++ b/mdadm.h
+@@ -1423,6 +1423,21 @@ void domain_add(struct domainlist **domp, char *domain);
+ 
+ struct map_ent;
+ extern void policy_save_path(char *id_path, struct map_ent *array);
++extern char *disk_id_path(dev_t devid);
++
++enum copyback_event {
++	COPYBACK_STARTED,
++	COPYBACK_SPARE_ADDED,
++	COPYBACK_FAILED,
++	COPYBACK_FINISHED,
++	COPYBACK_DEFERRED,
++};
++
++typedef void (*copyback_event_fn)(enum copyback_event ev, const char *why,
++				  const char *dev);
++
++extern bool conf_get_copyback(void);
++extern void copyback_check(char *devnm, char *devname, copyback_event_fn event);
+ extern int policy_check_path(struct mdinfo *disk, struct map_ent *array);
+ 
+ extern void sysfs_rules_apply(char *devnm, struct mdinfo *dev, const struct supertype *st);
+diff --git a/mdmonitor.c b/mdmonitor.c
+index 4a709862..6c4f4687 100644
+--- a/mdmonitor.c
++++ b/mdmonitor.c
+@@ -85,6 +85,11 @@ enum event {
+ 	EVENT_REBUILD,
+ 	EVENT_REBUILD_FINISHED,
+ 	EVENT_SPARES_MISSING,
++	EVENT_COPYBACK_STARTED,
++	EVENT_COPYBACK_SPARE_ADDED,
++	EVENT_COPYBACK_FAILED,
++	EVENT_COPYBACK_FINISHED,
++	EVENT_COPYBACK_DEFERRED,
+ 	__SYSLOG_PRIORITY_CRITICAL,
+ 	EVENT_DEVICE_DISAPPEARED,
+ 	EVENT_FAIL,
+@@ -102,6 +107,11 @@ mapping_t events_map[] = {
+ 	{"Rebuild", EVENT_REBUILD},
+ 	{"RebuildFinished", EVENT_REBUILD_FINISHED},
+ 	{"SparesMissing", EVENT_SPARES_MISSING},
++	{"CopybackStarted", EVENT_COPYBACK_STARTED},
++	{"CopybackSpareAdded", EVENT_COPYBACK_SPARE_ADDED},
++	{"CopybackFailed", EVENT_COPYBACK_FAILED},
++	{"CopybackFinished", EVENT_COPYBACK_FINISHED},
++	{"CopybackDeferred", EVENT_COPYBACK_DEFERRED},
+ 	{"DeviceDisappeared", EVENT_DEVICE_DISAPPEARED},
+ 	{"Fail", EVENT_FAIL},
+ 	{"FailSpare", EVENT_FAIL_SPARE},
+@@ -133,6 +143,7 @@ static void try_spare_migration(struct state *statelist);
+ static void wait_for_events(int *delay_for_event, int c_delay);
+ static void wait_for_events_mdstat(int *delay_for_event, int c_delay);
+ static int write_autorebuild_pid(void);
++static void copyback_pass(struct state *statelist);
+ 
+ int Monitor(struct mddev_dev *devlist,
+ 	    char *mailaddr, char *alert_cmd,
+@@ -203,7 +214,9 @@ int Monitor(struct mddev_dev *devlist,
+ 
+ 	mailfrom = conf_get_mailfrom();
+ 
+-	if (c->scan && !mailaddr && !alert_cmd && !dosyslog) {
++	/* a COPYBACK line gives the monitor work of its own */
++	if (c->scan && !mailaddr && !alert_cmd && !dosyslog &&
++	    !conf_get_copyback()) {
+ 		pr_err("No mail address or alert command - not monitoring.\n");
+ 		return 1;
+ 	}
+@@ -330,6 +343,8 @@ int Monitor(struct mddev_dev *devlist,
+ 		 */
+ 		if (share && anydegraded)
+ 			try_spare_migration(statelist);
++		if (!oneshot && conf_get_copyback())
++			copyback_pass(statelist);
+ 		if (!new_found) {
+ 			if (oneshot)
+ 				break;
+@@ -612,6 +627,9 @@ static bool is_email_event(const enum event event_enum)
+ 	EVENT_FAIL_SPARE,
+ 	EVENT_DEGRADED_ARRAY,
+ 	EVENT_SPARES_MISSING,
++	EVENT_COPYBACK_FAILED,
++	EVENT_COPYBACK_FINISHED,
++	EVENT_COPYBACK_DEFERRED,
+ 	EVENT_TEST_MESSAGE
+ 	};
+ 	unsigned int i;
+@@ -749,6 +767,33 @@ static void alert(const enum event event_enum, const char *description, const ui
+ 		log_event_to_syslog(&data);
+ }
+ 
++/* the array copyback_event() reports on */
++static const char *copyback_array;
++
++static void copyback_event(enum copyback_event ev, const char *why,
++			   const char *disc)
++{
++	static const enum event map[] = {
++		[COPYBACK_STARTED] = EVENT_COPYBACK_STARTED,
++		[COPYBACK_SPARE_ADDED] = EVENT_COPYBACK_SPARE_ADDED,
++		[COPYBACK_FAILED] = EVENT_COPYBACK_FAILED,
++		[COPYBACK_FINISHED] = EVENT_COPYBACK_FINISHED,
++		[COPYBACK_DEFERRED] = EVENT_COPYBACK_DEFERRED,
++	};
++
++	alert(map[ev], why, 0, copyback_array, disc);
++}
++
++static void copyback_pass(struct state *statelist)
++{
++	struct state *st;
++
++	for (st = statelist; st; st = st->next) {
++		copyback_array = st->devname;
++		copyback_check(st->devnm, st->devname, copyback_event);
++	}
++}
++
+ static int check_array(struct state *st, struct mdstat_ent *mdstat,
+ 		       int increments, char *prefer)
+ {
+diff --git a/policy.c b/policy.c
+index cd0e6391..a5a52aa9 100644
+--- a/policy.c
++++ b/policy.c
+@@ -574,6 +574,33 @@ struct dev_policy *disk_policy(struct mdinfo *disk)
+ 	return pol;
+ }
+ 
++/**
++ * disk_id_path() - /dev/disk/by-path name of a block device.
++ * @devid: the device.
++ *
++ * A disk may have several names (an ATA port gives both "-ata-N" and
++ * "-ata-N.0"), listed in directory order; the smallest is returned so
++ * the same disk always gives the same name.
++ *
++ * Return: the name without the directory, to be freed, or NULL.
++ */
++char *disk_id_path(dev_t devid)
++{
++	struct mdinfo disk = {0};
++	char **paths, **p;
++	char *rv = NULL;
++
++	disk.disk.major = (int)major(devid);
++	disk.disk.minor = (int)minor(devid);
++	paths = disk_paths(&disk);
++	for (p = paths; *p; p++)
++		if (!rv || strcmp(*p, rv) < 0)
++			rv = *p;
++	rv = rv ? xstrdup(rv) : NULL;
++	free_paths(paths);
++	return rv;
++}
++
+ struct dev_policy *devid_policy(int dev)
+ {
+ 	struct mdinfo disk;
+diff --git a/tests/07monitor-copyback b/tests/07monitor-copyback
+new file mode 100644
+index 00000000..d6411453
+--- /dev/null
++++ b/tests/07monitor-copyback
+@@ -0,0 +1,217 @@
++# The COPYBACK line: the monitor copies a slot that was rebuilt on a
++# spare back to a new disk at the slot's original position.
++
++# Parameters only apply when the module is loaded, so start from scratch.
++if [ -d /sys/module/scsi_debug ]; then
++	udevadm settle
++	rmmod scsi_debug || skip "scsi_debug is loaded and in use"
++fi
++# One store per host: by default every scsi_debug disk shares one store,
++# and md then finds the same superblock on all of them.
++modprobe scsi_debug add_host=5 per_host_store=1 dev_size_mb=64 2>/dev/null ||
++	skip "scsi_debug is not available"
++udevadm settle
++set -- $(for h in /sys/bus/pseudo/drivers/scsi_debug/adapter*/host*/target*/*/block/*; do
++	basename $h; done)
++[ $# -eq 5 ] || { rmmod scsi_debug; skip "scsi_debug gave $# disks"; }
++d0=$1 d1=$2 d2=$3 d3=$4 d4=$5
++s0=/dev/$1 s1=/dev/$2 s2=/dev/$3 s3=/dev/$4 s4=/dev/$5
++
++# Give the first four disks a position: the monitor only compares names,
++# so these stand in for the bays of an enclosure.  $d4 is a new disk, put
++# in the bay of $d2 by pointing that name at it.
++mkdir -p /dev/disk/by-path
++positions() {
++	local d
++	for d in $d0 $d1 $d2 $d3; do
++		ln -sfn ../../$d /dev/disk/by-path/mdadm-test-$d
++	done
++}
++positions
++
++# Whatever way the test ends, leave nothing behind.
++mpid=
++cleanup() {
++	[ -n "$mpid" ] && kill $mpid 2>/dev/null && wait $mpid 2>/dev/null
++	echo system > /sys/block/md0/md/sync_speed_max 2>/dev/null
++	mdadm -S $md0 2>/dev/null
++	mdadm --zero-superblock $s0 $s1 $s2 $s3 $s4 2>/dev/null
++	rm -f /dev/disk/by-path/mdadm-test-*
++	# udev may still hold the disks open after the array is stopped.
++	udevadm settle
++	for i in $(seq 10); do
++		rmmod scsi_debug 2>/dev/null && break
++		sleep 1
++	done
++}
++trap cleanup EXIT
++
++events=$targetdir/copyback-events
++prog=$targetdir/copyback-prog
++conf=$targetdir/copyback.conf
++log=$targetdir/copyback-monitor
++cat > $prog <<EOF
++#!/bin/sh
++echo "\$1 \$2 \$3" >> $events
++EOF
++chmod +x $prog
++
++start_monitor() {
++	: > $events
++	: > $log
++	echo "$1" > $conf
++	# --no-sharing: a system mdmonitor may already hold the scan-mode lock
++	mdadm --monitor --no-sharing --delay=1 --config=$conf --program=$prog $md0 \
++		2>>$log &
++	mpid=$!
++}
++
++stop_monitor() {
++	kill $mpid
++	wait $mpid 2>/dev/null
++	mpid=
++}
++
++seen() {
++	grep -qE "^($1) " $events
++}
++
++wait_event() {
++	local i
++	for i in $(seq ${2:-30}); do
++		seen $1 && return 0
++		sleep 1
++	done
++	cat $events $log
++	die "no $1 event"
++}
++
++in_slot() {
++	local s=$(cat /sys/block/md0/md/dev-$1/slot 2>/dev/null)
++	[ "$s" = $2 ] || die "$1 is in slot '$s', not $2"
++}
++
++# Slot 2 fails and is rebuilt on the spare $d3.
++fail_slot2() {
++	mdadm -CR $md0 -l5 -n3 --assume-clean $s0 $s1 $s2
++	mdadm $md0 --add $s3
++	start_monitor "$1"
++	sleep 3
++	mdadm $md0 --fail $s2
++	check wait
++	mdadm $md0 --remove $s2
++	in_slot $d3 2
++	sleep 3
++}
++
++# The new disk $d4 is put in the bay of $d2 and added.
++new_disk() {
++	ln -sfn ../../$d4 /dev/disk/by-path/mdadm-test-$d2
++	mdadm $md0 --add $s4
++}
++
++# The same, with the copy held to $1 KB/s.
++slow_copyback() {
++	echo $1 > /sys/block/md0/md/sync_speed_max
++	new_disk
++	wait_event CopybackStarted
++}
++
++full_speed() {
++	echo system > /sys/block/md0/md/sync_speed_max
++}
++
++stop_array() {
++	mdadm -S $md0
++	mdadm --zero-superblock $s0 $s1 $s2 $s3 $s4 2>/dev/null
++	positions
++}
++
++fail_slot2 "COPYBACK yes"
++seen CopybackStarted && die "copyback without a disk at the position"
++# The failed disk itself, put back in its bay, is not copied back to.
++mdadm --zero-superblock $s2
++mdadm $md0 --add $s2
++sleep 4
++seen CopybackStarted && die "copyback to the disk that failed"
++# With the old disk still a spare, md could copy to either.
++new_disk
++wait_event CopybackDeferred
++seen CopybackStarted && die "copyback with two spares"
++mdadm $md0 --remove $s2
++wait_event CopybackStarted
++wait_event CopybackSpareAdded
++in_slot $d4 2
++in_slot $d3 none
++seen "CopybackFinished|CopybackFailed" && die "more than one end reported"
++# The monitor holds the device open while it adds it.
++grep -qi "busy" $log && die "the add found the device busy"
++stop_monitor
++stop_array
++
++# Another member fails during the copy: the copy goes on, and the device
++# moved off comes back as a spare and is rebuilt into the missing slot.
++fail_slot2 "COPYBACK yes"
++slow_copyback 4000
++mdadm $md0 --fail $s0
++wait_event CopybackSpareAdded 180
++full_speed
++check wait
++sleep 2
++in_slot $d4 2
++in_slot $d3 0
++stop_monitor
++stop_array
++
++# The copy target fails: the member's mark is taken off, so that md does
++# not copy it to the next spare.
++fail_slot2 "COPYBACK yes"
++slow_copyback 2000
++mdadm $md0 --fail $s4
++wait_event CopybackFailed
++sleep 1
++grep -qw want_replacement /sys/block/md0/md/dev-$d3/state &&
++	die "$d3 still wants replacement"
++in_slot $d3 2
++stop_monitor
++stop_array
++
++# The device copied from fails during the copy: it is not taken for a
++# finished copy.
++fail_slot2 "COPYBACK yes"
++slow_copyback 2000
++mdadm $md0 --fail $s3
++wait_event CopybackFailed 90
++full_speed
++check wait
++sleep 2
++seen "CopybackFinished|CopybackSpareAdded" && die "a failed device taken for a finished copy"
++in_slot $d4 2
++# The monitor keeps running: a new array under the same name is not copied
++# back from what was remembered of the old one.
++stop_array
++: > $events
++mdadm -CR $md0 -l5 -n3 --assume-clean $s0 $s1 $s3
++mdadm $md0 --add $s2
++sleep 4
++seen CopybackStarted && die "copyback from another array's positions"
++stop_monitor
++stop_array
++
++# Without a COPYBACK line nothing is copied back.
++fail_slot2 ""
++new_disk
++sleep 4
++seen "Copyback[A-Za-z]*" && die "acted without a COPYBACK line"
++in_slot $d3 2
++stop_monitor
++
++# With only a COPYBACK line, --scan still monitors.
++echo "COPYBACK yes" > $conf
++mdadm --monitor --scan --oneshot --no-sharing --config=$conf > $log 2>&1 ||
++	die "--scan with only a COPYBACK line did not run"
++grep -q "not monitoring" $log && die "--scan ignored the COPYBACK line"
++
++trap - EXIT
++cleanup
++if [ -d /sys/module/scsi_debug ]; then die "cannot unload scsi_debug"; fi
+-- 
+2.54.0 (Apple Git-157)
+
