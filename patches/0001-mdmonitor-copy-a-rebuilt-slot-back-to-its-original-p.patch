@@ -1,4 +1,4 @@
-From bc9bbc79672d3f993a7691edc0819ab3f8cf79dc Mon Sep 17 00:00:00 2001
+From 1dbbc32f9564b9f455c642568e96af55e9d5edf5 Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:35:13 +0900
 Subject: [PATCH] mdmonitor: copy a rebuilt slot back to its original position
@@ -33,11 +33,11 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  mdadm.h                         |  14 +
  mdmonitor.c                     |  43 +-
  policy.c                        |  27 +
- tests/07monitor-copyback        | 114 ++++
+ tests/07monitor-copyback        | 116 ++++
  tests/07monitor-copyback-errors |  40 ++
  tests/07monitor-copyback-levels |  18 +
  tests/env-copyback-template     | 159 ++++++
- 12 files changed, 1422 insertions(+), 4 deletions(-)
+ 12 files changed, 1424 insertions(+), 4 deletions(-)
  create mode 100644 copyback.c
  create mode 100644 tests/07monitor-copyback
  create mode 100644 tests/07monitor-copyback-errors
@@ -1308,10 +1308,10 @@ index cd0e6391..a5a52aa9 100644
  	struct mdinfo disk;
 diff --git a/tests/07monitor-copyback b/tests/07monitor-copyback
 new file mode 100644
-index 00000000..ce418ba9
+index 00000000..cb19d15b
 --- /dev/null
 +++ b/tests/07monitor-copyback
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,116 @@
 +# The COPYBACK line: the monitor copies a slot that was rebuilt on a
 +# spare back to a new disk at the slot's original position.
 +. tests/env-copyback-template
@@ -1406,6 +1406,8 @@ index 00000000..ce418ba9
 +sleep 4
 +seen "Copyback[A-Za-z]*" && die "acted on a read-only array"
 +mdadm --readwrite $md0
++wait_event CopybackStarted
++check wait
 +wait_event CopybackSpareAdded
 +in_slot $d4 2
 +stop_monitor
@@ -1661,6 +1663,3 @@ index 00000000..b94209a5
 +	cleanup
 +	if [ -d /sys/module/scsi_debug ]; then die "cannot unload scsi_debug"; fi
 +}
--- 
-2.54.0 (Apple Git-157)
-
