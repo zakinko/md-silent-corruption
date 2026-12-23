@@ -1,4 +1,4 @@
-From f95ed6264afece2bffb9e1f398d78fc89b7a1971 Mon Sep 17 00:00:00 2001
+From 5e298ba2215c8e135fa2f9dbd8bdfaf72d8b27fa Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:33:34 +0900
 Subject: [PATCH] raid1check: find and repair the copy that differs in a RAID1
@@ -19,11 +19,12 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
 ---
  .gitignore         |   1 +
  Makefile           |  13 +-
+ README.md          |   1 +
  man/Makefile       |   7 +-
- man/raid1check.8   | 134 +++++++++
- raid1check.c       | 700 +++++++++++++++++++++++++++++++++++++++++++++
- tests/19raid1check | 222 ++++++++++++++
- 6 files changed, 1071 insertions(+), 6 deletions(-)
+ man/raid1check.8   | 144 +++++++++
+ raid1check.c       | 713 +++++++++++++++++++++++++++++++++++++++++++++
+ tests/19raid1check | 232 +++++++++++++++
+ 7 files changed, 1105 insertions(+), 6 deletions(-)
  create mode 100644 man/raid1check.8
  create mode 100644 raid1check.c
  create mode 100644 tests/19raid1check
@@ -93,6 +94,18 @@ index df6ca60b..afbdc271 100644
  	rm -rf cov-int
  
  $(CLEAN_TARGETS):
+diff --git a/README.md b/README.md
+index 45e5e8df..f0d75955 100644
+--- a/README.md
++++ b/README.md
+@@ -38,6 +38,7 @@ components:
+ - mdadm;
+ - mdmon;
+ - raid6check;
++- raid1check;
+ - swap_super;
+ - systemd services ( see systemd/);
+ - udev rules;
 diff --git a/man/Makefile b/man/Makefile
 index bf9224cc..14bedd2c 100644
 --- a/man/Makefile
@@ -127,10 +140,10 @@ index bf9224cc..14bedd2c 100644
  	$(INSTALL) -D -m 644 -t $(DESTDIR)$(MAN5DIR) $(MANPAGES5)
 diff --git a/man/raid1check.8 b/man/raid1check.8
 new file mode 100644
-index 00000000..1a85ff62
+index 00000000..c28e66bd
 --- /dev/null
 +++ b/man/raid1check.8
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,144 @@
 +.\" -*- nroff -*-
 +.\"   This program is free software; you can redistribute it and/or modify
 +.\"   it under the terms of the GNU General Public License as published by
@@ -139,7 +152,7 @@ index 00000000..1a85ff62
 +.\" See file COPYING in distribution for details.
 +.TH RAID1CHECK 8 "" v1.0.0
 +.SH NAME
-+raid1check \- find the copy that differs in an MD RAID1 with three or more
++raid1check \- find the copy that differs in an MD RAID1 of three or more copies
 +.I aka
 +Linux Software RAID
 +
@@ -180,6 +193,11 @@ index 00000000..1a85ff62
 +Blocks that a member returns differently each time, fails to read, or has in its
 +list of bad blocks are reported as unreadable, and are neither trusted nor
 +written.
++All blocks of a member count as bad when its list is too long for sysfs to show
++in full.
++
++A member that takes long to give up on a read holds up the writes that are
++suspended meanwhile, and an array with many differences is slowed down.
 +
 +The array has to have three or more members, all in sync, and no resync,
 +check or other such action running.
@@ -246,6 +264,11 @@ index 00000000..1a85ff62
 +This will check one block of 4 KiB and repair it if it can.
 +
 +.SH BUGS
++Suspending writes does not keep md from rewriting a sector that a member failed
++to read just then.
++If that happens during a repair a difference can be left, which the next run
++finds.
++
 +Data that was read from the array before a repair may still be in the page
 +cache of the kernel or in the memory of applications.
 +This is also so for the
@@ -267,13 +290,13 @@ index 00000000..1a85ff62
 +.IR md (4).
 diff --git a/raid1check.c b/raid1check.c
 new file mode 100644
-index 00000000..e0ff21ee
+index 00000000..a43336c7
 --- /dev/null
 +++ b/raid1check.c
-@@ -0,0 +1,700 @@
+@@ -0,0 +1,713 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
-+ * raid1check - find the copy that differs in a RAID1 with three or more
++ * raid1check - find the copy that differs in a RAID1 of three or more copies
 + *
 + * The copies are read straight from the members.  Pages that differ are read
 + * again, twice, with writes to them suspended, so that a write in flight or a
@@ -487,6 +510,9 @@ index 00000000..e0ff21ee
 +	if (!attr_is(ck, NULL, "raid_disks", buf) ||
 +	    !attr_is(ck, NULL, "degraded", "0") || !attr_is(ck, NULL, "sync_action", "idle") ||
 +	    !attr_is(ck, NULL, "resync_start", "none") || write_behind(ck))
++		return false;
++	snprintf(buf, sizeof(buf), "%llu", ck->info->component_size / 2);
++	if (!attr_is(ck, NULL, "component_size", buf))
 +		return false;
 +	for (i = 0; i < ck->ncopies; i++) {
 +		struct mdinfo *dev = ck->copies[i].dev;
@@ -717,8 +743,13 @@ index 00000000..e0ff21ee
 +	}
 +	if (ck->error)
 +		pr_err("%s%s%s\n", ck->error_name ?: "", ck->error_name ? " " : "", ck->error);
-+	if (rv == -2)
-+		return rv;
++	if (rv == -2) {
++		/* What was found no longer counts, but what was written does */
++		last = repaired - 1;
++		for (p = first; p <= last; p++)
++			if (ck->good[p] < 0)
++				ck->good[p] = PAGE_SAME;
++	}
 +
 +	for (p = first; p <= last; p = q) {
 +		for (q = p + 1; q <= last && same_verdict(ck, p, q); q++)
@@ -763,7 +794,7 @@ index 00000000..e0ff21ee
 +		read_batch(ck, start, pages);
 +		for (p = 0; p < pages && !rv && !stop; p += WINDOW_PAGES)
 +			rv = look_again(ck, start, p, min(p + WINDOW_PAGES, pages));
-+		if (stop)
++		if (p < pages)
 +			break;
 +		start += (unsigned long long)pages * CHECK_PAGE_SECTORS;
 +		if (max_speed)
@@ -795,7 +826,7 @@ index 00000000..e0ff21ee
 +	struct stat st;
 +	char state[256];
 +	void *mem;
-+	int i;
++	int i, block;
 +
 +	if (ck->info->array.level != 1) {
 +		pr_err("%s is not a RAID1\n", md);
@@ -861,6 +892,11 @@ index 00000000..e0ff21ee
 +		    st.st_rdev != makedev(dev->disk.major, dev->disk.minor)) {
 +			pr_err("%s is not the member in slot %d\n", c->name,
 +			       dev->disk.raid_disk);
++			return -1;
++		}
++		if (ioctl(c->fd, BLKSSZGET, &block) || block > CHECK_PAGE_SIZE) {
++			pr_err("%s has logical blocks larger than %d bytes\n", c->name,
++			       CHECK_PAGE_SIZE);
 +			return -1;
 +		}
 +		c->ok = xcalloc(BATCH_PAGES, sizeof(*c->ok));
@@ -973,10 +1009,10 @@ index 00000000..e0ff21ee
 +}
 diff --git a/tests/19raid1check b/tests/19raid1check
 new file mode 100644
-index 00000000..761688fb
+index 00000000..10d0e350
 --- /dev/null
 +++ b/tests/19raid1check
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,232 @@
 +#
 +# raid1check has to name the copy that differs, repair it only when asked to
 +# and only from a majority, and leave everything else alone.
@@ -1158,6 +1194,16 @@ index 00000000..761688fb
 +expect "interrupted, checked up to sector"
 +[[ $(cat "$sys/suspend_hi") -eq 0 ]] || die "writes left suspended"
 +dd if=/dev/zero of=$md0 bs=4k count=1 oflag=direct status=none
++
++# Nor does it at whatever point the signal comes
++for i in {1..40}; do
++	"$dir/raid1check" $md0 0 0 > /dev/null 2>&1 &
++	pid=$!
++	sleep 0.0$((RANDOM % 10))
++	kill -TERM $pid 2> /dev/null || true
++	wait $pid || true
++	[[ $(cat "$sys/suspend_hi") -eq 0 ]] || die "writes left suspended"
++done
 +
 +# A block that the drive cannot read is neither trusted nor written
 +if command -v dmsetup > /dev/null; then
