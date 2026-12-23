@@ -1,4 +1,4 @@
-From 807fe6c94dc1690be8d578167f0af2ec6483d225 Mon Sep 17 00:00:00 2001
+From 3ab911400127ae5d376bf32cdee17df6b2afd19c Mon Sep 17 00:00:00 2001
 From: Showta Ishizaki <zakinko@snowrabbit.org>
 Date: Wed, 23 Dec 2026 18:33:34 +0900
 Subject: [PATCH] raid1check: find and repair the copy that differs in a RAID1
@@ -21,9 +21,9 @@ Signed-off-by: Showta Ishizaki <zakinko@snowrabbit.org>
  Makefile           |  13 +-
  man/Makefile       |   7 +-
  man/raid1check.8   | 123 ++++++++++
- raid1check.c       | 597 +++++++++++++++++++++++++++++++++++++++++++++
+ raid1check.c       | 598 +++++++++++++++++++++++++++++++++++++++++++++
  tests/19raid1check | 128 ++++++++++
- 6 files changed, 863 insertions(+), 6 deletions(-)
+ 6 files changed, 864 insertions(+), 6 deletions(-)
  create mode 100644 man/raid1check.8
  create mode 100644 raid1check.c
  create mode 100644 tests/19raid1check
@@ -256,10 +256,10 @@ index 00000000..b2546b13
 +.IR md (4).
 diff --git a/raid1check.c b/raid1check.c
 new file mode 100644
-index 00000000..789fb106
+index 00000000..e9d16a36
 --- /dev/null
 +++ b/raid1check.c
-@@ -0,0 +1,597 @@
+@@ -0,0 +1,598 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * raid1check - find the copy that differs in a RAID1 with three or more
@@ -273,6 +273,7 @@ index 00000000..789fb106
 +#include "mdadm.h"
 +#include "xmalloc.h"
 +#include <aio.h>
++#include <ctype.h>
 +#include <sys/mman.h>
 +
 +#define CHECK_PAGE_SIZE 4096
